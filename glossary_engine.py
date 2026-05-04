@@ -138,9 +138,10 @@ class GlossaryEngine(LLMBaseEngine):
                 encoding="utf-8",
             )
             self._all_kbs[target] = merged
+            net_new = len(merged) - len(existing)
         logger.info(
-            "KB 已更新 domain=%s new=%s total=%s path=%s",
-            target, len(new_terms), len(merged), path.name,
+            "KB 已更新 domain=%s net_new=%s total=%s path=%s",
+            target, net_new, len(merged), path.name,
             layer="ENGINE", component="GlossaryEngine",
         )
 

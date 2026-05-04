@@ -10,7 +10,8 @@ class LLMGeneralEngine(LLMBaseEngine):
     """
 
     # _MODEL_NAME = "gemma4:latest"
-    _MODEL_NAME = "qwen3.6:27b"
+    # _MODEL_NAME = "qwen3.6:27b"
+    _MODEL_NAME = "gemma2:27b"
 
     _INFERENCE_PARAMS = {
         "temperature": 0.2,   # 低温度：纠错/规划/元数据等需稳定、少发挥
