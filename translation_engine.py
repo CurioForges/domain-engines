@@ -12,6 +12,7 @@ class TranslationEngine(LLMBaseEngine):
     """
 
     # _MODEL_NAME = "translategemma:12b"
+    # _MODEL_NAME = "translategemma:27b"
     _MODEL_NAME = "qwen3.6:27b"
     # _MODEL_NAME = "gemma4:latest"
     # _MODEL_NAME = "qwen2.5:32b"
