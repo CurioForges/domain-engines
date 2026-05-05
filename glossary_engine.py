@@ -16,23 +16,25 @@ class GlossaryEngine(LLMBaseEngine):
     """名词对照表生成引擎，引擎层集成多领域持久化知识库。
 
     知识库目录（默认 data/knowledge/）下每个领域一个 JSON 文件：
-        star_citizen.json / cooking.json / history.json / ...
+        star_citizen.json / blender.json / ...
+
+    JSON 格式：
+        {
+          "domain": "star_citizen",
+          "description": "Star Citizen space simulator — ...",
+          "terms": { "原文": "译文", ... }
+        }
 
     生命周期：
-      _load_impl  → 连接 Ollama，扫描目录加载所有 *.json KB 文件
-      _infer_impl → 匹配最佳领域 KB → 注入 prompt → LLM 提取术语 + 输出领域标签
-      save_terms  → 保存到 active_domain 对应文件（不存在则新建）
-
-    领域解析优先级（_infer_impl 内）：
-      1. 命中已有 KB（≥ min_hits）→ 用命中最多的那个领域（最可靠）
-      2. 无命中 → 从 LLM 输出的 DOMAIN: 行解析领域名（自动建档）
-      3. 两者皆无 → active_domain = None，不回写
+      _load_impl     → 连接 Ollama，扫描目录加载所有 *.json KB 文件
+      _detect_domain → Pass 1：LLM 从描述列表分类领域（轻量调用）
+      _infer_impl    → Pass 2：注入 KB 后提取术语 + 输出领域标签
+      save_terms     → 保存到 active_domain 对应文件（不存在则新建）
 
     task 层判断：
         if ge.active_domain:
             ge.save_terms(glossary)
     """
-    # _MODEL_NAME = "gemma4:latest"
     _MODEL_NAME = "qwen3.6:27b"
     _THINK = False
     _INFERENCE_PARAMS = {
@@ -42,24 +44,13 @@ class GlossaryEngine(LLMBaseEngine):
     }
 
     _DEFAULT_KB_DIR = Path("data/knowledge")
-    _DEFAULT_MIN_HITS = 2
     _KB_WRITE_LOCK: threading.Lock = threading.Lock()
 
-    def __init__(
-        self,
-        kb_dir: str | Path | None = None,
-        min_hits: int = _DEFAULT_MIN_HITS,
-    ) -> None:
-        """
-        Args:
-            kb_dir   : 知识库目录，None 使用默认路径。
-            min_hits : 已有 KB 生效的最低命中阈值，命中数不足则视为未知领域。
-        """
+    def __init__(self, kb_dir: str | Path | None = None) -> None:
         super().__init__()
         self._kb_dir: Path = Path(kb_dir) if kb_dir else self._DEFAULT_KB_DIR
-        self._min_hits: int = max(1, int(min_hits))
-        self._all_kbs: dict[str, dict[str, str]] = {}   # domain → {term: translation}
-        # post-infer 元数据，非推理状态
+        self._all_kbs: dict[str, dict[str, str]] = {}  # domain → {term: translation}
+        self._kb_descs: dict[str, str] = {}             # domain → description (only domains with descriptions are classified)
         self._active_domain: str | None = None
         self._kb_was_relevant: bool = False
 
@@ -77,46 +68,55 @@ class GlossaryEngine(LLMBaseEngine):
 
     # ── 知识库 I/O ─────────────────────────────────────────────────────────
 
-    def _load_all_kbs(self) -> dict[str, dict[str, str]]:
-        result: dict[str, dict[str, str]] = {}
+    def _load_all_kbs(self) -> tuple[dict[str, dict[str, str]], dict[str, str]]:
+        """扫描 KB 目录，返回 (terms_map, desc_map)。
+
+        terms_map : {domain_slug: {term: translation}} — 所有 KB
+        desc_map  : {domain_slug: description} — 仅含 description 字段的 KB，用于 Pass 1 分类
+        """
+        terms_map: dict[str, dict[str, str]] = {}
+        desc_map: dict[str, str] = {}
         if not self._kb_dir.exists():
-            return result
+            return terms_map, desc_map
         for path in sorted(self._kb_dir.glob("*.json")):
-            domain = path.stem
             try:
                 data = json.loads(path.read_text(encoding="utf-8"))
+                domain = data.get("domain") or path.stem
                 terms = {
                     str(k): str(v)
                     for k, v in (data.get("terms") or {}).items()
                     if k and v and not str(k).startswith("_")
                 }
-                result[domain] = terms
+                terms_map[domain] = terms
+                if desc := data.get("description"):
+                    desc_map[domain] = str(desc)
             except Exception as exc:
                 logger.warning(
                     "KB 文件读取失败 file=%s err=%s", path.name, exc,
                     layer="ENGINE", component="GlossaryEngine",
                 )
-        return result
+        return terms_map, desc_map
 
-    def _load_single_kb(self, path: Path) -> dict[str, str]:
+    def _load_single_kb(self, path: Path) -> tuple[dict[str, str], dict]:
+        """读取单个 KB 文件，返回 (terms, metadata_without_terms)。"""
         if not path.exists():
-            return {}
+            return {}, {}
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
-            return {
+            terms = {
                 str(k): str(v)
                 for k, v in (data.get("terms") or {}).items()
                 if k and v and not str(k).startswith("_")
             }
+            meta = {k: v for k, v in data.items() if k != "terms"}
+            return terms, meta
         except Exception:
-            return {}
+            return {}, {}
 
     def save_terms(self, new_terms: dict[str, str], domain: str | None = None) -> None:
         """将新术语合并写入对应领域 KB 文件，文件不存在时自动创建。
 
-        Args:
-            new_terms : 要保存的 {原文: 译文} 字典。
-            domain    : 目标领域（默认使用 active_domain）。
+        已有词条不可修改（existing wins）。保留文件中已有的 domain / description 元数据。
         """
         target = domain or self._active_domain
         if not target:
@@ -130,36 +130,91 @@ class GlossaryEngine(LLMBaseEngine):
 
         path = self._kb_dir / f"{target}.json"
         with GlossaryEngine._KB_WRITE_LOCK:
-            existing = self._load_single_kb(path)
-            merged = {**new_terms, **existing}  # existing wins — never overwrite curated entries
+            existing_terms, meta = self._load_single_kb(path)
+            merged = {**new_terms, **existing_terms}  # existing wins — never overwrite curated entries
+
+            out: dict = {}
+            if "domain" in meta:
+                out["domain"] = meta["domain"]
+            if "description" in meta:
+                out["description"] = meta["description"]
+            out["terms"] = merged
+
             self._kb_dir.mkdir(parents=True, exist_ok=True)
-            path.write_text(
-                json.dumps({"terms": merged}, ensure_ascii=False, indent=2),
-                encoding="utf-8",
-            )
+            path.write_text(json.dumps(out, ensure_ascii=False, indent=2), encoding="utf-8")
             self._all_kbs[target] = merged
-            net_new = len(merged) - len(existing)
+            net_new = len(merged) - len(existing_terms)
+
         logger.info(
             "KB 已更新 domain=%s net_new=%s total=%s path=%s",
             target, net_new, len(merged), path.name,
             layer="ENGINE", component="GlossaryEngine",
         )
 
-    # ── 领域匹配 ───────────────────────────────────────────────────────────
+    # ── 领域检测 Pass 1 ────────────────────────────────────────────────────
 
-    def _find_best_kb(self, text: str) -> tuple[str | None, dict[str, str]]:
-        """在所有已加载 KB 中找命中数最多且 ≥ min_hits 的领域。"""
-        text_lower = text.lower()
-        best_domain: str | None = None
-        best_hits: dict[str, str] = {}
-        best_count = 0
-        for domain, terms in self._all_kbs.items():
-            hits = {k: v for k, v in terms.items() if k.lower() in text_lower}
-            if len(hits) >= self._min_hits and len(hits) > best_count:
-                best_count = len(hits)
-                best_domain = domain
-                best_hits = hits
-        return best_domain, best_hits
+    def _detect_domain(self, asr_text: str, meta_title: str = "") -> str | None:
+        """Pass 1：轻量 LLM 调用，从 KB 描述列表中分类领域。
+
+        只有带 description 字段的 KB 才参与分类。
+        Returns domain slug (已知领域) 或 None（无匹配 / 无可用 KB）。
+        """
+        if not self._kb_descs:
+            return None
+
+        domain_list = "\n".join(
+            f"- {slug}: {desc}" for slug, desc in self._kb_descs.items()
+        )
+        excerpt = asr_text[:600]
+
+        user_lines = [
+            "Available domains:",
+            domain_list,
+            "",
+            "Reply with exactly one domain slug from the list above, or NONE.",
+            "No explanation.",
+            "",
+        ]
+        if meta_title:
+            user_lines.append(f"Video title: {meta_title}")
+        user_lines.append(f"Transcript excerpt:\n{excerpt}")
+
+        messages = [
+            {
+                "role": "system",
+                "content": (
+                    "You are a domain classifier for video content. "
+                    "Reply with exactly one domain slug from the list, or NONE."
+                ),
+            },
+            {"role": "user", "content": "\n".join(user_lines)},
+        ]
+
+        try:
+            raw: str = super()._infer_impl(messages, temperature=0.0, num_ctx=2048)
+        except Exception as exc:
+            logger.warning(
+                "领域检测 Pass 1 失败，跳过 KB 注入 err=%s", exc,
+                layer="ENGINE", component="GlossaryEngine",
+            )
+            return None
+
+        slug = raw.strip().splitlines()[0].strip().lower()
+        slug = re.sub(r"[^a-z0-9_]", "", slug)
+
+        if not slug or slug == "none":
+            logger.info("Pass 1: 未匹配到已知领域", layer="ENGINE", component="GlossaryEngine")
+            return None
+
+        if slug in self._kb_descs:
+            logger.info("Pass 1: 领域匹配 domain=%s", slug, layer="ENGINE", component="GlossaryEngine")
+            return slug
+
+        logger.info(
+            "Pass 1: LLM 返回未知 slug=%s，忽略", slug,
+            layer="ENGINE", component="GlossaryEngine",
+        )
+        return None
 
     @staticmethod
     def _normalize_domain(raw: str) -> str:
@@ -172,20 +227,23 @@ class GlossaryEngine(LLMBaseEngine):
 
     def _load_impl(self, device_id: Optional[str] = None) -> None:
         super()._load_impl(device_id)
-        self._all_kbs = self._load_all_kbs()
+        self._all_kbs, self._kb_descs = self._load_all_kbs()
         logger.info(
-            "知识库目录已加载 domains=%s min_hits=%s dir=%s",
-            list(self._all_kbs.keys()), self._min_hits, self._kb_dir,
+            "知识库目录已加载 domains=%s classifiable=%s dir=%s",
+            list(self._all_kbs.keys()),
+            list(self._kb_descs.keys()),
+            self._kb_dir,
             layer="ENGINE", component="GlossaryEngine",
         )
 
     def _release_resources(self) -> None:
         self._all_kbs = {}
+        self._kb_descs = {}
         self._active_domain = None
         self._kb_was_relevant = False
         super()._release_resources()
 
-    # ── 推理 ───────────────────────────────────────────────────────────────
+    # ── 推理 Pass 2 ────────────────────────────────────────────────────────
 
     def _infer_impl(  # type: ignore[override]
         self,
@@ -195,14 +253,20 @@ class GlossaryEngine(LLMBaseEngine):
         meta_title: str = "",
         context_guidance: str = "",
     ) -> dict[str, str]:
-        """生成名词对照表，自动匹配领域 KB 或由 LLM 检测新领域。
+        """两次 LLM 调用生成名词对照表。
+
+        Pass 1 (_detect_domain): 领域分类 → 确定注入哪个 KB
+        Pass 2 (本方法主体):     术语提取 + 领域标签输出
 
         Returns:
             {原文术语: 译文术语}
         """
-        matched_domain, known = self._find_best_kb(asr_text)
-        kb_hit = matched_domain is not None
+        # Pass 1
+        matched_domain = self._detect_domain(asr_text, meta_title)
+        known = self._all_kbs.get(matched_domain, {}) if matched_domain else {}
+        kb_hit = bool(known)
 
+        # Pass 2
         system_lines = [
             "You are a terminology extractor for video subtitle localization.",
             "Output lines in the format:  original :: translation",
@@ -245,7 +309,7 @@ class GlossaryEngine(LLMBaseEngine):
         raw: str = super()._infer_impl(messages)
         extracted, detected_domain = self._parse_raw(raw)
 
-        # 领域优先级：KB 命中 > LLM 检测 > None
+        # 领域优先级：Pass 1 命中 > Pass 2 LLM 检测 > None
         if matched_domain:
             final_domain = matched_domain
         elif detected_domain:
@@ -253,11 +317,11 @@ class GlossaryEngine(LLMBaseEngine):
         else:
             final_domain = None
 
-        # 写入 post-call 元数据
         self._active_domain = final_domain
         self._kb_was_relevant = kb_hit
 
-        result = {**extracted, **known} if kb_hit else extracted  # known wins — KB translations take priority
+        # known wins — KB translations take priority over LLM re-extraction
+        result = {**extracted, **known} if kb_hit else extracted
 
         logger.info(
             "名词对照表生成完成 domain=%s kb_hit=%s extracted=%s total=%s",
