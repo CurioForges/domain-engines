@@ -29,10 +29,6 @@ class IndexTTS2Engine(BaseModel):
         "emo_alpha": 0.8,         
     }
 
-    # 时长估算公式参数（基于测试数据拟合）
-    _DURATION_COEF_CHINESE = 0.1154  # 中文每字系数
-    _DURATION_COEF_ENGLISH = 0.03    # 英文每字系数
-    _DURATION_BIAS = 0.8582           # 基础偏移
     _WETEXT_LOGGER_NAMES = (
         "WETEXT",
         "wetext-zh_normalizer",
@@ -63,12 +59,6 @@ class IndexTTS2Engine(BaseModel):
         with open(os.devnull, "w", encoding="utf-8") as local_devnull:
             with contextlib.redirect_stderr(local_devnull):
                 yield
-
-    def _estimate_duration(self, text: str) -> float:
-        """估算默认生成时长（秒）。"""
-        chinese = sum(1 for c in text if '\u4e00' <= c <= '\u9fff')
-        english = sum(1 for c in text if c.isascii() and c.isalpha())
-        return chinese * self._DURATION_COEF_CHINESE + english * self._DURATION_COEF_ENGLISH + self._DURATION_BIAS
 
     def __init__(self, device_id: Optional[int] = None):
         """初始化语音合成引擎。
@@ -130,8 +120,6 @@ class IndexTTS2Engine(BaseModel):
         output_dir: Path | None = None,
         emotion_audio: Path | None = None,
         emo_alpha: Optional[float] = None,
-        speed: Optional[float] = None,
-        duration: Optional[float] = None,
     ) -> dict:
         """执行 IndexTTS2 模型推理。
 
@@ -141,8 +129,6 @@ class IndexTTS2Engine(BaseModel):
             output_dir: 输出文件路径（可选，默认 ./output_tts.wav）
             emotion_audio: 情感参考音频路径（可选）
             emo_alpha: 情感强度 0-1（可选）
-            speed: 语速控制 0.5-1.5（1.0=正常速度，内部转换为 1.72）
-            duration: 目标时长（秒）。自动计算 speed 实现精确控制
 
         Returns:
             输出文件路径（str）
@@ -169,18 +155,6 @@ class IndexTTS2Engine(BaseModel):
         if not 0.0 <= local_emo_alpha <= 1.0:
             raise ValueError(f"emo_alpha must be between 0.0 and 1.0, got {local_emo_alpha}")
 
-        local_duration_ratio = 1.72
-
-        if duration is not None and duration > 0:
-            local_estimated_duration = self._estimate_duration(text)
-            local_speed = local_estimated_duration / duration
-            local_speed = max(0.5, min(1.5, local_speed))
-            local_duration_ratio = 1.72 + (local_speed - 1.0) * 1.0
-        elif speed is not None:
-            if not 0.5 <= speed <= 1.5:
-                raise ValueError(f"speed must be between 0.5 and 1.5, got {speed}")
-            local_duration_ratio = 1.72 + (speed - 1.0) * 1.0
-
         try:
             with self._quiet_wetext_loggers(), self._suppress_wetext_stderr():
                 self.model.infer(
@@ -189,7 +163,6 @@ class IndexTTS2Engine(BaseModel):
                     output_path=str(local_output_path),
                     emo_audio_prompt=str(local_emo_path) if local_emo_path else None,
                     emo_alpha=local_emo_alpha,
-                    duration_ratio=local_duration_ratio,
                 )
         except Exception as e:
             raise RuntimeError(f"IndexTTS2 synthesis failed: {e}") from e
