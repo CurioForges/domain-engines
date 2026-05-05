@@ -131,7 +131,7 @@ class GlossaryEngine(LLMBaseEngine):
         path = self._kb_dir / f"{target}.json"
         with GlossaryEngine._KB_WRITE_LOCK:
             existing = self._load_single_kb(path)
-            merged = {**existing, **new_terms}
+            merged = {**new_terms, **existing}  # existing wins — never overwrite curated entries
             self._kb_dir.mkdir(parents=True, exist_ok=True)
             path.write_text(
                 json.dumps({"terms": merged}, ensure_ascii=False, indent=2),
@@ -257,7 +257,7 @@ class GlossaryEngine(LLMBaseEngine):
         self._active_domain = final_domain
         self._kb_was_relevant = kb_hit
 
-        result = {**known, **extracted} if kb_hit else extracted
+        result = {**extracted, **known} if kb_hit else extracted  # known wins — KB translations take priority
 
         logger.info(
             "名词对照表生成完成 domain=%s kb_hit=%s extracted=%s total=%s",
