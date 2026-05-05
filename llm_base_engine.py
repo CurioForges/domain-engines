@@ -37,8 +37,9 @@ class LLMBaseEngine(BaseModel):
         """
         super().__init__()
         self.model_name = model if model else self._MODEL_NAME
-        # Ollama 是独立服务，不需要 GPU 设备管理
         self.device = "ollama"
+        # 运行时降级标志：_THINK=True 时尝试开启，若模型不支持则自动降为 False
+        self._think_enabled: bool = self._THINK
 
     def _load_impl(self, device_id: Optional[str] = None) -> None:
         """验证 Ollama 服务可用且目标模型已加载。"""
@@ -111,23 +112,61 @@ class LLMBaseEngine(BaseModel):
         if stream:
             return self._stream_impl(messages, local_options)
 
-        local_response = self.model.chat(
-            model=self.model_name,
-            messages=messages,
-            options=local_options,
-            think=self._THINK,
-        )
+        try:
+            local_response = self.model.chat(
+                model=self.model_name,
+                messages=messages,
+                options=local_options,
+                think=self._think_enabled,
+            )
+        except Exception as exc:
+            if self._think_enabled and "does not support thinking" in str(exc):
+                logger.warning(
+                    "模型不支持思考模式，降级为普通推理 model=%s",
+                    self.model_name,
+                    layer="ENGINE",
+                    component="LLMBaseEngine",
+                )
+                self._think_enabled = False
+                local_response = self.model.chat(
+                    model=self.model_name,
+                    messages=messages,
+                    options=local_options,
+                    think=False,
+                )
+            else:
+                raise
         return local_response.message.content or ""
 
     def _stream_impl(self, messages: list[dict], options: dict) -> Iterator[str]:
         """流式推理内部实现。"""
-        for local_chunk in self.model.chat(
-            model=self.model_name,
-            messages=messages,
-            options=options,
-            stream=True,
-            think=self._THINK,
-        ):
+        try:
+            local_chunks = self.model.chat(
+                model=self.model_name,
+                messages=messages,
+                options=options,
+                stream=True,
+                think=self._think_enabled,
+            )
+        except Exception as exc:
+            if self._think_enabled and "does not support thinking" in str(exc):
+                logger.warning(
+                    "模型不支持思考模式，降级为普通推理 model=%s",
+                    self.model_name,
+                    layer="ENGINE",
+                    component="LLMBaseEngine",
+                )
+                self._think_enabled = False
+                local_chunks = self.model.chat(
+                    model=self.model_name,
+                    messages=messages,
+                    options=options,
+                    stream=True,
+                    think=False,
+                )
+            else:
+                raise
+        for local_chunk in local_chunks:
             yield local_chunk.message.content or ""
 
     def _release_resources(self) -> None:

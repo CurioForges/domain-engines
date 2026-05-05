@@ -32,7 +32,7 @@ class GlossaryEngine(LLMBaseEngine):
         if ge.active_domain:
             ge.save_terms(glossary)
     """
-
+    # _MODEL_NAME = "gemma4:latest"
     _MODEL_NAME = "qwen3.6:27b"
     _THINK = False
     _INFERENCE_PARAMS = {
