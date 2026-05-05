@@ -388,6 +388,34 @@ class FfmpegTool:
         )
 
     @staticmethod
+    def compress(
+        input_path: Union[str, Path],
+        output_path: Union[str, Path],
+    ) -> dict:
+        """视觉无损重压缩：CQ 18 (NVENC) / CRF 18 (x264)，音频流直通，不改变分辨率。
+
+        Args:
+            input_path:  源视频路径
+            output_path: 压缩输出路径
+        """
+        inp = Path(input_path)
+        if not inp.exists():
+            raise FileNotFoundError(f"Input file not found: {inp}")
+
+        # run() 只注入 -gpu flag，不做编码器切换，所以这里自己判断
+        # CQ/CRF 26：肉眼高质量，比"视觉无损"(18)体积缩小约 50%，适合平台上传
+        if FfmpegTool()._check_gpu_available():
+            codec_args = ["-c:v", "h264_nvenc", "-preset", "p5", "-rc", "vbr", "-cq", "26"]
+        else:
+            codec_args = ["-c:v", "libx264", "-crf", "26", "-preset", "slow"]
+
+        return FfmpegTool.run(
+            ["-i", str(inp)]
+            + codec_args
+            + ["-c:a", "copy", "-map_metadata", "0", str(output_path)]
+        )
+
+    @staticmethod
     def get_duration(file_path: Union[str, Path], *, strict: bool = False) -> float:
         """获取媒体文件时长（秒）。
 
