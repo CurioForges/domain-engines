@@ -191,7 +191,7 @@ class GlossaryEngine(LLMBaseEngine):
         ]
 
         try:
-            raw: str = super()._infer_impl(messages, temperature=0.0, num_ctx=2048)
+            raw: str = super()._infer_impl(messages, temperature=0.0, num_ctx=2048) # type: ignore
         except Exception as exc:
             logger.warning(
                 "领域检测 Pass 1 失败，跳过 KB 注入 err=%s", exc,
@@ -306,7 +306,7 @@ class GlossaryEngine(LLMBaseEngine):
             {"role": "user",   "content": "\n".join(prompt_lines)},
         ]
 
-        raw: str = super()._infer_impl(messages)
+        raw: str = super()._infer_impl(messages) # type: ignore
         extracted, detected_domain = self._parse_raw(raw)
 
         # 领域优先级：Pass 1 命中 > Pass 2 LLM 检测 > None

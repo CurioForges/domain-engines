@@ -40,8 +40,9 @@ class CosyVoice2Engine(BaseModel):
 
     _INFERENCE_PARAMS = {
         # 语速倍率：1.0 = 正常，1.1 = 略快，适合配音（避免 TTS 拖慢整体节奏）
-        "speed": 1.1,
+        "speed": 1.0,
     }
+
 
     def __init__(self, device_id: Optional[int] = None) -> None:
         super().__init__()
@@ -81,7 +82,7 @@ class CosyVoice2Engine(BaseModel):
             _matcha_utils.__path__ = [str(self._REPO_DIR / "third_party" / "Matcha-TTS" / "matcha" / "utils")]
             _matcha_utils.__package__ = "matcha.utils"
             sys.modules["matcha.utils"] = _matcha_utils
-            matcha_pkg.utils = _matcha_utils
+            matcha_pkg.utils = _matcha_utils # type: ignore
 
         # cosyvoice.dataset.processor: imports pyarrow/whisper (not needed for inference).
         # Stub with placeholder attributes for all training functions referenced in the yaml.
@@ -96,9 +97,9 @@ class CosyVoice2Engine(BaseModel):
                 setattr(_proc_stub, _fn, _noop)
             sys.modules["cosyvoice.dataset.processor"] = _proc_stub
             _dataset_pkg = importlib.import_module("cosyvoice.dataset")
-            _dataset_pkg.processor = _proc_stub
+            _dataset_pkg.processor = _proc_stub # type: ignore
 
-        from cosyvoice.cli.cosyvoice import AutoModel  # noqa: PLC0415
+        from cosyvoice.cli.cosyvoice import AutoModel  # type: ignore # noqa: PLC0415
 
         model_dir = get_models_dir() / self._MODEL_DIR
         has_yaml = any((model_dir / f).exists() for f in ("cosyvoice3.yaml", "cosyvoice2.yaml", "cosyvoice.yaml"))
@@ -140,7 +141,6 @@ class CosyVoice2Engine(BaseModel):
         reference_audio: Path,
         output_dir: Path | None = None,
         emotion_audio: Path | None = None,
-        emo_alpha: float | None = None,
         **_kwargs,
     ) -> dict:
         if not isinstance(text, str) or not text.strip():
@@ -159,18 +159,31 @@ class CosyVoice2Engine(BaseModel):
 
         frontend = self.model.frontend
 
-        # Pre-normalize text before embedding <|endofprompt|>: the frontend skips
-        # WeText normalization whenever <|...|> tokens are present in the text.
+        # Pre-normalize text before inference: frontend_instruct2 passes chunk_text
+        # directly to _extract_text_token, bypassing text_normalize internally.
         text_chunks = frontend.text_normalize(text, split=True, text_frontend=True)
 
-        # Pre-extract emotion embedding once (if provided).
-        # Blending: final_emb = (1-alpha)*speaker_emb + alpha*emotion_emb.
-        # speaker_emb anchors voice identity; emotion_emb shifts prosody/tone.
-        emo_embedding: torch.Tensor | None = None
-        alpha = float(emo_alpha) if emo_alpha is not None else 0.0
-        if emotion_audio is not None and alpha > 0:
+        # Pre-extract emotion flow conditioning once (if provided).
+        # Replace flow_prompt_speech_token + prompt_speech_feat with features from
+        # the emotion audio while keeping llm/flow_embedding from the primary
+        # reference for stable voice identity. This uses the actual prosody path
+        # into the flow model rather than speaker embedding blending (which only
+        # carries identity information, not prosody).
+        emo_flow_token: torch.Tensor | None = None
+        emo_flow_token_len: torch.Tensor | None = None
+        emo_speech_feat: torch.Tensor | None = None
+        emo_speech_feat_len: torch.Tensor | None = None
+        if emotion_audio is not None:
             emo_path = self._trim_ref(Path(emotion_audio), output_path.parent)
-            emo_embedding = frontend._extract_spk_embedding(str(emo_path))
+            emo_speech_feat, emo_speech_feat_len = frontend._extract_speech_feat(str(emo_path))
+            emo_flow_token, emo_flow_token_len = frontend._extract_speech_token(str(emo_path))
+            # CosyVoice2/3: enforce speech_feat length = 2 × token length
+            if self.model.sample_rate == 24000:
+                token_len = min(int(emo_speech_feat.shape[1] / 2), emo_flow_token.shape[1]) # type: ignore
+                emo_speech_feat = emo_speech_feat[:, :2 * token_len] # type: ignore
+                emo_speech_feat_len = torch.tensor([2 * token_len], dtype=torch.int32).to(emo_speech_feat.device)
+                emo_flow_token = emo_flow_token[:, :token_len] # type: ignore
+                emo_flow_token_len = torch.tensor([token_len], dtype=torch.int32).to(emo_flow_token.device)
 
         # CosyVoice3 uses stochastic nucleus sampling; occasionally it generates mostly
         # silent tokens that get filtered, yielding near-empty audio. Retry up to
@@ -184,17 +197,17 @@ class CosyVoice2Engine(BaseModel):
             chunks: list[torch.Tensor] = []
             with contextlib.redirect_stdout(io.StringIO()):
                 for chunk_text in text_chunks:
-                    # Build model_input via frontend (cross-lingual: removes English
-                    # speech tokens from LLM path, keeps flow conditioning from ref).
+                    # cross_lingual: removes English speech tokens from LLM path,
+                    # keeps flow conditioning (voice identity + timbre) from ref_path.
                     tts_chunk = "<|endofprompt|>" + chunk_text
                     model_input = frontend.frontend_cross_lingual(
                         tts_chunk, str(ref_path), self.model.sample_rate, ""
                     )
-                    if emo_embedding is not None:
-                        spk_emb = model_input["llm_embedding"]
-                        blended = (1.0 - alpha) * spk_emb + alpha * emo_embedding
-                        model_input["llm_embedding"] = blended
-                        model_input["flow_embedding"] = blended
+                    if emo_flow_token is not None:
+                        model_input["flow_prompt_speech_token"] = emo_flow_token
+                        model_input["flow_prompt_speech_token_len"] = emo_flow_token_len
+                        model_input["prompt_speech_feat"] = emo_speech_feat
+                        model_input["prompt_speech_feat_len"] = emo_speech_feat_len
                     for out in self.model.model.tts(
                         **model_input,
                         speed=self._INFERENCE_PARAMS["speed"],
