@@ -24,9 +24,13 @@ class IndexTTS2Engine(BaseModel):
     _CODE_DIR = Path(__file__).parent / "indextts"
 
     _INFERENCE_PARAMS = {
-        "use_fp16": False,        
-        "use_cuda_kernel": False, 
-        "emo_alpha": 0.8,         
+        "use_fp16": False,
+        "use_cuda_kernel": False,
+        "emo_alpha": 0.8,
+        # Controls output speech rate: lower = faster. Default upstream is 1.72 which
+        # produces audio ~37% longer than source. 1.3 yields ~3-5% stretch, close to
+        # source pacing while still sounding natural.
+        "duration_ratio": 1.3,
     }
 
     _WETEXT_LOGGER_NAMES = (
@@ -163,6 +167,7 @@ class IndexTTS2Engine(BaseModel):
                     output_path=str(local_output_path),
                     emo_audio_prompt=str(local_emo_path) if local_emo_path else None,
                     emo_alpha=local_emo_alpha,
+                    duration_ratio=self._INFERENCE_PARAMS["duration_ratio"],
                 )
         except Exception as e:
             raise RuntimeError(f"IndexTTS2 synthesis failed: {e}") from e
