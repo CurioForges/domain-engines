@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
-import warnings
+import re
 from pathlib import Path
 from typing import Optional
 
@@ -11,7 +11,6 @@ import torch
 import torchaudio
 
 from .base import BaseModel
-from src.common import logger
 
 
 
@@ -42,12 +41,20 @@ class IndexTTSEngine(BaseModel):
         "top_k": 30,
         "temperature": 1.0,
         "repetition_penalty": 10.0,
-        "max_mel_tokens": 600,
         "num_beams": 3,
     }
 
     # tn.processor 给每个 Normalizer 创建的 logger 名称，推理时产生大量 INFO 噪声
     _WETEXT_LOGGER_NAMES = ("wetext-zh_normalizer", "wetext-en_normalizer")
+
+    _ACRONYM_RE = re.compile(r"\b([A-Z]{2,})\b")
+
+    @staticmethod
+    def _expand_acronyms(text: str) -> str:
+        """将独立全大写缩写拆成逐字母形式，例如 CIG → C I G。"""
+        return IndexTTSEngine._ACRONYM_RE.sub(
+            lambda m: " ".join(m.group(1)), text
+        )
 
     @staticmethod
     @contextlib.contextmanager
@@ -102,7 +109,7 @@ class IndexTTSEngine(BaseModel):
         hf_cache.mkdir(parents=True, exist_ok=True)
         os.environ["HF_HUB_CACHE"] = str(hf_cache)
 
-        from indextts.infer_v2 import IndexTTS2  # noqa: PLC0415
+        from indextts.infer_v2 import IndexTTS2  # type: ignore # noqa: PLC0415
 
         self.model = IndexTTS2(
             cfg_path=str(cfg_path),
@@ -152,6 +159,7 @@ class IndexTTSEngine(BaseModel):
     ) -> dict:
         if not isinstance(text, str) or not text.strip():
             raise ValueError("Text input cannot be empty")
+        text = self._expand_acronyms(text)
 
         ref_path = Path(reference_audio)
         if not ref_path.exists():
@@ -162,12 +170,18 @@ class IndexTTSEngine(BaseModel):
             output_path = output_path / "output_tts.wav"
         output_path.parent.mkdir(parents=True, exist_ok=True)
 
-        emo_path = str(emotion_audio) if emotion_audio and Path(emotion_audio).exists() else None
+        emo_path = None
+        if emotion_audio:
+            emo_p = Path(emotion_audio)
+            if emo_p.exists():
+                try:
+                    info = sf.info(str(emo_p))
+                    if info.duration >= 0.3:
+                        emo_path = str(emo_p)
+                except Exception:
+                    pass
 
-        # Capture RuntimeWarning emitted when generation hits max_mel_tokens.
-        truncated = False
-        with self._quiet_wetext_loggers(), warnings.catch_warnings(record=True) as caught:
-            warnings.simplefilter("always", RuntimeWarning)
+        with self._quiet_wetext_loggers():
             self.model.infer(
                 spk_audio_prompt=str(ref_path),
                 text=text,
@@ -175,13 +189,6 @@ class IndexTTSEngine(BaseModel):
                 emo_audio_prompt=emo_path,
                 emo_alpha=emo_alpha if emo_path else 1.0,
                 **self._INFERENCE_PARAMS,
-            )
-            truncated = any(issubclass(w.category, RuntimeWarning) for w in caught)
-
-        if truncated:
-            logger.warning(
-                "IndexTTS: generation hit max_mel_tokens — output may be truncated. "
-                "Consider increasing max_mel_tokens."
             )
 
         self._trim_trailing_silence(output_path)
