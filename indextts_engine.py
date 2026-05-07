@@ -111,11 +111,12 @@ class IndexTTSEngine(BaseModel):
 
         from indextts.infer_v2 import IndexTTS2  # type: ignore # noqa: PLC0415
 
-        self.model = IndexTTS2(
-            cfg_path=str(cfg_path),
-            model_dir=str(model_dir),
-            use_fp16=False,
-        )
+        with self._quiet_wetext_loggers():
+            self.model = IndexTTS2(
+                cfg_path=str(cfg_path),
+                model_dir=str(model_dir),
+                use_fp16=False,
+            )
 
         self._model_source = str(cfg_path)
         self._model_cache_path = str(model_dir.resolve())
