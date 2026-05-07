@@ -152,6 +152,9 @@ class WhisperXEngine(BaseModel):
                 device_index=local_device_index,
                 compute_type=self._COMPUTE_TYPE,
                 vad_method="silero",
+                # 输入已经是 Demucs 分离后的纯人声轨，无背景音乐干扰。
+                # onset/offset 降低以减少漏检（默认 0.500/0.363 对弱人声过于激进）。
+                vad_options={"vad_onset": 0.1, "vad_offset": 0.1},
                 asr_options={
                     "beam_size": self._INFERENCE_PARAMS["beam_size"],
                     "temperatures": self._INFERENCE_PARAMS["temperature"],

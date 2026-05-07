@@ -59,17 +59,36 @@ class IndexTTSEngine(BaseModel):
     @staticmethod
     @contextlib.contextmanager
     def _quiet_wetext_loggers():
-        """临时静默 WETEXT 规范化日志，避免污染任务输出。"""
-        saved: list[tuple[logging.Logger, int, bool]] = []
+        """临时静默 WETEXT 规范化日志，避免污染任务输出。
+
+        tn/processor.py 的 build_fst() 在每次调用时会执行：
+          logger.setLevel(logging.INFO)   ← 覆盖我们的 ERROR 设置
+          logger.addHandler(StreamHandler(...))  ← 每次追加新 handler
+        因此仅靠 setLevel 不够，需要同时挂 Filter 以拦截所有记录；
+        退出时还需清理 build_fst() 期间追加的多余 handler。
+        """
+
+        class _Block(logging.Filter):
+            def filter(self, record: logging.LogRecord) -> bool:
+                return False
+
+        _block = _Block()
+        saved: list[tuple[logging.Logger, int, bool, list]] = []
         for name in IndexTTSEngine._WETEXT_LOGGER_NAMES:
             lg = logging.getLogger(name)
-            saved.append((lg, lg.level, lg.propagate))
+            saved.append((lg, lg.level, lg.propagate, list(lg.handlers)))
             lg.setLevel(logging.ERROR)
             lg.propagate = False
+            lg.addFilter(_block)
         try:
             yield
         finally:
-            for lg, level, propagate in saved:
+            for lg, level, propagate, handlers_before in saved:
+                lg.removeFilter(_block)
+                # 清除 build_fst() 在 context 内追加的多余 handler，防止累积
+                for h in list(lg.handlers):
+                    if h not in handlers_before:
+                        lg.removeHandler(h)
                 lg.setLevel(level)
                 lg.propagate = propagate
 
