@@ -60,6 +60,7 @@ def timed_infer_call(run_impl: Callable[..., Any]) -> Callable[..., Any]:
         local_refresh = max(0.0, float(getattr(self, "_INFER_PROGRESS_REFRESH_SEC", 0.3)))
         local_t0 = time.perf_counter()
         local_stop = threading.Event()
+        local_slot = f"infer_{id(self)}"  # 心跳线程与完成行共用同一 slot
 
         def _progress_line() -> None:
             while True:
@@ -73,6 +74,7 @@ def timed_infer_call(run_impl: Callable[..., Any]) -> Callable[..., Any]:
                         layer="MODEL",
                         component=_eng,
                         console_line_refresh=True,
+                        console_refresh_slot=local_slot,
                     )
                 except Exception:
                     pass
@@ -124,8 +126,9 @@ def timed_infer_call(run_impl: Callable[..., Any]) -> Callable[..., Any]:
                 layer="MODEL",
                 component=_eng,
                 console_line_refresh=True,
+                console_refresh_slot=local_slot,
             )
-            finalize_console_refresh_line()
+            finalize_console_refresh_line(slot=local_slot)
 
     return wrapper
 
@@ -146,6 +149,7 @@ def timed_load_call(run_impl: Callable[..., Any]) -> Callable[..., Any]:
         local_refresh = max(0.0, float(getattr(self, "_LOAD_PROGRESS_REFRESH_SEC", 0.3)))
         local_t0 = time.perf_counter()
         local_stop = threading.Event()
+        local_slot = f"load_{id(self)}"  # 心跳线程与完成行共用同一 slot
 
         def _progress_line() -> None:
             while True:
@@ -160,6 +164,7 @@ def timed_load_call(run_impl: Callable[..., Any]) -> Callable[..., Any]:
                         layer="MODEL",
                         component=_eng,
                         console_line_refresh=True,
+                        console_refresh_slot=local_slot,
                     )
                 except Exception:
                     pass
@@ -205,8 +210,9 @@ def timed_load_call(run_impl: Callable[..., Any]) -> Callable[..., Any]:
                 layer="MODEL",
                 component=_eng,
                 console_line_refresh=True,
+                console_refresh_slot=local_slot,
             )
-            finalize_console_refresh_line()
+            finalize_console_refresh_line(slot=local_slot)
 
     return wrapper
 
