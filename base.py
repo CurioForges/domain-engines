@@ -1,4 +1,5 @@
 import abc
+import io
 import logging
 import os
 import sys
@@ -18,6 +19,60 @@ from src.common.logger import finalize_console_refresh_line
 logging.basicConfig(level=logging.CRITICAL, force=True)
 warnings.filterwarnings("ignore")
 
+
+class _ThreadLocalStdout(io.RawIOBase):
+    """线程局部 stdout 代理：通过 threading.local 实现各线程独立的静默控制。
+
+    安装后 sys.stdout 指向本对象；每个线程可独立调用 suppress()/restore() 而不影响其他线程。
+    写入时转发至原始 stdout，除非当前线程已设置 suppress 标志。
+    """
+
+    _local: threading.local = threading.local()
+
+    def __init__(self, real_stdout: Any) -> None:
+        self._real = real_stdout
+
+    def write(self, data: str) -> int:
+        if getattr(self._local, "suppressed", False):
+            return len(data) if isinstance(data, str) else len(data)
+        return self._real.write(data)
+
+    def flush(self) -> None:
+        if not getattr(self._local, "suppressed", False):
+            self._real.flush()
+
+    def fileno(self) -> int:
+        return self._real.fileno()
+
+    def isatty(self) -> bool:
+        return self._real.isatty()
+
+    def readable(self) -> bool:
+        return False
+
+    def writable(self) -> bool:
+        return True
+
+    @classmethod
+    def suppress(cls) -> None:
+        cls._local.suppressed = True
+
+    @classmethod
+    def restore(cls) -> None:
+        cls._local.suppressed = False
+
+
+_THREAD_LOCAL_STDOUT: _ThreadLocalStdout | None = None
+
+
+def _install_thread_local_stdout() -> None:
+    """将 sys.stdout 替换为线程局部代理（幂等）。"""
+    global _THREAD_LOCAL_STDOUT
+    if _THREAD_LOCAL_STDOUT is not None:
+        return
+    _THREAD_LOCAL_STDOUT = _ThreadLocalStdout(sys.stdout)
+    sys.stdout = _THREAD_LOCAL_STDOUT
+
 class _SuppressTransformersPastKeyValuesTupleLog(logging.Filter):
     """HF GPT2 等使用 logger.warning_once() 提示 tuple past_key_values，不走 warnings 模块。"""
 
@@ -29,6 +84,9 @@ class _SuppressTransformersPastKeyValuesTupleLog(logging.Filter):
         if "past_key_values" in msg and "deprecated" in msg and "Passing a tuple of" in msg:
             return False
         return True
+
+
+_install_thread_local_stdout()
 
 
 class DeviceType(Enum):
@@ -60,6 +118,7 @@ def timed_infer_call(run_impl: Callable[..., Any]) -> Callable[..., Any]:
         local_refresh = max(0.0, float(getattr(self, "_INFER_PROGRESS_REFRESH_SEC", 0.3)))
         local_t0 = time.perf_counter()
         local_stop = threading.Event()
+        local_slot = f"infer_{id(self)}"  # 心跳线程与完成行共用同一 slot
 
         def _progress_line() -> None:
             while True:
@@ -73,6 +132,7 @@ def timed_infer_call(run_impl: Callable[..., Any]) -> Callable[..., Any]:
                         layer="MODEL",
                         component=_eng,
                         console_line_refresh=True,
+                        console_refresh_slot=local_slot,
                     )
                 except Exception:
                     pass
@@ -124,8 +184,9 @@ def timed_infer_call(run_impl: Callable[..., Any]) -> Callable[..., Any]:
                 layer="MODEL",
                 component=_eng,
                 console_line_refresh=True,
+                console_refresh_slot=local_slot,
             )
-            finalize_console_refresh_line()
+            finalize_console_refresh_line(slot=local_slot)
 
     return wrapper
 
@@ -146,6 +207,7 @@ def timed_load_call(run_impl: Callable[..., Any]) -> Callable[..., Any]:
         local_refresh = max(0.0, float(getattr(self, "_LOAD_PROGRESS_REFRESH_SEC", 0.3)))
         local_t0 = time.perf_counter()
         local_stop = threading.Event()
+        local_slot = f"load_{id(self)}"  # 心跳线程与完成行共用同一 slot
 
         def _progress_line() -> None:
             while True:
@@ -160,6 +222,7 @@ def timed_load_call(run_impl: Callable[..., Any]) -> Callable[..., Any]:
                         layer="MODEL",
                         component=_eng,
                         console_line_refresh=True,
+                        console_refresh_slot=local_slot,
                     )
                 except Exception:
                     pass
@@ -205,8 +268,9 @@ def timed_load_call(run_impl: Callable[..., Any]) -> Callable[..., Any]:
                 layer="MODEL",
                 component=_eng,
                 console_line_refresh=True,
+                console_refresh_slot=local_slot,
             )
-            finalize_console_refresh_line()
+            finalize_console_refresh_line(slot=local_slot)
 
     return wrapper
 
@@ -471,47 +535,27 @@ class BaseModel(abc.ABC):
         if not self._is_loaded:
             try:
                 BaseModel._ensure_model_cache_env()
-                devnull = Path(os.devnull).open('w')
-                old_stdout = sys.stdout
-                sys.stdout = devnull
-                try:
-                    # 使用初始化时设置的设备（self.device），子类可通过 load(device_id=...) 覆盖
-                    # 仅对加载阶段加锁，避免大模型并发初始化冲突（meta device / device_map 等）。
-                    local_device = (
-                        self._get_best_device()
-                        if self.device in (None, "", "auto")
-                        else self.device
-                    )
-                    # logger.info(
-                    #     "引擎准备加载 class=%s model=%s requested_device=%s",
-                    #     type(self).__name__,
-                    #     self.model_name,
-                    #     local_device,
-                    #     layer="ENGINE",
-                    #     component="BaseModel",
-                    # )
-                    local_class_lock = type(self)._get_class_load_lock()
-                    local_device_lock = BaseModel._get_device_load_lock(str(local_device))
-                    with local_class_lock:
-                        with local_device_lock:
-                            # 在 load 前固化设备，确保 _load_impl 与 timed_load_call 日志一致。
-                            self.device = str(local_device)
+                local_device = (
+                    self._get_best_device()
+                    if self.device in (None, "", "auto")
+                    else self.device
+                )
+                local_class_lock = type(self)._get_class_load_lock()
+                local_device_lock = BaseModel._get_device_load_lock(str(local_device))
+                with local_class_lock:
+                    with local_device_lock:
+                        self.device = str(local_device)
+                        # stdout 重定向在类锁内：加载已串行化，避免多线程并发修改 sys.stdout
+                        devnull = Path(os.devnull).open('w')
+                        old_stdout = sys.stdout
+                        sys.stdout = devnull
+                        try:
                             with BaseModel._quiet_third_party_loggers():
                                 self.load(device_id=local_device)
-                    # 推理期很多引擎会直接使用 self.device（如 tensor.to(self.device)）。
-                    # logger.info(
-                    #     "引擎加载完成 class=%s model=%s requested_device=%s observed=%s",
-                    #     type(self).__name__,
-                    #     self.model_name,
-                    #     local_device,
-                    #     BaseModel._describe_model_device(self.model),
-                    #     layer="ENGINE",
-                    #     component="BaseModel",
-                    # )
-                    self._is_loaded = True
-                finally:
-                    sys.stdout = old_stdout
-                    devnull.close()
+                        finally:
+                            sys.stdout = old_stdout
+                            devnull.close()
+                self._is_loaded = True
             except Exception as e:
                 self._release_resources()
                 raise RuntimeError(f"Model load failed: {e}") from e
@@ -547,25 +591,14 @@ class BaseModel(abc.ABC):
         return nullcontext()
     @timed_infer_call
     def infer(self, *args, suppress_logs: bool = True, **kwargs) -> Any:
-        """统一推理入口。自动应用子类提供的推理上下文。
-
-        Args:
-            suppress_logs: 是否屏蔽引擎内部的 print 输出（默认 True）
-        """
-        if suppress_logs:
-            devnull = Path(os.devnull).open('w')
-            old_stdout = sys.stdout
-            old_stderr = sys.stderr
-            sys.stdout = devnull
-            sys.stderr = devnull
+        """统一推理入口。自动应用子类提供的推理上下文。"""
+        if suppress_logs and _THREAD_LOCAL_STDOUT is not None:
+            _ThreadLocalStdout.suppress()
             try:
                 with self._get_inference_context():
-                    result = self._infer_impl(*args, **kwargs)
+                    return self._infer_impl(*args, **kwargs)
             finally:
-                sys.stdout = old_stdout
-                sys.stderr = old_stderr
-                devnull.close()
-            return result
+                _ThreadLocalStdout.restore()
         else:
             with self._get_inference_context():
                 return self._infer_impl(*args, **kwargs)

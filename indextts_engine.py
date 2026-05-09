@@ -3,6 +3,7 @@ from __future__ import annotations
 import contextlib
 import logging
 import re
+import threading
 from pathlib import Path
 from typing import Optional
 
@@ -48,6 +49,7 @@ class IndexTTSEngine(BaseModel):
     _WETEXT_LOGGER_NAMES = ("wetext-zh_normalizer", "wetext-en_normalizer")
 
     _ACRONYM_RE = re.compile(r"\b([A-Z]{2,})\b")
+    _WETEXT_LOCK: threading.Lock = threading.Lock()
 
     @staticmethod
     def _expand_acronyms(text: str) -> str:
@@ -64,8 +66,11 @@ class IndexTTSEngine(BaseModel):
         tn/processor.py 的 build_fst() 在每次调用时会执行：
           logger.setLevel(logging.INFO)   ← 覆盖我们的 ERROR 设置
           logger.addHandler(StreamHandler(...))  ← 每次追加新 handler
-        因此仅靠 setLevel 不够，需要同时挂 Filter 以拦截所有记录；
-        退出时还需清理 build_fst() 期间追加的多余 handler。
+        仅靠 setLevel 不够，需要挂 Filter 拦截所有记录。
+
+        线程安全：多实例并发时每个实例各持独立 _block filter 对象，
+        _WETEXT_LOCK 仅在 addFilter/removeFilter 的极短操作上持锁，
+        不在 yield（推理期间）持锁，两路推理可真正并行。
         """
 
         class _Block(logging.Filter):
@@ -73,24 +78,18 @@ class IndexTTSEngine(BaseModel):
                 return False
 
         _block = _Block()
-        saved: list[tuple[logging.Logger, int, bool, list]] = []
-        for name in IndexTTSEngine._WETEXT_LOGGER_NAMES:
-            lg = logging.getLogger(name)
-            saved.append((lg, lg.level, lg.propagate, list(lg.handlers)))
-            lg.setLevel(logging.ERROR)
-            lg.propagate = False
-            lg.addFilter(_block)
+        with IndexTTSEngine._WETEXT_LOCK:
+            for name in IndexTTSEngine._WETEXT_LOGGER_NAMES:
+                lg = logging.getLogger(name)
+                lg.setLevel(logging.ERROR)
+                lg.propagate = False
+                lg.addFilter(_block)
         try:
             yield
         finally:
-            for lg, level, propagate, handlers_before in saved:
-                lg.removeFilter(_block)
-                # 清除 build_fst() 在 context 内追加的多余 handler，防止累积
-                for h in list(lg.handlers):
-                    if h not in handlers_before:
-                        lg.removeHandler(h)
-                lg.setLevel(level)
-                lg.propagate = propagate
+            with IndexTTSEngine._WETEXT_LOCK:
+                for name in IndexTTSEngine._WETEXT_LOGGER_NAMES:
+                    logging.getLogger(name).removeFilter(_block)
 
     def __init__(self, device_id: Optional[int] = None) -> None:
         super().__init__()
@@ -135,6 +134,7 @@ class IndexTTSEngine(BaseModel):
                 cfg_path=str(cfg_path),
                 model_dir=str(model_dir),
                 use_fp16=False,
+                device=self.device,
             )
 
         self._model_source = str(cfg_path)

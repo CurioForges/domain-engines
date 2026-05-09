@@ -134,10 +134,9 @@ class GlossaryEngine(LLMBaseEngine):
             merged = {**new_terms, **existing_terms}  # existing wins — never overwrite curated entries
 
             out: dict = {}
-            if "domain" in meta:
-                out["domain"] = meta["domain"]
-            if "description" in meta:
-                out["description"] = meta["description"]
+            out["domain"] = meta.get("domain") or target  # 始终写入，新建文件时用 target slug
+            if desc := meta.get("description"):
+                out["description"] = desc
             out["terms"] = merged
 
             self._kb_dir.mkdir(parents=True, exist_ok=True)

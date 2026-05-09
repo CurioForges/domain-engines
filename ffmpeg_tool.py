@@ -127,6 +127,7 @@ class FfmpegTool:
             errors="replace",
             bufsize=1,
         )
+        _slot = f"ffmpeg_{id(proc)}"  # 心跳线程与完成行共用同一 slot
 
         def _read_stderr_stream() -> None:
             if proc.stderr is None:
@@ -215,6 +216,7 @@ class FfmpegTool:
                         layer="MODEL",
                         component="FfmpegTool",
                         console_line_refresh=True,
+                        console_refresh_slot=_slot,
                     )
                 except Exception:
                     pass
@@ -241,7 +243,7 @@ class FfmpegTool:
 
         if return_code != 0:
             if refresh > 0:
-                finalize_console_refresh_line()
+                finalize_console_refresh_line(slot=_slot)
             raise RuntimeError(f"FFmpeg failed: {stderr_text or ''}")
 
         output_size = 0
@@ -258,8 +260,9 @@ class FfmpegTool:
                 layer="MODEL",
                 component="FfmpegTool",
                 console_line_refresh=True,
+                console_refresh_slot=_slot,
             )
-            finalize_console_refresh_line()
+            finalize_console_refresh_line(slot=_slot)
 
         merged = (stdout_text or "") + (stderr_text or "")
         parsed = tool._parse_output(merged)
