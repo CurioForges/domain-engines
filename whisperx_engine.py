@@ -101,9 +101,12 @@ class WhisperXEngine(BaseModel):
         "temperature": [0.0],
         # 收紧低置信/高压缩比输出，减少无意义重复（如单词刷屏）。
         "compression_ratio_threshold": 2.0,
-        "log_prob_threshold": -0.7,
-        "no_speech_threshold": 0.55,
-        "hallucination_silence_threshold": 1.0,
+        # 输入为 Demucs 分离后的纯人声，噪底低，Whisper 对弱人声仍可能给出高
+        # no_speech 概率导致整段丢弃。降低至 0.35 保留更多边界模糊段。
+        "log_prob_threshold": -1.0,
+        "no_speech_threshold": 0.35,
+        # 说话人句间自然停顿可达 1-2s；原值 1.0s 会误触幻觉防护丢弃含停顿的段。
+        "hallucination_silence_threshold": 2.0,
         # 对解码重复做轻度约束，保留真实重复但抑制异常长连刷。
         "repetition_penalty": 1.05,
         "no_repeat_ngram_size": 3,
