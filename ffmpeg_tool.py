@@ -262,7 +262,7 @@ class FfmpegTool:
                 console_line_refresh=True,
                 console_refresh_slot=_slot,
             )
-            finalize_console_refresh_line()
+            finalize_console_refresh_line(slot=_slot)
 
         merged = (stdout_text or "") + (stderr_text or "")
         parsed = tool._parse_output(merged)
