@@ -99,8 +99,9 @@ class WhisperXEngine(BaseModel):
         "beam_size": 8,
         # 仅 0.0：全程贪心解码，避免高温采样把专名/型号听写成近音错词
         "temperature": [0.0],
-        # 收紧低置信/高压缩比输出，减少无意义重复（如单词刷屏）。
-        "compression_ratio_threshold": 2.0,
+        # 拉长音（prolonged phoneme）会产生重复 token 导致压缩比偏高；
+        # 2.4 覆盖正常拉长音范围，真实重复刷屏通常 >2.5 仍会被过滤。
+        "compression_ratio_threshold": 2.4,
         # 输入为 Demucs 分离后的纯人声，噪底低，Whisper 对弱人声仍可能给出高
         # no_speech 概率导致整段丢弃。降低至 0.35 保留更多边界模糊段。
         "log_prob_threshold": -1.0,
@@ -178,7 +179,7 @@ class WhisperXEngine(BaseModel):
     _CHUNK_THRESHOLD_SEC: float = 90.0
     _CHUNK_MAX_SEC: float = 90.0
     _CHUNK_SILENCE_DB: float = -38.0
-    _CHUNK_MIN_SILENCE_SEC: float = 1.2
+    _CHUNK_MIN_SILENCE_SEC: float = 2
     _WHISPERX_SR: int = 16000
 
     @staticmethod
@@ -367,8 +368,9 @@ class WhisperXEngine(BaseModel):
                 "words": local_seg_words,
             })
 
-        # 保留模型原生分段边界：避免按标点二次重组导致的句边界漂移。
-        # 输出结构保持不变（segments: [{start,end,text,words}, ...]）。
+        local_segments = self._split_multi_sentence_segments(
+            local_segments, language=forced_language or "en"
+        )
         local_text = " ".join(s["text"] for s in local_segments)
 
         return {
@@ -414,10 +416,31 @@ class WhisperXEngine(BaseModel):
                 repaired.append(seg)
                 continue
 
-            # 检查与前一个有词 segment 的接合处
-            if predictor is not None and repaired:
-                prev_words = list(repaired[-1].get("words") or [])
-                if prev_words:
+            if repaired:
+                prev = repaired[-1]
+                prev_words = list(prev.get("words") or [])
+                # 拖尾省略号 + 短间隔：说话人迟疑/拉长音后停顿再续，两段属于同一句。
+                # 4.0s 覆盖说话人停顿思考的情形（"Chapter 1... [3.5s] playthrough they did"）。
+                # 合并时去掉省略号——它是迟疑音的转写标记，保留会干扰翻译模型。
+                if (prev_words
+                        and prev.get("text", "").rstrip().endswith("...")
+                        and float(seg.get("start") or 0) - float(prev.get("end") or 0) < 4.0):
+                    last_w = {**prev_words[-1], "word": prev_words[-1].get("word", "").rstrip(".")}
+                    repaired[-1] = _make_seg(prev_words[:-1] + [last_w] + words)
+                    continue
+
+                # 句末无终止标点 + 短间隔：WhisperX 在句中切了一刀，下段是同句的延续。
+                # 正常句子几乎都以 . ? ! 结尾；缺标点说明当前段是不完整的。
+                _prev_tail = prev.get("text", "").rstrip()
+                if (prev_words
+                        and _prev_tail
+                        and _prev_tail[-1] not in ".?!"
+                        and float(seg.get("start") or 0) - float(prev.get("end") or 0) < 3.0):
+                    repaired[-1] = _make_seg(prev_words + words)
+                    continue
+
+                # 检查与前一个有词 segment 的接合处（需要预测器）
+                if predictor is not None and prev_words:
                     combined = prev_words + words
                     scores = predictor.score_boundaries(combined)
                     junc = len(prev_words) - 1
@@ -466,6 +489,17 @@ class WhisperXEngine(BaseModel):
 
             if buf:
                 result.append(_make_seg(buf))
+
+        # 最终清理：去除所有 word token 尾部的省略号（句内迟疑标记，对翻译无意义）
+        for seg in result:
+            dirty = False
+            for w in seg.get("words", []):
+                word = w.get("word", "")
+                if word.endswith("..."):
+                    w["word"] = word[:-3]
+                    dirty = True
+            if dirty:
+                seg["text"] = _join_words(seg["words"])
 
         return result
 
