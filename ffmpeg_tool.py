@@ -406,23 +406,7 @@ class FfmpegTool:
         if not inp.exists():
             raise FileNotFoundError(f"Input file not found: {inp}")
 
-        if FfmpegTool()._check_gpu_available():
-            # 全 GPU 路径：hwaccel cuda 解码 → scale_cuda（微量重采样破坏像素指纹）→ hevc_nvenc 编码
-            # scale_cuda +2px 再 -2px 回原尺寸，插值运算使所有像素改变，肉眼无感。
-            # 无任何 CPU 往返，比 CPU decode + colorchannelmixer 快约 38%。
-            _vf = "scale_cuda=w=iw+2:h=ih+2,scale_cuda=w=iw-2:h=ih-2"
-            if FfmpegTool._get_nvenc_gpu_count() >= 2:
-                return FfmpegTool._compress_dual_gpu(inp, Path(output_path), _vf)
-            return FfmpegTool.run(
-                [
-                    "-hwaccel", "cuda", "-hwaccel_output_format", "cuda",
-                    "-i", str(inp),
-                    "-c:v", "hevc_nvenc", "-preset", "p3", "-rc", "vbr", "-cq", "28",
-                    "-vf", _vf,
-                    "-c:a", "copy", "-map_metadata", "0", str(output_path),
-                ]
-            )
-        else:
+        def _cpu_fallback() -> dict:
             _vf = "colorchannelmixer=rr=1.003:gg=0.997:bb=1.002"
             return FfmpegTool.run(
                 [
@@ -432,6 +416,34 @@ class FfmpegTool:
                     "-c:a", "copy", "-map_metadata", "0", str(output_path),
                 ]
             )
+
+        if FfmpegTool()._check_gpu_available():
+            # 全 GPU 路径：hwaccel cuda 解码 → scale_cuda（微量重采样破坏像素指纹）→ hevc_nvenc 编码
+            # scale_cuda +2px 再 -2px 回原尺寸，插值运算使所有像素改变，肉眼无感。
+            # 无任何 CPU 往返，比 CPU decode + colorchannelmixer 快约 38%。
+            _vf = "scale_cuda=w=iw+2:h=ih+2,scale_cuda=w=iw-2:h=ih-2"
+            try:
+                if FfmpegTool._get_nvenc_gpu_count() >= 2:
+                    return FfmpegTool._compress_dual_gpu(inp, Path(output_path), _vf)
+                return FfmpegTool.run(
+                    [
+                        "-hwaccel", "cuda", "-hwaccel_output_format", "cuda",
+                        "-i", str(inp),
+                        "-c:v", "hevc_nvenc", "-preset", "p3", "-rc", "vbr", "-cq", "28",
+                        "-vf", _vf,
+                        "-c:a", "copy", "-map_metadata", "0", str(output_path),
+                    ]
+                )
+            except Exception as _gpu_exc:
+                logger.warning(
+                    "GPU 压缩失败，降级 CPU libx265 重试 err=%s",
+                    str(_gpu_exc).splitlines()[-1],
+                    layer="MODEL", component="FfmpegTool",
+                )
+                Path(output_path).unlink(missing_ok=True)
+                return _cpu_fallback()
+        else:
+            return _cpu_fallback()
 
     @staticmethod
     def get_duration(file_path: Union[str, Path], *, strict: bool = False) -> float:
@@ -576,24 +588,20 @@ class FfmpegTool:
         t_start = _time.perf_counter()
 
         _codec = ["-c:v", "hevc_nvenc", "-preset", "p3", "-rc", "vbr", "-cq", "28"]
+        # CPU 解码 + hwupload_cuda → scale_cuda → NVENC：比 NVDEC 路径兼容性好得多，
+        # 避免 NVDEC 在从文件头开始解码 H.264 时因 profile/level 差异导致 frame=0。
+        _dual_vf = f"format=nv12,hwupload_cuda,{vf}"
 
         def _encode(idx: int, pre_input: list[str], post_input: list[str], out: Path) -> None:
-            # -hwaccel_device 把解码也绑到对应卡，避免解码帧留在卡0显存导致另一路回退
-            _hwaccel_pre = [
-                "-hwaccel", "cuda",
-                "-hwaccel_device", str(idx),
-                "-hwaccel_output_format", "cuda",
-            ]
             try:
                 t0 = _time.perf_counter()
-                # 用具名 slot 区分两路进度，heart-beat 由 run() 内部驱动
                 result = FfmpegTool.run(
-                    _hwaccel_pre
+                    ["-init_hw_device", f"cuda:{idx}", "-filter_hw_device", f"cuda:{idx}"]
                     + pre_input
                     + ["-i", str(inp)]
                     + post_input
                     + _codec
-                    + ["-gpu", str(idx), "-vf", vf, "-c:a", "copy", "-map_metadata", "0", str(out)],
+                    + ["-gpu", str(idx), "-vf", _dual_vf, "-c:a", "copy", "-map_metadata", "0", str(out)],
                 )
                 elapsed = _time.perf_counter() - t0
                 size_mb = out.stat().st_size / 1_048_576 if out.exists() else 0
