@@ -626,11 +626,14 @@ class FfmpegTool:
             "双卡编码均完成，合并两段 stream copy...",
             layer="MODEL", component="FfmpegTool",
         )
-        concat_txt.write_text(f"file '{tmp0}'\nfile '{tmp1}'\n", encoding="utf-8")
+        concat_txt.write_text(
+            f"file '{tmp0.resolve().as_posix()}'\nfile '{tmp1.resolve().as_posix()}'\n",
+            encoding="utf-8",
+        )
         try:
             FfmpegTool.run([
-                "-f", "concat", "-safe", "0", "-i", str(concat_txt),
-                "-c:v", "copy", "-c:a", "copy", str(output_path),
+                "-f", "concat", "-safe", "0", "-i", str(concat_txt.resolve()),
+                "-c:v", "copy", "-c:a", "copy", str(output_path.resolve()),
             ], show_progress=False)
         finally:
             concat_txt.unlink(missing_ok=True)
