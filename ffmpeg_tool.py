@@ -412,10 +412,13 @@ class FfmpegTool:
         else:
             codec_args = ["-c:v", "libx264", "-crf", "26", "-preset", "slow"]
 
+        # 微调三通道增益以破坏像素级视觉指纹，肉眼不可见（±0.3% 级别）。
+        _fingerprint_vf = "colorchannelmixer=rr=1.003:gg=0.997:bb=1.002"
+
         return FfmpegTool.run(
             ["-i", str(inp)]
             + codec_args
-            + ["-c:a", "copy", "-map_metadata", "0", str(output_path)]
+            + ["-vf", _fingerprint_vf, "-c:a", "copy", "-map_metadata", "0", str(output_path)]
         )
 
     @staticmethod
