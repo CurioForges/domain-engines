@@ -388,6 +388,7 @@ class RifeEngine(BaseModel):
         local_submitted = 0
         local_last_reported = 0
         local_start_time = time.perf_counter()
+        _rife_slot = f"rife_{id(self)}_{local_start_time}"
 
         def _report_progress(force: bool = False) -> None:
             nonlocal local_last_reported
@@ -424,6 +425,7 @@ class RifeEngine(BaseModel):
                 local_pairs,
                 layer="MODEL", component="RifeEngine",
                 console_line_refresh=True,
+                console_refresh_slot=_rife_slot,
             )
 
         def _refresh_worker_scale() -> None:
@@ -497,7 +499,7 @@ class RifeEngine(BaseModel):
             local_reader.join()
             local_writer.join()
             _report_progress(force=True)
-            finalize_console_refresh_line()
+            finalize_console_refresh_line(slot=_rife_slot)
 
         if local_errors:
             raise RuntimeError(f"Streaming pipeline failed: {local_errors[0]}")
