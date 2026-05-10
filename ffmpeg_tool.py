@@ -424,7 +424,7 @@ class FfmpegTool:
             _vf = "scale_cuda=w=iw+2:h=ih+2,scale_cuda=w=iw-2:h=ih-2"
             try:
                 if FfmpegTool._get_nvenc_gpu_count() >= 2:
-                    return FfmpegTool._compress_dual_gpu(inp, Path(output_path), _vf)
+                    return FfmpegTool._compress_dual_gpu(inp, Path(output_path))
                 return FfmpegTool.run(
                     [
                         "-hwaccel", "cuda", "-hwaccel_output_format", "cuda",
@@ -566,7 +566,7 @@ class FfmpegTool:
         return 1
 
     @staticmethod
-    def _compress_dual_gpu(inp: Path, output_path: Path, vf: str) -> dict:
+    def _compress_dual_gpu(inp: Path, output_path: Path) -> dict:
         """对半切分视频，两张 GPU 并行 hevc_nvenc 编码，stream copy concat 合并。"""
         import time as _time
         duration = FfmpegTool.get_duration(inp, strict=True)
@@ -588,16 +588,15 @@ class FfmpegTool:
         t_start = _time.perf_counter()
 
         _codec = ["-c:v", "hevc_nvenc", "-preset", "p3", "-rc", "vbr", "-cq", "28"]
-        # CPU 解码 + hwupload_cuda → scale_cuda → NVENC：比 NVDEC 路径兼容性好得多，
-        # 避免 NVDEC 在从文件头开始解码 H.264 时因 profile/level 差异导致 frame=0。
-        _dual_vf = f"format=nv12,hwupload_cuda,{vf}"
+        # CPU 解码 + colorchannelmixer（CPU 滤镜）+ NVENC（-gpu N 指定卡）
+        # 编码是瓶颈，解码和滤镜在 CPU 上开销可忽略；避免 hwaccel/hwupload 兼容性问题。
+        _dual_vf = "colorchannelmixer=rr=1.003:gg=0.997:bb=1.002"
 
         def _encode(idx: int, pre_input: list[str], post_input: list[str], out: Path) -> None:
             try:
                 t0 = _time.perf_counter()
                 result = FfmpegTool.run(
-                    ["-init_hw_device", f"cuda:{idx}", "-filter_hw_device", f"cuda:{idx}"]
-                    + pre_input
+                    pre_input
                     + ["-i", str(inp)]
                     + post_input
                     + _codec
