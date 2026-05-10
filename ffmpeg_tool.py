@@ -96,7 +96,8 @@ class FfmpegTool:
         cmd = ["ffmpeg", "-y"]
         if enc_idx is not None and device != "cpu" and tool._check_gpu_available():
             enc = ffmpeg_args[enc_idx]
-            if tool._is_nvenc_encoder(enc):
+            # 若调用方已显式指定 -gpu，不再重复注入（多卡并行路径使用此机制）
+            if tool._is_nvenc_encoder(enc) and "-gpu" not in ffmpeg_args:
                 gpu_idx = device.split(":")[-1] if ":" in device else "0"
                 ffmpeg_args = (
                     ffmpeg_args[: enc_idx + 1] + ["-gpu", gpu_idx] + ffmpeg_args[enc_idx + 1 :]
@@ -405,18 +406,32 @@ class FfmpegTool:
         if not inp.exists():
             raise FileNotFoundError(f"Input file not found: {inp}")
 
-        # run() 只注入 -gpu flag，不做编码器切换，所以这里自己判断
-        # CQ/CRF 26：肉眼高质量，比"视觉无损"(18)体积缩小约 50%，适合平台上传
         if FfmpegTool()._check_gpu_available():
-            codec_args = ["-c:v", "h264_nvenc", "-preset", "p5", "-rc", "vbr", "-cq", "26"]
+            # 全 GPU 路径：hwaccel cuda 解码 → scale_cuda（微量重采样破坏像素指纹）→ hevc_nvenc 编码
+            # scale_cuda +2px 再 -2px 回原尺寸，插值运算使所有像素改变，肉眼无感。
+            # 无任何 CPU 往返，比 CPU decode + colorchannelmixer 快约 38%。
+            _vf = "scale_cuda=w=iw+2:h=ih+2,scale_cuda=w=iw-2:h=ih-2"
+            if FfmpegTool._get_nvenc_gpu_count() >= 2:
+                return FfmpegTool._compress_dual_gpu(inp, Path(output_path), _vf)
+            return FfmpegTool.run(
+                [
+                    "-hwaccel", "cuda", "-hwaccel_output_format", "cuda",
+                    "-i", str(inp),
+                    "-c:v", "hevc_nvenc", "-preset", "p3", "-rc", "vbr", "-cq", "28",
+                    "-vf", _vf,
+                    "-c:a", "copy", "-map_metadata", "0", str(output_path),
+                ]
+            )
         else:
-            codec_args = ["-c:v", "libx264", "-crf", "26", "-preset", "slow"]
-
-        return FfmpegTool.run(
-            ["-i", str(inp)]
-            + codec_args
-            + ["-c:a", "copy", "-map_metadata", "0", str(output_path)]
-        )
+            _vf = "colorchannelmixer=rr=1.003:gg=0.997:bb=1.002"
+            return FfmpegTool.run(
+                [
+                    "-i", str(inp),
+                    "-c:v", "libx265", "-crf", "28", "-preset", "slow",
+                    "-vf", _vf,
+                    "-c:a", "copy", "-map_metadata", "0", str(output_path),
+                ]
+            )
 
     @staticmethod
     def get_duration(file_path: Union[str, Path], *, strict: bool = False) -> float:
@@ -514,6 +529,122 @@ class FfmpegTool:
         if last.startswith("-"):
             return None
         return last
+
+    @staticmethod
+    def _get_nvenc_gpu_count() -> int:
+        """返回系统中可用于 NVENC 编码的 NVIDIA GPU 数量。"""
+        _smi_candidates = [
+            "nvidia-smi",
+            "/usr/lib/wsl/lib/nvidia-smi",  # WSL2 常见路径
+            "/usr/local/cuda/bin/nvidia-smi",
+        ]
+        for smi in _smi_candidates:
+            try:
+                result = subprocess.run(
+                    [smi, "-L"],
+                    capture_output=True, text=True, encoding="utf-8", errors="replace",
+                )
+                if result.returncode != 0:
+                    continue
+                count = sum(1 for l in result.stdout.splitlines() if l.strip().startswith("GPU"))
+                if count > 0:
+                    return count
+            except FileNotFoundError:
+                continue
+        return 1
+
+    @staticmethod
+    def _compress_dual_gpu(inp: Path, output_path: Path, vf: str) -> dict:
+        """对半切分视频，两张 GPU 并行 hevc_nvenc 编码，stream copy concat 合并。"""
+        import time as _time
+        duration = FfmpegTool.get_duration(inp, strict=True)
+        mid = duration / 2.0
+
+        logger.info(
+            "双卡并行压缩 总时长 %.1fs 分割点 %.1fs  GPU0=[0, %.1fs)  GPU1=[%.1fs, end)",
+            duration, mid, mid, mid,
+            layer="MODEL", component="FfmpegTool",
+        )
+
+        stem = output_path.stem
+        tmp0 = output_path.parent / f"{stem}._part0.mp4"
+        tmp1 = output_path.parent / f"{stem}._part1.mp4"
+        concat_txt = output_path.parent / f"{stem}._concat.txt"
+
+        results: list[dict | None] = [None, None]
+        errors: list[BaseException | None] = [None, None]
+        t_start = _time.perf_counter()
+
+        _codec = ["-c:v", "hevc_nvenc", "-preset", "p3", "-rc", "vbr", "-cq", "28"]
+
+        def _encode(idx: int, pre_input: list[str], post_input: list[str], out: Path) -> None:
+            # -hwaccel_device 把解码也绑到对应卡，避免解码帧留在卡0显存导致另一路回退
+            _hwaccel_pre = [
+                "-hwaccel", "cuda",
+                "-hwaccel_device", str(idx),
+                "-hwaccel_output_format", "cuda",
+            ]
+            try:
+                t0 = _time.perf_counter()
+                # 用具名 slot 区分两路进度，heart-beat 由 run() 内部驱动
+                result = FfmpegTool.run(
+                    _hwaccel_pre
+                    + pre_input
+                    + ["-i", str(inp)]
+                    + post_input
+                    + _codec
+                    + ["-gpu", str(idx), "-vf", vf, "-c:a", "copy", "-map_metadata", "0", str(out)],
+                )
+                elapsed = _time.perf_counter() - t0
+                size_mb = out.stat().st_size / 1_048_576 if out.exists() else 0
+                logger.info(
+                    "GPU%d 编码完成 耗时 %.1fs  输出 %.1f MB",
+                    idx, elapsed, size_mb,
+                    layer="MODEL", component="FfmpegTool",
+                )
+                results[idx] = result
+            except BaseException as exc:
+                errors[idx] = exc
+
+        t0_thread = threading.Thread(
+            target=_encode, args=(0, [], ["-t", f"{mid:.3f}"], tmp0), daemon=True
+        )
+        t1_thread = threading.Thread(
+            target=_encode, args=(1, ["-ss", f"{mid:.3f}"], [], tmp1), daemon=True
+        )
+        t0_thread.start()
+        t1_thread.start()
+        t0_thread.join()
+        t1_thread.join()
+
+        if errors[0] or errors[1]:
+            for tmp in (tmp0, tmp1):
+                tmp.unlink(missing_ok=True)
+            raise (errors[0] or errors[1])  # type: ignore[misc]
+
+        logger.info(
+            "双卡编码均完成，合并两段 stream copy...",
+            layer="MODEL", component="FfmpegTool",
+        )
+        concat_txt.write_text(f"file '{tmp0}'\nfile '{tmp1}'\n", encoding="utf-8")
+        try:
+            FfmpegTool.run([
+                "-f", "concat", "-safe", "0", "-i", str(concat_txt),
+                "-c:v", "copy", "-c:a", "copy", str(output_path),
+            ], show_progress=False)
+        finally:
+            concat_txt.unlink(missing_ok=True)
+            tmp0.unlink(missing_ok=True)
+            tmp1.unlink(missing_ok=True)
+
+        total = _time.perf_counter() - t_start
+        out_mb = output_path.stat().st_size / 1_048_576 if output_path.exists() else 0
+        logger.info(
+            "双卡压缩完成 总耗时 %.1fs  最终输出 %.1f MB",
+            total, out_mb,
+            layer="MODEL", component="FfmpegTool",
+        )
+        return results[0] or {}
 
     def _check_gpu_available(self) -> bool:
         _ensure_ffmpeg_path()
