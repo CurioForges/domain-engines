@@ -622,9 +622,11 @@ class FfmpegTool:
         t_start = _time.perf_counter()
 
         _codec = ["-c:v", "hevc_nvenc", "-preset", "p3", "-rc", "vbr", "-cq", "28"]
-        # CPU 解码 + colorchannelmixer（CPU 滤镜）+ NVENC（-gpu N 指定卡）
-        # 编码是瓶颈，解码和滤镜在 CPU 上开销可忽略；避免 hwaccel/hwupload 兼容性问题。
-        _dual_vf = "colorchannelmixer=rr=1.003:gg=0.997:bb=1.002"
+        # GPU 解码（-hwaccel_device N 与 -gpu N 一致，帧留在同一张卡上）+ scale_cuda 轻量滤镜 + NVENC 编码
+        _dual_vf = "scale_cuda=w=iw+2:h=ih+2,scale_cuda=w=iw-2:h=ih-2"
+
+        def _hwaccel(gpu_idx: int) -> list[str]:
+            return ["-hwaccel", "cuda", "-hwaccel_device", str(gpu_idx), "-hwaccel_output_format", "cuda"]
 
         def _encode(idx: int, pre_input: list[str], post_input: list[str], out: Path) -> None:
             try:
@@ -648,10 +650,10 @@ class FfmpegTool:
                 errors[idx] = exc
 
         t0_thread = threading.Thread(
-            target=_encode, args=(0, [], ["-t", f"{mid:.3f}"], tmp0), daemon=True
+            target=_encode, args=(0, _hwaccel(0), ["-t", f"{mid:.3f}"], tmp0), daemon=True
         )
         t1_thread = threading.Thread(
-            target=_encode, args=(1, ["-ss", f"{mid:.3f}"], [], tmp1), daemon=True
+            target=_encode, args=(1, ["-ss", f"{mid:.3f}"] + _hwaccel(1), [], tmp1), daemon=True
         )
         t0_thread.start()
         t1_thread.start()

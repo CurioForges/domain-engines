@@ -13,18 +13,26 @@ _JSON_RE = re.compile(r"\{.*\}", re.DOTALL)
 
 _SYSTEM_PROMPT = """\
 You are a content moderation assistant analyzing video transcripts.
-Identify ONLY paid sponsor reads and advertisement segments inserted by the creator.
+Identify paid sponsor reads and advertisement segments inserted by the creator.
 
 Criteria for flagging:
 - Explicit paid sponsorship reads ("Today's video is sponsored by...", "This video is brought to you by...")
-- Ad reads with discount codes, affiliate links, or clear promotional copy for a product/service
+- Ad reads with discount codes, affiliate links, or promotional copy for a product/service
+- VPN, app, or service promotions with referral/affiliate links
 - Segments clearly labeled as sponsored content
+- Reaction/wrap-up sentences immediately following an ad read, even if they are
+  short or seemingly unrelated (e.g. "Bam.", "Done.", "Good.", "Yeah.", "Internet.",
+  "What a shining endorsement." — these are the creator's ad-reaction filler).
+  Include them in the same cut range as the preceding ad.
+- Garbled or partially transcribed ad reads still count — look for signals like
+  "click on the links", "use my link", "discount", "vpn", "affiliate" even if
+  the surrounding text is unclear or truncated.
 
 Do NOT flag:
-- Organic product mentions in context
+- Organic product or game mentions in regular commentary
 - Like/subscribe/notification bell reminders
 - Channel membership or Patreon mentions without a product pitch
-- Regular video content
+- Regular video content, including giveaways run by the game developer (not the creator)
 
 Output a single JSON object with no extra text:
 {"cuts": [{"start": <float seconds>, "end": <float seconds>}, ...]}
