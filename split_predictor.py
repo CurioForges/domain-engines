@@ -78,11 +78,7 @@ def _check_spacy() -> bool:
 
 
 def _load_model(lang: str) -> Any | None:
-    """加载并缓存指定语言的 spaCy 模型。
-
-    模型存放在 <models_dir>/spacy/<model_name> 下，
-    models_dir 由 config.toml [models].models_dir 决定。
-    """
+    """从 <models_dir>/spacy/<model_name> 加载并缓存指定语言的 spaCy 模型。"""
     if lang in _spacy_cache:
         return _spacy_cache[lang]
 
@@ -95,57 +91,24 @@ def _load_model(lang: str) -> Any | None:
         _spacy_cache[lang] = None
         return None
 
-    spacy_dir = get_models_dir() / _SPACY_SUBDIR
-    spacy_dir.mkdir(parents=True, exist_ok=True)
-    local_model_path = spacy_dir / model_name
+    local_model_path = get_models_dir() / _SPACY_SUBDIR / model_name
+
+    if not local_model_path.exists():
+        logger.warning(
+            "spaCy 模型 %s 未找到，请运行 preload_models() 下载", model_name,
+            layer="MODEL", component="SplitPredictor",
+        )
+        _spacy_cache[lang] = None
+        return None
 
     try:
         import spacy
-
-        # 优先从 <models_dir>/spacy/<model> 加载
-        if local_model_path.exists():
-            nlp = spacy.load(str(local_model_path))
-            _spacy_cache[lang] = nlp
-            logger.info(
-                "已加载 spaCy 模型: %s (from %s)", model_name, local_model_path,
-                layer="MODEL", component="SplitPredictor",
-            )
-            return nlp
-
-        # 尝试从 site-packages 加载（已通过 pip/uv 安装的情况）
-        try:
-            nlp = spacy.load(model_name)
-            # 持久化到 <models_dir>/spacy/ 以便后续直接加载
-            nlp.to_disk(str(local_model_path))
-            logger.info(
-                "已加载 spaCy 模型: %s (site-packages → %s)", model_name, local_model_path,
-                layer="MODEL", component="SplitPredictor",
-            )
-            _spacy_cache[lang] = nlp
-            return nlp
-        except OSError:
-            pass
-
-        # 都没有，尝试下载
-        logger.info(
-            "spaCy 模型 %s 未找到，尝试下载到 %s ...", model_name, spacy_dir,
-            layer="MODEL", component="SplitPredictor",
-        )
-        import subprocess
-        import sys
-
-        subprocess.check_call(
-            [sys.executable, "-m", "spacy", "download", model_name],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        nlp = spacy.load(model_name)
-        nlp.to_disk(str(local_model_path))
-        logger.info(
-            "已下载并保存 spaCy 模型: %s → %s", model_name, local_model_path,
-            layer="MODEL", component="SplitPredictor",
-        )
+        nlp = spacy.load(str(local_model_path))
         _spacy_cache[lang] = nlp
+        logger.info(
+            "已加载 spaCy 模型: %s", model_name,
+            layer="MODEL", component="SplitPredictor",
+        )
         return nlp
     except Exception as exc:
         logger.warning(
@@ -154,6 +117,50 @@ def _load_model(lang: str) -> Any | None:
         )
         _spacy_cache[lang] = None
         return None
+
+
+def preload_models(langs: tuple[str, ...] = PREINSTALL_LANGS) -> None:
+    """下载缺失的 spaCy 模型到 checkpoints/spacy/ 并预热缓存。"""
+    if not _check_spacy():
+        return
+
+    import spacy
+    import subprocess
+    import sys
+
+    spacy_dir = get_models_dir() / _SPACY_SUBDIR
+    spacy_dir.mkdir(parents=True, exist_ok=True)
+
+    for lang in langs:
+        model_name = _LANG_TO_MODEL.get(lang)
+        if model_name is None:
+            continue
+        local_model_path = spacy_dir / model_name
+        if not local_model_path.exists():
+            logger.info(
+                "下载 spaCy 模型: %s → %s", model_name, local_model_path,
+                layer="MODEL", component="SplitPredictor",
+            )
+            try:
+                subprocess.check_call(
+                    [sys.executable, "-m", "spacy", "download", model_name],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                nlp = spacy.load(model_name)
+                nlp.to_disk(str(local_model_path))
+                logger.info(
+                    "已保存 spaCy 模型: %s → %s", model_name, local_model_path,
+                    layer="MODEL", component="SplitPredictor",
+                )
+            except Exception as exc:
+                logger.warning(
+                    "spaCy 模型 %s 下载失败: %s", model_name, exc,
+                    layer="MODEL", component="SplitPredictor",
+                )
+                continue
+        if lang not in _spacy_cache:
+            _load_model(lang)
 
 
 # ---------------------------------------------------------------------------
