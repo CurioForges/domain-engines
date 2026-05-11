@@ -74,15 +74,20 @@ class FfmpegTool:
             return {}
 
     @staticmethod
-    def run(ffmpeg_args: List[str], *, show_progress: bool = True) -> dict:
+    def run(
+        ffmpeg_args: List[str],
+        *,
+        show_progress: bool = True,
+        stall_timeout_sec: float = 120.0,
+        retries: int = 2,
+    ) -> dict:
         """执行 ffmpeg 命令，自动选择最优 GPU 设备。
 
         Args:
-            ffmpeg_args: ffmpeg 参数列表（不含前置 ``ffmpeg -y``）
-            show_progress: 是否单行刷新计时（与日志控制台格式一致）
-
-        Returns:
-            output, device, duration, size, frames, speed（解析自 stderr/stdout 时可能有）
+            ffmpeg_args:       ffmpeg 参数列表（不含前置 ``ffmpeg -y``）
+            show_progress:     是否单行刷新计时
+            stall_timeout_sec: 输出文件大小连续无增长超过此秒数则判定为停滞并 kill 重试
+            retries:           停滞后最多重试次数（0 = 不重试）
         """
         _ensure_ffmpeg_path()
         tool = FfmpegTool()
@@ -107,135 +112,164 @@ class FfmpegTool:
             cmd.extend(["-nostats", "-progress", "pipe:1"])
         cmd.extend(ffmpeg_args)
 
-        # 记录实际执行命令，便于诊断慢查询和编码器选择
-        _cmd_summary = " ".join(cmd[:20]) + (" ..." if len(cmd) > 20 else "")
-        # logger.info("exec: %s", _cmd_summary, layer="MODEL", component="FfmpegTool")
-
-        t0 = time.perf_counter()
-        stop_evt = threading.Event()
-        hb: threading.Thread | None = None
-        stderr_chunks: list[str] = []
-        stdout_chunks: list[str] = []
-        progress_state = {"line": ""}
         progress_re = re.compile(r"(time=\S+.*?speed=\S+|frame=\s*\d+.*?speed=\S+)")
 
-        proc = subprocess.Popen(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            bufsize=1,
-        )
-        _slot = f"ffmpeg_{id(proc)}"  # 心跳线程与完成行共用同一 slot
+        for attempt in range(retries + 1):
+            if out_path:
+                Path(out_path).unlink(missing_ok=True)
 
-        def _read_stderr_stream() -> None:
-            if proc.stderr is None:
-                return
-            pending = ""
-            while True:
-                ch = proc.stderr.read(1)
-                if not ch:
-                    break
-                stderr_chunks.append(ch)
-                if ch in ("\r", "\n"):
-                    text = pending.strip()
-                    pending = ""
-                    if not text:
+            t0 = time.perf_counter()
+            stop_evt = threading.Event()
+            stall_detected = threading.Event()
+            hb: threading.Thread | None = None
+            stderr_chunks: list[str] = []
+            stdout_chunks: list[str] = []
+            progress_state = {"line": ""}
+
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
+            )
+            _slot = f"ffmpeg_{id(proc)}"
+
+            def _read_stderr_stream() -> None:
+                if proc.stderr is None:
+                    return
+                pending = ""
+                while True:
+                    ch = proc.stderr.read(1)
+                    if not ch:
+                        break
+                    stderr_chunks.append(ch)
+                    if ch in ("\r", "\n"):
+                        text = pending.strip()
+                        pending = ""
+                        if not text:
+                            continue
+                        if m := progress_re.search(text):
+                            progress_state["line"] = m.group(1).strip()
+                        elif "Error" in text or "failed" in text.lower():
+                            progress_state["line"] = text
                         continue
+                    pending += ch
+                if pending.strip():
+                    text = pending.strip()
                     if m := progress_re.search(text):
                         progress_state["line"] = m.group(1).strip()
                     elif "Error" in text or "failed" in text.lower():
                         progress_state["line"] = text
-                    continue
-                pending += ch
-            if pending.strip():
-                text = pending.strip()
-                if m := progress_re.search(text):
-                    progress_state["line"] = m.group(1).strip()
-                elif "Error" in text or "failed" in text.lower():
-                    progress_state["line"] = text
 
-        stderr_reader = threading.Thread(target=_read_stderr_stream, daemon=True)
-        stderr_reader.start()
+            stderr_reader = threading.Thread(target=_read_stderr_stream, daemon=True)
+            stderr_reader.start()
 
-        def _read_stdout_progress() -> None:
-            """逐行读取 stdout；-progress pipe:1 时解析结构化进度。"""
-            if proc.stdout is None:
-                return
-            while True:
-                raw_line = proc.stdout.readline()
-                if not raw_line:
-                    break
-                stdout_chunks.append(raw_line)
-                line = raw_line.strip()
-                if not line or "=" not in line:
-                    continue
-                key, _, val = line.partition("=")
-                if key == "out_time" and val and val != "N/A":
-                    # 00:01:23.456789 → 00:01:23.45
-                    if "." in val:
-                        base, frac = val.rsplit(".", 1)
-                        val = f"{base}.{frac[:2]}"
-                    progress_state["out_time"] = val
-                elif key == "speed" and val and val != "N/A":
-                    progress_state["speed_val"] = val
-                elif key == "progress":
-                    t = progress_state.get("out_time", "")
-                    s = progress_state.get("speed_val", "")
-                    parts = []
-                    if t:
-                        parts.append(f"time={t}")
-                    if s:
-                        parts.append(f"speed={s}")
-                    if parts:
-                        progress_state["line"] = "  ".join(parts)
+            def _read_stdout_progress() -> None:
+                if proc.stdout is None:
+                    return
+                while True:
+                    raw_line = proc.stdout.readline()
+                    if not raw_line:
+                        break
+                    stdout_chunks.append(raw_line)
+                    line = raw_line.strip()
+                    if not line or "=" not in line:
+                        continue
+                    key, _, val = line.partition("=")
+                    if key == "out_time" and val and val != "N/A":
+                        if "." in val:
+                            base, frac = val.rsplit(".", 1)
+                            val = f"{base}.{frac[:2]}"
+                        progress_state["out_time"] = val
+                    elif key == "speed" and val and val != "N/A":
+                        progress_state["speed_val"] = val
+                    elif key == "progress":
+                        t = progress_state.get("out_time", "")
+                        s = progress_state.get("speed_val", "")
+                        parts = []
+                        if t:
+                            parts.append(f"time={t}")
+                        if s:
+                            parts.append(f"speed={s}")
+                        if parts:
+                            progress_state["line"] = "  ".join(parts)
 
-        stdout_reader = threading.Thread(target=_read_stdout_progress, daemon=True)
-        stdout_reader.start()
+            stdout_reader = threading.Thread(target=_read_stdout_progress, daemon=True)
+            stdout_reader.start()
 
-        def _progress_heartbeat() -> None:
-            while True:
-                if stop_evt.is_set():
-                    break
-                elapsed = time.perf_counter() - t0
-                local_line = progress_state.get("line", "").strip()
-                size_part = ""
-                if out_path:
+            def _progress_heartbeat() -> None:
+                last_sz = -1
+                last_sz_ts = time.perf_counter()
+                while True:
+                    if stop_evt.is_set():
+                        break
+                    elapsed = time.perf_counter() - t0
+                    local_line = progress_state.get("line", "").strip()
+                    size_part = ""
+                    if out_path:
+                        try:
+                            sz = Path(out_path).stat().st_size
+                            size_part = f" | {sz / 1_048_576:.2f} MB"
+                            if sz != last_sz:
+                                last_sz = sz
+                                last_sz_ts = time.perf_counter()
+                            elif stall_timeout_sec > 0 and last_sz >= 0:
+                                idle = time.perf_counter() - last_sz_ts
+                                if idle >= stall_timeout_sec:
+                                    stall_detected.set()
+                                    try:
+                                        proc.kill()
+                                    except Exception:
+                                        pass
+                                    break
+                        except OSError:
+                            pass
+                    msg = f"进行中 {elapsed:8.1f} 秒{size_part}"
+                    if local_line:
+                        msg = f"{msg} | {local_line}"
                     try:
-                        sz = Path(out_path).stat().st_size
-                        size_part = f" | {sz / 1_048_576:.2f} MB"
-                    except OSError:
+                        logger.info(
+                            msg,
+                            layer="MODEL",
+                            component="FfmpegTool",
+                            console_line_refresh=True,
+                            console_refresh_slot=_slot,
+                        )
+                    except Exception:
                         pass
-                msg = f"进行中 {elapsed:8.1f} 秒{size_part}"
-                if local_line:
-                    msg = f"{msg} | {local_line}"
-                try:
-                    logger.info(
-                        msg,
-                        layer="MODEL",
-                        component="FfmpegTool",
-                        console_line_refresh=True,
-                        console_refresh_slot=_slot,
+                    if stop_evt.wait(refresh):
+                        break
+
+            if refresh > 0:
+                hb = threading.Thread(target=_progress_heartbeat, daemon=True)
+                hb.start()
+
+            try:
+                return_code = proc.wait()
+                stdout_reader.join(timeout=2.0)
+                stderr_reader.join(timeout=2.0)
+            finally:
+                stop_evt.set()
+                if hb is not None:
+                    hb.join(timeout=2.0)
+
+            if stall_detected.is_set():
+                if out_path:
+                    Path(out_path).unlink(missing_ok=True)
+                if attempt < retries:
+                    logger.warning(
+                        "ffmpeg 停滞 %.0fs 无输出增长，kill 后第 %d/%d 次重试",
+                        stall_timeout_sec, attempt + 1, retries,
+                        layer="MODEL", component="FfmpegTool",
                     )
-                except Exception:
-                    pass
-                if stop_evt.wait(refresh):
-                    break
+                    finalize_console_refresh_line(slot=_slot)
+                    continue
+                raise RuntimeError(f"ffmpeg 停滞重试 {retries} 次后放弃")
 
-        if refresh > 0:
-            hb = threading.Thread(target=_progress_heartbeat, daemon=True)
-            hb.start()
-
-        try:
-            return_code = proc.wait()
-            stdout_reader.join(timeout=2.0)
-            stderr_reader.join(timeout=2.0)
-        finally:
-            stop_evt.set()
-            if hb is not None:
-                hb.join(timeout=2.0)
+            break  # 正常完成，退出重试循环
 
         stdout_text = "".join(stdout_chunks)
 
