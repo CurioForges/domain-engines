@@ -46,7 +46,7 @@ class ContentReviewEngine(LLMBaseEngine):
     infer() 输出：list[dict]，每条为 {"start": float, "end": float}
     """
 
-    _MODEL_NAME = "gemma4:latest"
+    _MODEL_NAME = "gemma4:31b"
     _THINK = True
 
     _INFERENCE_PARAMS = {
