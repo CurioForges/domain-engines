@@ -19,7 +19,7 @@ class TranslationEngine(LLMBaseEngine):
     _INFERENCE_PARAMS = {
         "temperature": 0.1,
         "top_p": 0.9,
-        "num_ctx": 8192,
+        "num_ctx": 131072,
     }
 
     # 保留最近 N 组译文对作为 few-shot 上下文，避免长会话污染。

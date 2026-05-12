@@ -40,7 +40,7 @@ class GlossaryEngine(LLMBaseEngine):
     _INFERENCE_PARAMS = {
         "temperature": 0.1,
         "top_p": 0.9,
-        "num_ctx": 8192,
+        "num_ctx": 131072,
     }
 
     _DEFAULT_KB_DIR = Path("data/knowledge")
