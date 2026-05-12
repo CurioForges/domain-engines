@@ -452,10 +452,7 @@ class FfmpegTool:
             )
 
         if FfmpegTool()._check_gpu_available():
-            # 全 GPU 路径：hwaccel cuda 解码 → scale_cuda（微量重采样破坏像素指纹）→ hevc_nvenc 编码
-            # scale_cuda +2px 再 -2px 回原尺寸，插值运算使所有像素改变，肉眼无感。
-            # 无任何 CPU 往返，比 CPU decode + colorchannelmixer 快约 38%。
-            _vf = "scale_cuda=w=iw+2:h=ih+2,scale_cuda=w=iw-2:h=ih-2"
+            # NVDEC 解码 → 帧留显存 → hevc_nvenc 编码，全程 GPU 直通
             try:
                 if FfmpegTool._get_nvenc_gpu_count() >= 2:
                     return FfmpegTool._compress_dual_gpu(inp, Path(output_path))
@@ -464,7 +461,6 @@ class FfmpegTool:
                         "-hwaccel", "cuda", "-hwaccel_output_format", "cuda",
                         "-i", str(inp),
                         "-c:v", "hevc_nvenc", "-preset", "p3", "-rc", "vbr", "-cq", "28",
-                        "-vf", _vf,
                         "-c:a", "copy", "-map_metadata", "0", str(output_path),
                     ]
                 )
@@ -622,9 +618,7 @@ class FfmpegTool:
         t_start = _time.perf_counter()
 
         _codec = ["-c:v", "hevc_nvenc", "-preset", "p3", "-rc", "vbr", "-cq", "28"]
-        # GPU 解码（-hwaccel_device N 与 -gpu N 一致，帧留在同一张卡上）+ scale_cuda 轻量滤镜 + NVENC 编码
-        _dual_vf = "scale_cuda=w=iw+2:h=ih+2,scale_cuda=w=iw-2:h=ih-2"
-
+        # NVDEC 解码 → 帧留显存 → NVENC 编码，全程 GPU 直通，无 CPU 往返
         def _hwaccel(gpu_idx: int) -> list[str]:
             return ["-hwaccel", "cuda", "-hwaccel_device", str(gpu_idx), "-hwaccel_output_format", "cuda"]
 
@@ -636,7 +630,7 @@ class FfmpegTool:
                     + ["-i", str(inp)]
                     + post_input
                     + _codec
-                    + ["-gpu", str(idx), "-vf", _dual_vf, "-c:a", "copy", "-map_metadata", "0", str(out)],
+                    + ["-gpu", str(idx), "-c:a", "copy", "-map_metadata", "0", str(out)],
                 )
                 elapsed = _time.perf_counter() - t0
                 size_mb = out.stat().st_size / 1_048_576 if out.exists() else 0
