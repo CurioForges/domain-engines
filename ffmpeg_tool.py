@@ -430,7 +430,9 @@ class FfmpegTool:
         input_path: Union[str, Path],
         output_path: Union[str, Path],
     ) -> dict:
-        """视觉无损重压缩：CQ 18 (NVENC) / CRF 18 (x264)，音频流直通，不改变分辨率。
+        """GPU 重压缩：NVDEC 解码 → hevc_nvenc 编码，全程显存直通，无 CPU 回退。
+
+        失败时直接抛出，由调用方决定是否保留原文件继续流程。
 
         Args:
             input_path:  源视频路径
@@ -440,40 +442,56 @@ class FfmpegTool:
         if not inp.exists():
             raise FileNotFoundError(f"Input file not found: {inp}")
 
-        def _cpu_fallback() -> dict:
-            _vf = "colorchannelmixer=rr=1.003:gg=0.997:bb=1.002"
-            return FfmpegTool.run(
-                [
-                    "-i", str(inp),
-                    "-c:v", "libx265", "-crf", "28", "-preset", "slow",
-                    "-vf", _vf,
-                    "-c:a", "copy", "-map_metadata", "0", str(output_path),
-                ]
-            )
+        if not FfmpegTool()._check_gpu_available():
+            raise RuntimeError("hevc_nvenc 不可用，无法执行 GPU 压缩")
 
-        if FfmpegTool()._check_gpu_available():
-            # NVDEC 解码 → 帧留显存 → hevc_nvenc 编码，全程 GPU 直通
-            try:
-                if FfmpegTool._get_nvenc_gpu_count() >= 2:
-                    return FfmpegTool._compress_dual_gpu(inp, Path(output_path))
-                return FfmpegTool.run(
-                    [
-                        "-hwaccel", "cuda", "-hwaccel_output_format", "cuda",
-                        "-i", str(inp),
-                        "-c:v", "hevc_nvenc", "-preset", "p3", "-rc", "vbr", "-cq", "28",
-                        "-c:a", "copy", "-map_metadata", "0", str(output_path),
-                    ]
-                )
-            except Exception as _gpu_exc:
-                logger.warning(
-                    "GPU 压缩失败，降级 CPU libx265 重试 err=%s",
-                    str(_gpu_exc).splitlines()[-1],
-                    layer="MODEL", component="FfmpegTool",
-                )
-                Path(output_path).unlink(missing_ok=True)
-                return _cpu_fallback()
-        else:
-            return _cpu_fallback()
+        # NVDEC 解码 → 帧留显存 → hevc_nvenc 编码，全程 GPU 直通
+        if FfmpegTool._get_nvenc_gpu_count() >= 2:
+            return FfmpegTool._compress_dual_gpu(inp, Path(output_path))
+        return FfmpegTool.run(
+            [
+                "-hwaccel", "cuda", "-hwaccel_output_format", "cuda",
+                "-i", str(inp),
+                "-c:v", "hevc_nvenc", "-preset", "p3", "-rc", "vbr", "-cq", "28",
+                "-c:a", "copy", "-map_metadata", "0", str(output_path),
+            ]
+        )
+
+    @staticmethod
+    def fingerprint_break(
+        input_path: Union[str, Path],
+        output_path: Union[str, Path],
+    ) -> dict:
+        """【未接入主管线】GPU 指纹破坏转码备用方法。
+
+        主管线两次 hevc_nvenc 重编码已足够破坏音频指纹，视觉指纹破坏目前未启用。
+        如未来 Bilibili 出现重复视频检测问题，可在 S16 压缩之后调用此方法。
+
+        scale_cuda -2px 单 pass 插值，所有像素改变，帧内容肉眼无差。
+        单进程单 GPU，避免并发 CUDA filter graph 初始化冲突。失败直接抛出，无 CPU 回退。
+
+        Args:
+            input_path:  源视频路径
+            output_path: 输出路径
+        """
+        inp = Path(input_path)
+        if not inp.exists():
+            raise FileNotFoundError(f"Input file not found: {inp}")
+
+        if not FfmpegTool()._check_gpu_available():
+            raise RuntimeError("hevc_nvenc 不可用，无法执行 GPU 指纹破坏转码")
+
+        # scale_cuda -2px：单 pass 插值扰动所有像素，比双 pass 快一倍
+        # 单进程单 GPU，避免并发 CUDA filter graph 初始化冲突
+        return FfmpegTool.run(
+            [
+                "-hwaccel", "cuda", "-hwaccel_output_format", "cuda",
+                "-i", str(inp),
+                "-vf", "scale_cuda=w=iw-2:h=ih-2",
+                "-c:v", "hevc_nvenc", "-preset", "p3", "-rc", "vbr", "-cq", "28",
+                "-c:a", "copy", "-map_metadata", "0", str(output_path),
+            ]
+        )
 
     @staticmethod
     def get_duration(file_path: Union[str, Path], *, strict: bool = False) -> float:
