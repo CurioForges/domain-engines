@@ -11,6 +11,7 @@ import soundfile as sf
 import torch
 import torchaudio
 
+from src.common import logger
 from .base import BaseModel
 
 
@@ -202,22 +203,40 @@ class IndexTTSEngine(BaseModel):
                 except Exception:
                     pass
 
-        with self._quiet_wetext_loggers():
-            self.model.infer(
-                spk_audio_prompt=str(ref_path),
-                text=text,
-                output_path=str(output_path),
-                emo_audio_prompt=emo_path,
-                emo_alpha=emo_alpha if emo_path else 1.0,
-                **self._INFERENCE_PARAMS,
-            )
+        _MIN_DUR  = 0.15  # 低于此值视为静音/空输出，触发重试
+        _MAX_RETRY = 2
+        last_exc: Exception | None = None
+        for _attempt in range(_MAX_RETRY):
+            try:
+                with self._quiet_wetext_loggers():
+                    self.model.infer(
+                        spk_audio_prompt=str(ref_path),
+                        text=text,
+                        output_path=str(output_path),
+                        emo_audio_prompt=emo_path,
+                        emo_alpha=emo_alpha if emo_path else 1.0,
+                        **self._INFERENCE_PARAMS,
+                    )
+                self._trim_trailing_silence(output_path)
+                audio_data, sr = sf.read(str(output_path))
+                duration = len(audio_data) / sr
+                if duration >= _MIN_DUR:
+                    return {"path": str(output_path), "duration": duration}
+                logger.warning(
+                    "IndexTTS 产出过短 attempt=%s dur=%.3fs text=%r，重试",
+                    _attempt + 1, duration, text[:40], layer="ENGINE", component="IndexTTSEngine",
+                )
+            except Exception as exc:
+                last_exc = exc
+                logger.warning(
+                    "IndexTTS 推理异常 attempt=%s err=%s，重试",
+                    _attempt + 1, exc, layer="ENGINE", component="IndexTTSEngine",
+                )
 
-        self._trim_trailing_silence(output_path)
-
-        audio_data, sr = sf.read(str(output_path))
-        duration = len(audio_data) / sr
-
-        return {"path": str(output_path), "duration": duration}
+        raise RuntimeError(
+            f"IndexTTS 推理失败（{_MAX_RETRY} 次均未产出有效音频）"
+            + (f"：{last_exc}" if last_exc else "：音频过短")
+        )
 
     def _release_resources(self) -> None:
         if self.model is not None:
