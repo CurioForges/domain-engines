@@ -462,10 +462,13 @@ class FfmpegTool:
         input_path: Union[str, Path],
         output_path: Union[str, Path],
     ) -> dict:
-        """GPU 指纹破坏转码：scale_cuda ±2px 扰动所有像素，防止平台感知哈希匹配。
+        """【未接入主管线】GPU 指纹破坏转码备用方法。
 
-        与 compress() 独立：compress 不带滤镜保证速度，fingerprint_break 专职像素扰动。
-        失败直接抛出，无 CPU 回退。
+        主管线两次 hevc_nvenc 重编码已足够破坏音频指纹，视觉指纹破坏目前未启用。
+        如未来 Bilibili 出现重复视频检测问题，可在 S16 压缩之后调用此方法。
+
+        scale_cuda -2px 单 pass 插值，所有像素改变，帧内容肉眼无差。
+        单进程单 GPU，避免并发 CUDA filter graph 初始化冲突。失败直接抛出，无 CPU 回退。
 
         Args:
             input_path:  源视频路径
