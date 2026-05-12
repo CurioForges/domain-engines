@@ -52,7 +52,7 @@ class ContentReviewEngine(LLMBaseEngine):
     _INFERENCE_PARAMS = {
         "temperature": 0.1,
         "top_p": 0.9,
-        "num_ctx": 16384,
+        "num_ctx": 131072,
     }
 
     def _infer_impl(  # type: ignore[override]

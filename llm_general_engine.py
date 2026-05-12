@@ -14,9 +14,9 @@ class LLMGeneralEngine(LLMBaseEngine):
     # _MODEL_NAME = "gemma2:27b"
 
     _INFERENCE_PARAMS = {
-        "temperature": 0.2,   # 低温度：纠错/规划/元数据等需稳定、少发挥
+        "temperature": 0.2,
         "top_p": 0.9,
-        "num_ctx": 8192,      # 更大上下文，适合长文本任务
+        "num_ctx": 131072,
     }
 
     def _infer_impl( # type: ignore
