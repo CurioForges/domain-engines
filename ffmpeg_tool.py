@@ -458,6 +458,39 @@ class FfmpegTool:
         )
 
     @staticmethod
+    def fingerprint_break(
+        input_path: Union[str, Path],
+        output_path: Union[str, Path],
+    ) -> dict:
+        """GPU 指纹破坏转码：scale_cuda ±2px 扰动所有像素，防止平台感知哈希匹配。
+
+        与 compress() 独立：compress 不带滤镜保证速度，fingerprint_break 专职像素扰动。
+        失败直接抛出，无 CPU 回退。
+
+        Args:
+            input_path:  源视频路径
+            output_path: 输出路径
+        """
+        inp = Path(input_path)
+        if not inp.exists():
+            raise FileNotFoundError(f"Input file not found: {inp}")
+
+        if not FfmpegTool()._check_gpu_available():
+            raise RuntimeError("hevc_nvenc 不可用，无法执行 GPU 指纹破坏转码")
+
+        # scale_cuda -2px：单 pass 插值扰动所有像素，比双 pass 快一倍
+        # 单进程单 GPU，避免并发 CUDA filter graph 初始化冲突
+        return FfmpegTool.run(
+            [
+                "-hwaccel", "cuda", "-hwaccel_output_format", "cuda",
+                "-i", str(inp),
+                "-vf", "scale_cuda=w=iw-2:h=ih-2",
+                "-c:v", "hevc_nvenc", "-preset", "p3", "-rc", "vbr", "-cq", "28",
+                "-c:a", "copy", "-map_metadata", "0", str(output_path),
+            ]
+        )
+
+    @staticmethod
     def get_duration(file_path: Union[str, Path], *, strict: bool = False) -> float:
         """获取媒体文件时长（秒）。
 
