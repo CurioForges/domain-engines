@@ -9,8 +9,8 @@ class LLMGeneralEngine(LLMBaseEngine):
     支持系统提示词、对话历史、流式输出
     """
 
-    _MODEL_NAME = "gemma4:31b"
-    # _MODEL_NAME = "qwen3.6:27b"
+    # _MODEL_NAME = "gemma4:31b"
+    _MODEL_NAME = "qwen3.6:27b"
     # _MODEL_NAME = "gemma2:27b"
 
     _INFERENCE_PARAMS = {
