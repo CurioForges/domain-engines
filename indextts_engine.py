@@ -42,7 +42,7 @@ class IndexTTSEngine(BaseModel):
         "top_p": 0.8,
         "top_k": 30,
         "temperature": 0.8,       # 降低随机性，减少 attention 回头复读
-        "repetition_penalty": 10.0,
+        "repetition_penalty": 1.3,
         "num_beams": 3,
         "max_mel_tokens": 2000,   # 默认 600 (~6–8s)，长句触顶后模型易复读；扩至 ~20s
     }
