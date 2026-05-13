@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import contextlib
 import logging
-import os
 import re
 import threading
 from pathlib import Path
@@ -12,8 +11,9 @@ import soundfile as sf
 import torch
 import torchaudio
 
-from src.common import logger
 from .base import BaseModel
+
+
 
 
 class IndexTTSEngine(BaseModel):
@@ -40,12 +40,13 @@ class IndexTTSEngine(BaseModel):
     _INFERENCE_PARAMS = {
         "top_p": 0.8,
         "top_k": 30,
-        "temperature": 0.8,
+        "temperature": 0.8,       # 降低随机性，减少 attention 回头复读
         "repetition_penalty": 10.0,
         "num_beams": 3,
-        "max_mel_tokens": 2000,
+        "max_mel_tokens": 2000,   # 默认 600 (~6–8s)，长句触顶后模型易复读；扩至 ~20s
     }
 
+    # tn.processor 给每个 Normalizer 创建的 logger 名称，推理时产生大量 INFO 噪声
     _WETEXT_LOGGER_NAMES = ("wetext-zh_normalizer", "wetext-en_normalizer")
 
     _ACRONYM_RE = re.compile(r"\b([A-Z]{2,})\b")
@@ -61,7 +62,17 @@ class IndexTTSEngine(BaseModel):
     @staticmethod
     @contextlib.contextmanager
     def _quiet_wetext_loggers():
-        """临时静默 WETEXT 规范化日志，避免污染任务输出。"""
+        """临时静默 WETEXT 规范化日志，避免污染任务输出。
+
+        tn/processor.py 的 build_fst() 在每次调用时会执行：
+          logger.setLevel(logging.INFO)   ← 覆盖我们的 ERROR 设置
+          logger.addHandler(StreamHandler(...))  ← 每次追加新 handler
+        仅靠 setLevel 不够，需要挂 Filter 拦截所有记录。
+
+        线程安全：多实例并发时每个实例各持独立 _block filter 对象，
+        _WETEXT_LOCK 仅在 addFilter/removeFilter 的极短操作上持锁，
+        不在 yield（推理期间）持锁，两路推理可真正并行。
+        """
 
         class _Block(logging.Filter):
             def filter(self, record: logging.LogRecord) -> bool:
@@ -81,20 +92,6 @@ class IndexTTSEngine(BaseModel):
                 for name in IndexTTSEngine._WETEXT_LOGGER_NAMES:
                     logging.getLogger(name).removeFilter(_block)
 
-    @staticmethod
-    @contextlib.contextmanager
-    def _suppress_tqdm():
-        """临时禁用 tqdm 进度条（通过 TQDM_DISABLE 环境变量，覆盖所有子模块）。"""
-        prev = os.environ.get("TQDM_DISABLE")
-        os.environ["TQDM_DISABLE"] = "1"
-        try:
-            yield
-        finally:
-            if prev is None:
-                os.environ.pop("TQDM_DISABLE", None)
-            else:
-                os.environ["TQDM_DISABLE"] = prev
-
     def __init__(self, device_id: Optional[int] = None) -> None:
         super().__init__()
         self.model_name = self._MODEL_NAME
@@ -102,6 +99,7 @@ class IndexTTSEngine(BaseModel):
             self.device = f"cuda:{device_id}" if device_id >= 0 else "cpu"
 
     def _load_impl(self, device_id: Optional[str] = None) -> None:
+        import os
         import sys
         from src.common.config import get_models_dir
 
@@ -125,13 +123,14 @@ class IndexTTSEngine(BaseModel):
                 f"--local-dir {model_dir}"
             )
 
+        # infer_v2 在模块级设置了相对路径的 HF_HUB_CACHE，需要覆盖为绝对路径。
         hf_cache = get_models_dir() / "hf_cache"
         hf_cache.mkdir(parents=True, exist_ok=True)
         os.environ["HF_HUB_CACHE"] = str(hf_cache)
 
         from indextts.infer_v2 import IndexTTS2  # type: ignore # noqa: PLC0415
 
-        with self._suppress_tqdm(), self._quiet_wetext_loggers():
+        with self._quiet_wetext_loggers():
             self.model = IndexTTS2(
                 cfg_path=str(cfg_path),
                 model_dir=str(model_dir),
@@ -142,16 +141,17 @@ class IndexTTSEngine(BaseModel):
         self._model_source = str(cfg_path)
         self._model_cache_path = str(model_dir.resolve())
 
+
     def _trim_trailing_silence(self, path: Path, top_db: float = 35.0) -> None:
-        """尾部静音裁剪，原地修改文件。"""
+        """Trim trailing silence from audio file in-place."""
         audio, sr = torchaudio.load(str(path))
-        frame_len = max(1, int(sr * 0.01))
+        frame_len = max(1, int(sr * 0.01))  # 10ms frames
         n_frames = audio.shape[1] // frame_len
         if n_frames == 0:
             return
 
         frames = audio[:, :n_frames * frame_len].reshape(audio.shape[0], n_frames, frame_len)
-        rms = frames.float().pow(2).mean(dim=-1).sqrt().max(dim=0).values
+        rms = frames.float().pow(2).mean(dim=-1).sqrt().max(dim=0).values  # [n_frames]
 
         ref = rms.max().item()
         if ref == 0:
@@ -163,7 +163,7 @@ class IndexTTSEngine(BaseModel):
             return
 
         last_frame = nonsilent[-1].item()
-        keep = min((last_frame + 5) * frame_len, audio.shape[1])
+        keep = min((last_frame + 5) * frame_len, audio.shape[1])  # 50ms buffer
         if keep >= audio.shape[1]:
             return
 
@@ -202,7 +202,7 @@ class IndexTTSEngine(BaseModel):
                 except Exception:
                     pass
 
-        with self._suppress_tqdm(), self._quiet_wetext_loggers():
+        with self._quiet_wetext_loggers():
             self.model.infer(
                 spk_audio_prompt=str(ref_path),
                 text=text,
