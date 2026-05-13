@@ -180,7 +180,9 @@ class WhisperXEngine(BaseModel):
     _GAP_FILL_THRESHOLD_SEC: float = 2.0    # 超过此时长的空白才触发补充识别
     _GAP_FILL_NO_SPEECH_THRESHOLD: float = 0.1  # 比常规 0.35 更激进，减少漏识别
     _GAP_FILL_MIN_RMS_DB: float = -40.0     # 无已识别 segment 时的兜底静音阈值（极少触发）
-    _GAP_FILL_RMS_MARGIN: float = 20.0      # 动态阈值容差：gap 比 segment p10 低超过此值则跳过
+    _GAP_FILL_RMS_MARGIN: float = 10.0      # 动态阈值容差：gap 比 segment p10 低超过此值则跳过
+    _GAP_FILL_MIN_AVG_LOGPROB: float = -0.3  # gap-fill 段最低平均对数概率，低于此值视为低置信度幻听
+
 
     def _fill_asr_gaps(
         self,
@@ -318,7 +320,10 @@ class WhisperXEngine(BaseModel):
                     gap_result = {
                         "language": _info.language,
                         "segments": [
-                            {"start": s.start, "end": s.end, "text": s.text}
+                            {
+                                "start": s.start, "end": s.end, "text": s.text,
+                                "avg_logprob": s.avg_logprob,
+                            }
                             for s in _seg_iter
                         ],
                     }
@@ -355,11 +360,23 @@ class WhisperXEngine(BaseModel):
                             if w.get("end") is not None:
                                 w["end"] = float(w["end"]) + gap_start
 
-                    current.extend(gap_segs)
-                    added += len(gap_segs)
+                    accepted: list[dict] = []
+                    for seg in gap_segs:
+                        lp = float(seg.get("avg_logprob") or -1.0)
+                        if lp < self._GAP_FILL_MIN_AVG_LOGPROB:
+                            logger.info(
+                                "ASR gap fill 丢弃低置信段: [%.2fs→%.2fs] avg_logprob=%.2f < %.2f text=%r",
+                                float(seg.get("start") or 0), float(seg.get("end") or 0),
+                                lp, self._GAP_FILL_MIN_AVG_LOGPROB, seg.get("text", "")[:30],
+                                layer="MODEL", component="WhisperXEngine",
+                            )
+                        else:
+                            accepted.append(seg)
+                    current.extend(accepted)
+                    added += len(accepted)
                     logger.info(
-                        "ASR gap fill 第%d轮完成: [%.2fs→%.2fs] 补充 %d 段",
-                        _round, gap_start, gap_end, len(gap_segs),
+                        "ASR gap fill 第%d轮完成: [%.2fs→%.2fs] 识别 %d 段 / 通过置信度 %d 段",
+                        _round, gap_start, gap_end, len(gap_segs), len(accepted),
                         layer="MODEL", component="WhisperXEngine",
                     )
                 except Exception as exc:
@@ -603,6 +620,25 @@ class WhisperXEngine(BaseModel):
                 "words": list(w_list),
             }
 
+        def _punct_split_words(words: list[dict]) -> list[list[dict]]:
+            """按句末标点（.?!）切分 word 列表。
+
+            返回 len>1 的子列表表示成功切分；返回空列表表示无可用切点。
+            尾部无标点的残余词并入最后一个有标点的段。
+            """
+            chunks: list[list[dict]] = []
+            buf: list[dict] = []
+            for w in words:
+                buf.append(w)
+                if str(w.get("word", "")).rstrip().endswith((".", "?", "!")):
+                    chunks.append(buf)
+                    buf = []
+            if buf and chunks:
+                chunks[-1].extend(buf)
+            elif buf:
+                return []
+            return chunks if len(chunks) > 1 else []
+
         # ── Phase 1: 修复语义断裂的边界 ──────────────────────────────
         repaired: list[dict] = []
         for seg in segments:
@@ -647,6 +683,10 @@ class WhisperXEngine(BaseModel):
             repaired.append(seg)
 
         # ── Phase 2: 拆分超长 segment ────────────────────────────────
+        # 策略（按优先级）：
+        #   1. 按句末标点（.?!）切分 → 可能产生多个子段
+        #   2. 仍超长的子段用依存句法再切一刀
+        #   3. 仍超长则保留原样，不强制硬切
         result: list[dict] = []
         for seg in repaired:
             words = list(seg.get("words") or [])
@@ -659,32 +699,26 @@ class WhisperXEngine(BaseModel):
                 result.append(seg)
                 continue
 
-            buf: list[dict] = []
-            for w in words:
-                buf.append(w)
-                buf_dur = float(buf[-1].get("end") or 0) - float(buf[0].get("start") or 0)
+            # 第一优先：按标点切
+            punct_chunks = _punct_split_words(words)
+            candidates: list[list[dict]] = punct_chunks if punct_chunks else [words]
 
-                if buf_dur >= max_duration:
-                    min_keep = max(1, len(buf) // 3)
-                    cut_idx: int | None = None
+            # 第二优先：对仍超长的子段用依存句法切一刀
+            for chunk in candidates:
+                chunk_dur = float(chunk[-1].get("end") or 0) - float(chunk[0].get("start") or 0)
+                if chunk_dur < max_duration or predictor is None:
+                    result.append(_make_seg(chunk))
+                    continue
 
-                    if predictor is not None:
-                        cut_idx = predictor.best_split_index(buf, min_keep)
-
-                    # 回退：_FUNC_WORDS 黑名单回溯
-                    if cut_idx is None:
-                        cut_idx = len(buf) - 1
-                        for i in range(len(buf) - 1, min_keep - 1, -1):
-                            w_text = str(buf[i].get("word", "")).strip().rstrip(".,!?;:").lower()
-                            if w_text and w_text not in _FUNC_WORDS:
-                                cut_idx = i
-                                break
-
-                    result.append(_make_seg(buf[: cut_idx + 1]))
-                    buf = buf[cut_idx + 1 :]
-
-            if buf:
-                result.append(_make_seg(buf))
+                cut_idx = predictor.best_split_index(chunk, max(1, len(chunk) // 3))
+                if cut_idx is not None:
+                    result.append(_make_seg(chunk[: cut_idx + 1]))
+                    tail = chunk[cut_idx + 1 :]
+                    if tail:
+                        result.append(_make_seg(tail))
+                else:
+                    # 第三优先：无可用切点，保留原样
+                    result.append(_make_seg(chunk))
 
         # 最终清理：去除所有 word token 尾部的省略号（句内迟疑标记，对翻译无意义）
         for seg in result:
