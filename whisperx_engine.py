@@ -731,7 +731,15 @@ class WhisperXEngine(BaseModel):
             if dirty:
                 seg["text"] = _join_words(seg["words"])
 
-        return result
+        # 过滤空文本段（省略号清理后所有 token 变空、或 alignment 产出空段）
+        non_empty = [s for s in result if str(s.get("text") or "").strip()]
+        if len(non_empty) < len(result):
+            logger.debug(
+                "WhisperX _split_multi_sentence_segments 过滤空文本段 %d 句",
+                len(result) - len(non_empty),
+                layer="MODEL", component="WhisperXEngine",
+            )
+        return non_empty
 
     @staticmethod
     def _interpolate_missing_timestamps(

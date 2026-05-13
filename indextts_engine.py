@@ -262,6 +262,8 @@ class IndexTTSEngine(BaseModel):
     # ── 复读检测：faster-whisper tiny，按 device 缓存（与 TTS 同卡）──────────
     _asr_models: ClassVar[dict[str, Any]] = {}
     _asr_model_lock: ClassVar[threading.Lock] = threading.Lock()
+    # faster-whisper 同一实例不支持并发推理，每 device 一把推理锁串行化转录调用
+    _asr_infer_locks: ClassVar[dict[str, threading.Lock]] = {}
 
     @classmethod
     def _get_asr_model(cls, device: str = "cpu") -> Any:
@@ -278,6 +280,7 @@ class IndexTTSEngine(BaseModel):
                     cls._asr_models[device] = WhisperModel(
                         "tiny", device=device, compute_type=compute_type,
                     )
+                    cls._asr_infer_locks[device] = threading.Lock()
         return cls._asr_models[device]
 
     @classmethod
@@ -292,8 +295,10 @@ class IndexTTSEngine(BaseModel):
             return False
         try:
             model = cls._get_asr_model(device)
-            segs, _ = model.transcribe(str(path), language="zh", beam_size=1)
-            transcription = "".join(s.text for s in segs)
+            infer_lock = cls._asr_infer_locks.get(device) or cls._asr_model_lock
+            with infer_lock:
+                segs, _ = model.transcribe(str(path), language="zh", beam_size=1)
+                transcription = "".join(s.text for s in segs)
             # 去掉标点/空格，只保留字符
             tr_chars = re.sub(r"[^\u4e00-\u9fff0-9a-zA-Z]", "", transcription)
             if not tr_chars:
