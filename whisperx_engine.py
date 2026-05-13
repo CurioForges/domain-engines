@@ -1,13 +1,12 @@
 import contextlib
 import re
 from pathlib import Path
-from typing import Any, Iterator, List, Optional, Union
+from typing import Any, Iterator, Optional, Union
 
 import torch
 
 from .base import BaseModel
 from src.common import logger
-
 
 _PUNCT_SPACE_RE = re.compile(r"\s+([,.!?;:。，！？；：])")
 
@@ -175,88 +174,217 @@ class WhisperXEngine(BaseModel):
         self._model_source = str(self._MODEL_NAME)
         self._model_cache_path = str(Path("checkpoints/hf_cache").resolve())
 
-    # ── 预切割阈值：超过此时长才做静音分块，避免短音频增加无谓开销 ──────────
-    _CHUNK_THRESHOLD_SEC: float = 90.0
-    _CHUNK_MAX_SEC: float = 90.0
-    _CHUNK_SILENCE_DB: float = -38.0
-    _CHUNK_MIN_SILENCE_SEC: float = 2
     _WHISPERX_SR: int = 16000
 
-    @staticmethod
-    def _split_audio_on_silence(
-        audio: "Any",
-        sr: int,
-        *,
-        max_chunk_sec: float = 90.0,
-        silence_db: float = -38.0,
-        min_silence_sec: float = 1.2,
-    ) -> list[tuple[int, int]]:
-        """按静音边界切割音频数组，返回 (start_sample, end_sample) 列表。
+    # ── gap-fill：对 ASR 产生的大空白区间用激进参数补充识别 ─────────────────
+    _GAP_FILL_THRESHOLD_SEC: float = 2.0    # 超过此时长的空白才触发补充识别
+    _GAP_FILL_NO_SPEECH_THRESHOLD: float = 0.1  # 比常规 0.35 更激进，减少漏识别
+    _GAP_FILL_MIN_RMS_DB: float = -40.0     # 无已识别 segment 时的兜底静音阈值（极少触发）
+    _GAP_FILL_RMS_MARGIN: float = 20.0      # 动态阈值容差：gap 比 segment p10 低超过此值则跳过
 
-        超过 max_chunk_sec 时在最近静音中点强制截断；找不到候选点则硬切。
+    def _fill_asr_gaps(
+        self,
+        audio: "Any",
+        raw_segments: list[dict],
+        *,
+        total_sec: float,
+        forced_language: str | None,
+        device: str,
+        speech_floor_db: float | None = None,
+    ) -> list[dict]:
+        """        迭代填补 raw_segments 中 ≥ _GAP_FILL_THRESHOLD_SEC 的空白区间。
+
+        每轮对所有大 gap 用激进 no_speech_threshold + vad_filter=False 补充转写，
+        将新 segment 合并后重新检测 gap，直到以下任一条件满足则停止：
+          - 本轮没有找到任何新 segment（added == 0）
+          - 所有剩余 gap 均已在 attempted 集合中（精确坐标重复）
+        不设轮数上限，由终止条件保证收敛。
         """
         import numpy as np
+        import whisperx
+        from dataclasses import replace as _dc_replace
 
-        total = len(audio)
-        frame_samples = int(sr * 0.02)   # 20ms 帧
-        hop_samples = int(sr * 0.01)     # 10ms 步长
-        n_frames = max(1, (total - frame_samples) // hop_samples + 1)
+        if not raw_segments and total_sec < self._GAP_FILL_THRESHOLD_SEC:
+            return raw_segments
 
-        rms = np.array([
-            np.sqrt(np.mean(audio[i * hop_samples: i * hop_samples + frame_samples] ** 2) + 1e-12)
-            for i in range(n_frames)
-        ])
-        rms_db = 20.0 * np.log10(rms)
-        is_silence = rms_db < silence_db
+        transcribe_kw: dict = {}
+        if forced_language:
+            transcribe_kw["language"] = forced_language
 
-        # 找所有满足最小时长的静音段中点（候选切割点，单位 sample）
-        min_silence_frames = max(1, int(min_silence_sec * sr / hop_samples))
-        candidates: list[int] = []
-        i = 0
-        while i < n_frames:
-            if is_silence[i]:
-                j = i
-                while j < n_frames and is_silence[j]:
-                    j += 1
-                if j - i >= min_silence_frames:
-                    candidates.append((i + (j - i) // 2) * hop_samples)
-                i = j
-            else:
-                i += 1
+        current = list(raw_segments)
 
-        # 贪心分段：每段不超过 max_chunk_sec，只在静音候选点切
-        # 窗口内无候选点 → 延伸到下一个候选点；全程无候选点 → 整段保留
-        max_chunk_samples = int(max_chunk_sec * sr)
-        segments: list[tuple[int, int]] = []
-        seg_start = 0
-        while seg_start < total:
-            seg_end = min(seg_start + max_chunk_samples, total)
-            if seg_end >= total:
-                segments.append((seg_start, total))
+        # 使用调用方传入的动态语音底线阈值，未传入时使用固定兜底值
+        _dynamic_threshold = speech_floor_db if speech_floor_db is not None else self._GAP_FILL_MIN_RMS_DB
+
+        # 已尝试过的精确区间，避免对完全相同的区间无限重试。
+        # 子区间（坐标不同）允许继续尝试，确保部分填充后的剩余段能被处理。
+        attempted: set[tuple[int, int]] = set()
+
+        def _already_attempted(gs: float, ge: float) -> bool:
+            key = (round(gs, 2), round(ge, 2))
+            return key in attempted
+
+        def _count_active_gaps(segs: list[dict], threshold_db: float) -> int:
+            """统计初始 gap 中通过能量预检的数量，以此作为迭代轮数上限。"""
+            _win = self._WHISPERX_SR // 2
+            count = 0
+            pe = 0.0
+            candidates: list[tuple[float, float]] = []
+            for s in sorted(segs, key=lambda x: float(x.get("start", 0))):
+                gs = float(s.get("start", 0))
+                if gs - pe >= self._GAP_FILL_THRESHOLD_SEC:
+                    candidates.append((pe, gs))
+                pe = max(pe, float(s.get("end", 0)))
+            if total_sec - pe >= self._GAP_FILL_THRESHOLD_SEC:
+                candidates.append((pe, total_sec))
+            for gs, ge in candidates:
+                s0 = int(gs * self._WHISPERX_SR)
+                s1 = int(min(ge, total_sec) * self._WHISPERX_SR)
+                chunk = audio[s0 : min(s1, len(audio))].astype(np.float32)
+                if len(chunk) < self._WHISPERX_SR:
+                    continue
+                _wins = [chunk[i : i + _win] for i in range(0, len(chunk), _win) if len(chunk[i : i + _win]) > 0]
+                peak = max(20.0 * np.log10(float(np.sqrt(np.mean(w ** 2) + 1e-12))) for w in _wins)
+                if peak >= threshold_db:
+                    count += 1
+            return max(1, count)
+
+        # 轮数 = 初始通过能量预检的 gap 数：每个真实有声 gap 最多处理一次，杜绝子 gap 级联
+        _max_rounds = _count_active_gaps(current, _dynamic_threshold)
+        _round = 0
+        while _round < _max_rounds:
+            _round += 1
+            sorted_segs = sorted(current, key=lambda s: float(s.get("start", 0)))
+            gaps: list[tuple[float, float]] = []
+            prev_end = 0.0
+            for seg in sorted_segs:
+                start = float(seg.get("start", 0))
+                if start - prev_end >= self._GAP_FILL_THRESHOLD_SEC:
+                    gaps.append((prev_end, start))
+                prev_end = max(prev_end, float(seg.get("end", 0)))
+            if total_sec - prev_end >= self._GAP_FILL_THRESHOLD_SEC:
+                gaps.append((prev_end, total_sec))
+
+            # 只保留从未尝试过的新 gap
+            gaps = [(gs, ge) for gs, ge in gaps if not _already_attempted(gs, ge)]
+            if not gaps:
                 break
-            # 优先在窗口内找最后一个候选点
-            best_cut = next(
-                (c for c in reversed(candidates) if seg_start < c <= seg_end),
-                None,
-            )
-            if best_cut is None:
-                # 窗口内无静音，延伸到后续第一个候选点
-                best_cut = next((c for c in candidates if c > seg_end), None)
-            if best_cut is None:
-                # 剩余音频无静音段，整体作为最后一块
-                segments.append((seg_start, total))
-                break
-            segments.append((seg_start, best_cut))
-            seg_start = best_cut
 
-        return segments or [(0, total)]
+            added = 0
+            for gap_start, gap_end in gaps:
+                s0 = int(gap_start * self._WHISPERX_SR)
+                s1 = int(min(gap_end, total_sec) * self._WHISPERX_SR)
+                gap_audio = audio[s0 : min(s1, len(audio))]
+                if len(gap_audio) < self._WHISPERX_SR:  # < 1s，跳过
+                    continue
+
+                # 能量预检：用滑窗最大 RMS（0.5s 步进）而非整体均值
+                # 避免"短语音+长尾静音"的 gap 被整体均值拉低而误判为静音
+                _win = self._WHISPERX_SR // 2  # 0.5s 窗口
+                _fa = gap_audio.astype(np.float32)
+                _wins = [_fa[i : i + _win] for i in range(0, len(_fa), _win) if len(_fa[i : i + _win]) > 0]
+                _rms_db = max(
+                    20.0 * np.log10(float(np.sqrt(np.mean(w ** 2) + 1e-12)))
+                    for w in _wins
+                )
+                attempted.add((round(gap_start, 2), round(gap_end, 2)))
+                if _rms_db < _dynamic_threshold:
+                    logger.info(
+                        "ASR gap fill 跳过静音段: [%.2fs→%.2fs] peak_rms=%.1fdB < threshold=%.1fdB",
+                        gap_start, gap_end, _rms_db, _dynamic_threshold,
+                        layer="MODEL", component="WhisperXEngine",
+                    )
+                    continue
+
+                logger.info(
+                    "ASR gap fill 第%d轮: [%.2fs→%.2fs] peak_rms=%.1fdB，启动补充识别",
+                    _round, gap_start, gap_end, _rms_db,
+                    layer="MODEL", component="WhisperXEngine",
+                )
+                try:
+                    # 同时关闭两道过滤：
+                    # 1. vad_filter=False：绕过 Silero VAD 预筛选，整段 gap 音频直送 Whisper
+                    #    FasterWhisperPipeline.transcribe() 不透传此参数，需直接调底层模型。
+                    # 2. no_speech_threshold 调低：减少 Whisper 自身的 no_speech_probability 拒绝
+                    fw_kwargs: dict = dict(
+                        vad_filter=False,
+                        no_speech_threshold=self._GAP_FILL_NO_SPEECH_THRESHOLD,
+                    )
+                    if forced_language:
+                        fw_kwargs["language"] = forced_language
+                    _seg_iter, _info = self.model.model.transcribe(
+                        gap_audio.astype(np.float32), **fw_kwargs
+                    )
+                    gap_result = {
+                        "language": _info.language,
+                        "segments": [
+                            {"start": s.start, "end": s.end, "text": s.text}
+                            for s in _seg_iter
+                        ],
+                    }
+
+                    if not gap_result.get("segments"):
+                        continue
+
+                    detected_lang = str(gap_result.get("language") or forced_language or "en")
+                    if detected_lang not in self._align_cache:
+                        try:
+                            self._align_cache[detected_lang] = whisperx.load_align_model(
+                                language_code=detected_lang, device=device
+                            )
+                        except Exception:
+                            self._align_cache[detected_lang] = None
+
+                    align_entry = self._align_cache.get(detected_lang)
+                    if align_entry is not None:
+                        align_model, align_meta = align_entry
+                        gap_aligned = whisperx.align(
+                            gap_result["segments"], align_model, align_meta,
+                            gap_audio, device=device,
+                        )
+                        gap_segs = gap_aligned["segments"]
+                    else:
+                        gap_segs = gap_result["segments"]
+
+                    for seg in gap_segs:
+                        seg["start"] = float(seg.get("start") or 0) + gap_start
+                        seg["end"]   = float(seg.get("end")   or 0) + gap_start
+                        for w in seg.get("words", []):
+                            if w.get("start") is not None:
+                                w["start"] = float(w["start"]) + gap_start
+                            if w.get("end") is not None:
+                                w["end"] = float(w["end"]) + gap_start
+
+                    current.extend(gap_segs)
+                    added += len(gap_segs)
+                    logger.info(
+                        "ASR gap fill 第%d轮完成: [%.2fs→%.2fs] 补充 %d 段",
+                        _round, gap_start, gap_end, len(gap_segs),
+                        layer="MODEL", component="WhisperXEngine",
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "ASR gap fill 失败 [%.2fs→%.2fs] err=%s",
+                        gap_start, gap_end, exc,
+                        layer="MODEL", component="WhisperXEngine",
+                    )
+
+            if added == 0:
+                break  # 本轮无新内容，不再继续
+
+        current.sort(key=lambda s: float(s.get("start", 0)))
+        return current
 
     def _infer_impl(
         self,
         input_data: Union[str, Path],
         language: Optional[str] = None,
     ) -> dict:
-        """执行 WhisperX 语音识别推理（含预切割）。
+        """执行 WhisperX 语音识别推理。
+
+        直接将完整音频交给 WhisperX，由其内置 VAD + 30s 滑窗自行分段处理，
+        不做任何手动预切割，消除人工切割引入的边界内容丢失。
+        gap-fill 作为安全网，对 VAD 漏检产生的大空白补充识别。
 
         按基类规则，必须保持无状态：
         - 禁止修改 self.xxx 属性
@@ -276,78 +404,86 @@ class WhisperXEngine(BaseModel):
 
         local_device = self._loaded_device
         local_audio = whisperx.load_audio(str(local_audio_path))
-
-        # 预切割：长音频先按静音分块再逐块识别，短音频直接整段处理
         total_sec = len(local_audio) / self._WHISPERX_SR
-        if total_sec > self._CHUNK_THRESHOLD_SEC:
-            chunks = self._split_audio_on_silence(
-                local_audio,
-                self._WHISPERX_SR,
-                max_chunk_sec=self._CHUNK_MAX_SEC,
-                silence_db=self._CHUNK_SILENCE_DB,
-                min_silence_sec=self._CHUNK_MIN_SILENCE_SEC,
-            )
-        else:
-            chunks = [(0, len(local_audio))]
 
-        # 若调用方指定语言则固定使用，否则由 WhisperX 自动检测
         forced_language: str | None = language if language else None
 
-        raw_segments: list[dict] = []
-        for chunk_start, chunk_end in chunks:
-            chunk_audio = local_audio[chunk_start:chunk_end]
-            offset_sec = chunk_start / self._WHISPERX_SR
+        transcribe_kwargs: dict = {}
+        if forced_language:
+            transcribe_kwargs["language"] = forced_language
+        transcribed = self.model.transcribe(local_audio, **transcribe_kwargs)
 
-            transcribe_kwargs: dict = {}
-            if forced_language:
-                transcribe_kwargs["language"] = forced_language
-            chunk_transcribed = self.model.transcribe(chunk_audio, **transcribe_kwargs)
+        detected_lang = str(transcribed.get("language") or "en")
 
-            # 转写结果中取实际语言（自动检测时由模型填入）
-            detected_lang = str(chunk_transcribed.get("language") or "en")
-
-            # 尝试加载 alignment 模型；不可用时降级为 Whisper 原始时间戳
-            align_ok = True
-            if detected_lang not in self._align_cache:
-                try:
-                    self._align_cache[detected_lang] = whisperx.load_align_model(
-                        language_code=detected_lang,
-                        device=local_device,
-                    )
-                except Exception as exc:
-                    logger.warning(
-                        "alignment 模型不可用 lang=%s err=%s — 降级为原始时间戳",
-                        detected_lang, exc,
-                        layer="MODEL", component="WhisperXEngine",
-                    )
-                    self._align_cache[detected_lang] = None
-            if self._align_cache[detected_lang] is None:
-                align_ok = False
-
-            if align_ok:
-                align_model, align_metadata = self._align_cache[detected_lang]
-                chunk_aligned = whisperx.align(
-                    chunk_transcribed["segments"],
-                    align_model,
-                    align_metadata,
-                    chunk_audio,
+        # 尝试加载 alignment 模型；不可用时降级为 Whisper 原始时间戳
+        if detected_lang not in self._align_cache:
+            try:
+                self._align_cache[detected_lang] = whisperx.load_align_model(
+                    language_code=detected_lang,
                     device=local_device,
                 )
-                aligned_segments = chunk_aligned["segments"]
-            else:
-                # 降级：直接使用 Whisper 原始 segment 时间戳
-                aligned_segments = chunk_transcribed["segments"]
+            except Exception as exc:
+                logger.warning(
+                    "alignment 模型不可用 lang=%s err=%s — 降级为原始时间戳",
+                    detected_lang, exc,
+                    layer="MODEL", component="WhisperXEngine",
+                )
+                self._align_cache[detected_lang] = None
 
-            # 把 chunk 内相对时间戳偏移为全局时间戳
-            for seg in aligned_segments:
-                seg["start"] = float(seg.get("start") or 0) + offset_sec
-                seg["end"]   = float(seg.get("end")   or 0) + offset_sec
-                for w in seg.get("words", []):
-                    if w.get("start") is not None:
-                        w["start"] = float(w["start"]) + offset_sec
-                    if w.get("end") is not None:
-                        w["end"] = float(w["end"]) + offset_sec
-                raw_segments.append(seg)
+        if self._align_cache[detected_lang] is not None:
+            align_model, align_metadata = self._align_cache[detected_lang]
+            aligned = whisperx.align(
+                transcribed["segments"],
+                align_model,
+                align_metadata,
+                local_audio,
+                device=local_device,
+            )
+            raw_segments: list[dict] = aligned["segments"]
+        else:
+            raw_segments = transcribed["segments"]
+
+        # 动态语音底线：从已识别 segment RMS 第10百分位推算当前录音的说话电平，
+        # 同时用于 gap-fill 能量预检和覆盖率诊断的有声帧判定，确保两处阈值一致。
+        import numpy as np
+        _seg_rms_list: list[float] = []
+        for _seg in raw_segments:
+            _s0 = int(float(_seg.get("start", 0)) * self._WHISPERX_SR)
+            _s1 = int(float(_seg.get("end", 0)) * self._WHISPERX_SR)
+            _chunk = local_audio[_s0: min(_s1, len(local_audio))]
+            if len(_chunk) > 0:
+                _r = float(np.sqrt(np.mean(_chunk.astype(np.float32) ** 2) + 1e-12))
+                _seg_rms_list.append(20.0 * np.log10(_r))
+        if _seg_rms_list:
+            _speech_floor_db = float(np.percentile(_seg_rms_list, 10)) - self._GAP_FILL_RMS_MARGIN
+        else:
+            _speech_floor_db = self._GAP_FILL_MIN_RMS_DB
+        logger.debug(
+            "ASR 动态语音底线: p10=%.1fdB  threshold=%.1fdB",
+            float(np.percentile(_seg_rms_list, 10)) if _seg_rms_list else float("nan"),
+            _speech_floor_db,
+            layer="MODEL", component="WhisperXEngine",
+        )
+
+        # 记录 gap-fill 前的初始 gap 数，用于诊断日志对比
+        _initial_gaps = 0
+        _pe = 0.0
+        for _s in sorted(raw_segments, key=lambda x: float(x.get("start", 0))):
+            if float(_s.get("start", 0)) - _pe >= self._GAP_FILL_THRESHOLD_SEC:
+                _initial_gaps += 1
+            _pe = max(_pe, float(_s.get("end", 0)))
+        if total_sec - _pe >= self._GAP_FILL_THRESHOLD_SEC:
+            _initial_gaps += 1
+
+        # gap fill：对 VAD 漏检产生的大空白以激进参数补充识别
+        raw_segments = self._fill_asr_gaps(
+            local_audio,
+            raw_segments,
+            total_sec=total_sec,
+            forced_language=forced_language,
+            device=local_device,
+            speech_floor_db=_speech_floor_db,
+        )
 
         local_segments = []
         for seg in raw_segments:
@@ -372,6 +508,65 @@ class WhisperXEngine(BaseModel):
             local_segments, language=forced_language or "en"
         )
         local_text = " ".join(s["text"] for s in local_segments)
+
+        # ── 覆盖率诊断日志 ────────────────────────────────────────────────────
+        # 有声时长（分母）：用识别段 RMS 的 P50（中位数）- 15dB 作为诊断阈值，
+        # 与 gap-fill 阈值（P10 - 10dB）不同来源，避免分母被分子直接决定的循环校验。
+        # P50 代表典型语音能量，-15dB 容差确保弱语音帧也被计入分母。
+        import numpy as np
+        _hop = int(0.01 * self._WHISPERX_SR)    # 10ms hop
+        _frame = int(0.02 * self._WHISPERX_SR)  # 20ms frame
+        _n_frames = max(1, (len(local_audio) - _frame) // _hop + 1)
+        if _seg_rms_list:
+            _diag_floor_db = float(np.percentile(_seg_rms_list, 50)) - 15.0
+        else:
+            _diag_floor_db = self._GAP_FILL_MIN_RMS_DB
+        _speech_sec = 0.0
+        for _i in range(_n_frames):
+            _chunk = local_audio[_i * _hop: _i * _hop + _frame].astype(np.float32)
+            _rms_db = 20.0 * np.log10(max(float(np.sqrt(np.mean(_chunk ** 2) + 1e-12)), 1e-9))
+            if _rms_db >= _diag_floor_db:
+                _speech_sec += 0.01
+
+        # 识别时长（分子）：词级时间戳非重叠投影加总，重叠部分只计一次
+        _word_dur = 0.0
+        _word_end = 0.0  # 已纳入计算的最远词尾，用于去重叠
+        _prev_seg_end = 0.0
+        for _s in local_segments:
+            for _w in _s.get("words", []):
+                _ws = _w.get("start")
+                _we = _w.get("end")
+                if _ws is None or _we is None:
+                    continue
+                _ws, _we = float(_ws), float(_we)
+                if _we <= _word_end:
+                    continue  # 完全被已计算区间覆盖，跳过
+                _word_dur += _we - max(_ws, _word_end)
+                _word_end = _we
+
+        # 残余 gap：扫描最终 segments，统计仍存在的 >=阈值 gap 数量和总时长
+        _gaps_left = 0
+        _residual_dur = 0.0
+        _pe2 = 0.0
+        for _s2 in sorted(local_segments, key=lambda x: float(x.get("start", 0))):
+            _st2 = float(_s2.get("start", 0))
+            if _st2 - _pe2 >= self._GAP_FILL_THRESHOLD_SEC:
+                _gaps_left += 1
+                _residual_dur += _st2 - _pe2
+            _pe2 = max(_pe2, float(_s2.get("end", 0)))
+        if total_sec - _pe2 >= self._GAP_FILL_THRESHOLD_SEC:
+            _gaps_left += 1
+            _residual_dur += total_sec - _pe2
+
+        _speech_sec = round(_speech_sec, 1)
+        _word_dur = round(_word_dur, 1)
+        _coverage_pct = round(_word_dur / _speech_sec * 100, 1) if _speech_sec > 0 else 0.0
+        logger.info(
+            "ASR 覆盖诊断: 音频=%.1fs  有声=%.1fs  识别=%.1fs  覆盖率=%.1f%%  gap=%d→%d(%.1fs)  句数=%d",
+            total_sec, _speech_sec, _word_dur, _coverage_pct,
+            _initial_gaps, _gaps_left, _residual_dur, len(local_segments),
+            layer="MODEL", component="WhisperXEngine",
+        )
 
         return {
             "text": local_text.strip(),
@@ -429,13 +624,14 @@ class WhisperXEngine(BaseModel):
                     repaired[-1] = _make_seg(prev_words[:-1] + [last_w] + words)
                     continue
 
-                # 句末无终止标点 + 短间隔：WhisperX 在句中切了一刀，下段是同句的延续。
+                # 句末无终止标点 + 极短间隔：WhisperX 在句中切了一刀，下段是同句的延续。
                 # 正常句子几乎都以 . ? ! 结尾；缺标点说明当前段是不完整的。
+                # 阈值收紧到 1.0s：1s 以内的停顿才视为句中断裂，避免把段落边界当作续句吞掉。
                 _prev_tail = prev.get("text", "").rstrip()
                 if (prev_words
                         and _prev_tail
                         and _prev_tail[-1] not in ".?!"
-                        and float(seg.get("start") or 0) - float(prev.get("end") or 0) < 3.0):
+                        and float(seg.get("start") or 0) - float(prev.get("end") or 0) < 1.0):
                     repaired[-1] = _make_seg(prev_words + words)
                     continue
 
