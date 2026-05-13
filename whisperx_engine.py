@@ -620,17 +620,56 @@ class WhisperXEngine(BaseModel):
                 "words": list(w_list),
             }
 
+        # 常见英文缩写词尾（不视为句末）
+        _ABBREV_WORDS = frozenset({
+            "mr", "mrs", "ms", "dr", "prof", "sr", "jr", "vs", "etc",
+            "jan", "feb", "mar", "apr", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
+            "st", "ave", "blvd", "dept", "approx", "est", "inc", "ltd", "corp",
+            "a.m", "p.m", "am", "pm", "no", "vol", "fig", "pp", "ed",
+        })
+
+        def _is_sentence_end(word_token: str, next_token: str | None) -> bool:
+            """判断当前 word token 是否为真正的句末标点。
+
+            排除规则（任意一条成立则不切）：
+            1. ?!/不在排除列表，直接切
+            2. 点号(.) 特殊判断：
+               a. 当前词去掉末尾标点后是已知缩写 → 不切
+               b. 下一词存在且以小写字母开头 → 不切（缩写/数字小数点后续）
+               c. 下一词存在且本身以数字开头 → 不切（小数/序号）
+            """
+            tok = str(word_token).rstrip()
+            if tok.endswith(("?", "!")):
+                return True
+            if not tok.endswith("."):
+                return False
+            # 以下仅处理 . 的情况
+            stem = tok.rstrip(".").lower()
+            if stem in _ABBREV_WORDS:
+                return False
+            # 单字母（a. p. m. 等缩写碎片）
+            if len(stem) <= 1:
+                return False
+            if next_token is not None:
+                nxt = str(next_token).lstrip()
+                if nxt and nxt[0].islower():
+                    return False
+                if nxt and nxt[0].isdigit():
+                    return False
+            return True
+
         def _punct_split_words(words: list[dict]) -> list[list[dict]]:
-            """按句末标点（.?!）切分 word 列表。
+            """按句末标点（.?!）切分 word 列表，排除缩写/小写续写情形。
 
             返回 len>1 的子列表表示成功切分；返回空列表表示无可用切点。
             尾部无标点的残余词并入最后一个有标点的段。
             """
             chunks: list[list[dict]] = []
             buf: list[dict] = []
-            for w in words:
+            for i, w in enumerate(words):
                 buf.append(w)
-                if str(w.get("word", "")).rstrip().endswith((".", "?", "!")):
+                next_word = words[i + 1].get("word") if i + 1 < len(words) else None
+                if _is_sentence_end(str(w.get("word", "")), next_word):
                     chunks.append(buf)
                     buf = []
             if buf and chunks:
