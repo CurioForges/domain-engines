@@ -17,6 +17,9 @@ from src.common import logger
 from src.common.logger import finalize_console_refresh_line
 
 logging.basicConfig(level=logging.CRITICAL, force=True)
+# 确保引擎模块被 import 时日志已初始化（服务器通过 lifespan 调用，独立脚本也能正常输出）。
+# setup() 内部有 _configured 保护，重复调用幂等无副作用。
+logger.setup()
 warnings.filterwarnings("ignore")
 
 

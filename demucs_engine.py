@@ -20,9 +20,9 @@ class DemucsEngine(BaseModel):
     _MODEL_NAME = "htdemucs"  # 使用的模型
     _TARGET_SAMPLE_RATE = 44100  # htdemucs 原生采样率
 
-    # 推理参数 - 为最大质量优化
+    # 推理参数 - 最高质量
     _INFERENCE_PARAMS = {
-        "shifts": 1,
+        "shifts": 4,     # 随机时移次数：多次推理取均值，减少 bleed artifact（代价：耗时约 4x）
         "split": True,
         "segment": None,  # None = 使用模型原生 chunk size（~7.8s），waveform 在 CPU 逐块送 GPU
         "overlap": 0.25,
@@ -45,8 +45,58 @@ class DemucsEngine(BaseModel):
             else:
                 self.device = "cpu"
 
+    # ── vocals 轨 RMS 帧门：硬归零 Demucs bleed 残余 ───────────────────────
+    _VOCALS_GATE_FRAME_MS: int = 200      # 帧长：均摊单样本尖峰
+    _VOCALS_GATE_FLOOR_DB: float = -35.0  # 低于此帧 RMS 则归零
+    _VOCALS_GATE_SMOOTH_FRAMES: int = 5   # 包络平滑窗口（帧数），防咔哒声
+
+    def _apply_vocals_gate(self, audio_np: "Any", sr: int) -> "Any":
+        """对 vocals numpy 数组应用 RMS 帧门，静音区硬归零。
+
+        Args:
+            audio_np: float32 numpy array，shape (samples,) 或 (channels, samples)
+            sr: 采样率
+
+        Returns:
+            同形状的 numpy array，静音帧已归零
+        """
+        import numpy as np
+
+        squeeze = audio_np.ndim == 1
+        if squeeze:
+            audio_np = audio_np[np.newaxis, :]  # (1, samples)
+
+        frame_len = int(sr * self._VOCALS_GATE_FRAME_MS / 1000)
+        n_frames = audio_np.shape[-1] // frame_len
+        threshold_linear = 10 ** (self._VOCALS_GATE_FLOOR_DB / 20.0)
+
+        gate = np.zeros(n_frames, dtype=np.float32)
+        for i in range(n_frames):
+            chunk = audio_np[:, i * frame_len : (i + 1) * frame_len]
+            rms = float(np.sqrt(np.mean(chunk.astype(np.float32) ** 2) + 1e-12))
+            gate[i] = 1.0 if rms >= threshold_linear else 0.0
+
+        k = self._VOCALS_GATE_SMOOTH_FRAMES
+        if k > 1:
+            padded = np.pad(gate, (k // 2, k // 2), mode="edge")
+            smooth = np.array(
+                [padded[j : j + k].max() for j in range(len(gate))],
+                dtype=np.float32,
+            )
+        else:
+            smooth = gate
+
+        result = audio_np.copy()
+        for i in range(n_frames):
+            result[:, i * frame_len : (i + 1) * frame_len] *= smooth[i]
+        tail = n_frames * frame_len
+        if tail < result.shape[-1] and n_frames > 0:
+            result[:, tail:] *= smooth[-1]
+
+        return result.squeeze(0) if squeeze else result
+
     def _resample(self, waveform: torch.Tensor, src_sr: int, tgt_sr: int) -> torch.Tensor:
-        """重采样音频。
+        """重采样音频（多相滤波器，无混叠失真）。
 
         Args:
             waveform: 输入波形 (channels, samples)
@@ -59,20 +109,13 @@ class DemucsEngine(BaseModel):
         if src_sr == tgt_sr:
             return waveform
 
-        # 计算重采样比例
-        local_ratio = tgt_sr / src_sr
-        local_new_length = int(waveform.shape[1] * local_ratio)
-
-        # 使用线性插值重采样
-        import torch.nn.functional as F
-        local_resampled = F.interpolate(
-            waveform.unsqueeze(0),
-            size=local_new_length,
-            mode='linear',
-            align_corners=False
-        ).squeeze(0)
-
-        return local_resampled
+        import torchaudio
+        resampler = torchaudio.transforms.Resample(
+            orig_freq=src_sr,
+            new_freq=tgt_sr,
+            resampling_method="sinc_interp_kaiser",
+        ).to(waveform.device)
+        return resampler(waveform)
 
     def _load_impl(self, device_id: Optional[str] = None) -> None:
         """加载 Demucs 模型资源。
@@ -182,16 +225,72 @@ class DemucsEngine(BaseModel):
         elif local_waveform.dim() == 2:
             local_waveform = local_waveform.unsqueeze(0)
 
-        local_sources = apply_model(
-            self.model,
-            local_waveform,
-            shifts=self._INFERENCE_PARAMS["shifts"],
+        total_shifts = self._INFERENCE_PARAMS["shifts"]
+        _apply_kwargs = dict(
             split=self._INFERENCE_PARAMS["split"],
             segment=self._INFERENCE_PARAMS["segment"],
             overlap=self._INFERENCE_PARAMS["overlap"],
             progress=self._INFERENCE_PARAMS["progress"],
-            device=self.device,
         )
+
+        # 双卡并发：将 shifts 均分到两张 GPU，各跑 shifts//2，最终取均值。
+        # 统计上等价于单卡 shifts=total_shifts，耗时约减半。
+        # 如果检测到的 CUDA 设备少于 2 张，退化为单卡全量 shifts。
+        from src.common import logger as _logger
+
+        peer_device: str | None = None
+        n_cuda = torch.cuda.device_count() if torch.cuda.is_available() else 0
+        _logger.info(
+            "Demucs 设备检测: self.device=%s cuda_count=%d",
+            self.device, n_cuda,
+            layer="MODEL", component="DemucsEngine",
+        )
+        if n_cuda >= 2:
+            self_idx = int(self.device.split(":")[-1]) if ":" in self.device else 0
+            peer_idx = next(i for i in range(n_cuda) if i != self_idx)
+            peer_device = f"cuda:{peer_idx}"
+
+        if peer_device is not None:
+            import copy
+            from concurrent.futures import ThreadPoolExecutor
+
+            shifts_a = total_shifts // 2
+            shifts_b = total_shifts - shifts_a
+            peer_model = copy.deepcopy(self.model).to(peer_device)
+            peer_model.eval()
+
+            _logger.info(
+                "Demucs 双卡并发启动: %s×%d + %s×%d",
+                self.device, shifts_a, peer_device, shifts_b,
+                layer="MODEL", component="DemucsEngine",
+            )
+
+            def _run(model: "torch.nn.Module", device: str, shifts: int) -> "torch.Tensor":
+                return apply_model(model, local_waveform, shifts=shifts, device=device, **_apply_kwargs)
+
+            with ThreadPoolExecutor(max_workers=2) as _pool:
+                _fa = _pool.submit(_run, self.model, self.device, shifts_a)
+                _fb = _pool.submit(_run, peer_model, peer_device, shifts_b)
+                result_a = _fa.result()
+                result_b = _fb.result().to(result_a.device)
+
+            del peer_model
+            torch.cuda.empty_cache()
+
+            local_sources = (result_a * shifts_a + result_b * shifts_b) / total_shifts
+        else:
+            _logger.info(
+                "Demucs 单卡模式: %s shifts=%d",
+                self.device, total_shifts,
+                layer="MODEL", component="DemucsEngine",
+            )
+            local_sources = apply_model(
+                self.model,
+                local_waveform,
+                shifts=total_shifts,
+                device=self.device,
+                **_apply_kwargs,
+            )
 
         # 构建返回结果（仅使用局部变量）
         local_stems = self.model.sources
@@ -219,8 +318,10 @@ class DemucsEngine(BaseModel):
             for stem_name, stem_audio in local_result.items():
                 local_output_path = local_output_dir / f"{local_audio_path.stem}_{stem_name}.wav"
                 # stem_audio 形状: (channels, samples)，需要转置为 (samples, channels)
-                local_audio_np = stem_audio.numpy().T
-                sf.write(str(local_output_path), local_audio_np, sample_rate)
+                local_audio_np = stem_audio.numpy()  # (channels, samples)
+                if stem_name == "vocals":
+                    local_audio_np = self._apply_vocals_gate(local_audio_np, sample_rate)
+                sf.write(str(local_output_path), local_audio_np.T, sample_rate)
                 local_output_paths[stem_name] = str(local_output_path)
 
             return local_output_paths
