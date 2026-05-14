@@ -1,3 +1,5 @@
+import contextlib
+import os
 import re
 from pathlib import Path
 from typing import Any, Optional, Union
@@ -116,26 +118,27 @@ class WhisperXEngine(BaseModel):
             local_device_type = "cpu"
             local_device_index = 0
 
-        self.model = whisperx.load_model(
-            self._MODEL_NAME,
-            device=local_device_type,
-            device_index=local_device_index,
-            compute_type=self._COMPUTE_TYPE,
-            vad_method="silero",
-            # 输入已经是 Demucs 分离后的纯人声轨，无背景音乐干扰。
-            # onset/offset 降低以减少漏检（默认 0.500/0.363 对弱人声过于激进）。
-            vad_options={"vad_onset": 0.01},
-            asr_options={
-                "beam_size": self._INFERENCE_PARAMS["beam_size"],
-                "temperatures": self._INFERENCE_PARAMS["temperature"],
-                "compression_ratio_threshold": self._INFERENCE_PARAMS["compression_ratio_threshold"],
-                "log_prob_threshold": self._INFERENCE_PARAMS["log_prob_threshold"],
-                "no_speech_threshold": self._INFERENCE_PARAMS["no_speech_threshold"],
-                "hallucination_silence_threshold": self._INFERENCE_PARAMS["hallucination_silence_threshold"],
-                "repetition_penalty": self._INFERENCE_PARAMS["repetition_penalty"],
-                "no_repeat_ngram_size": self._INFERENCE_PARAMS["no_repeat_ngram_size"],
-            },
-        )
+        with open(os.devnull, "w") as _devnull, contextlib.redirect_stdout(_devnull):
+            self.model = whisperx.load_model(
+                self._MODEL_NAME,
+                device=local_device_type,
+                device_index=local_device_index,
+                compute_type=self._COMPUTE_TYPE,
+                vad_method="silero",
+                # 输入已经是 Demucs 分离后的纯人声轨，无背景音乐干扰。
+                # onset/offset 降低以减少漏检（默认 0.500/0.363 对弱人声过于激进）。
+                vad_options={"vad_onset": 0.01},
+                asr_options={
+                    "beam_size": self._INFERENCE_PARAMS["beam_size"],
+                    "temperatures": self._INFERENCE_PARAMS["temperature"],
+                    "compression_ratio_threshold": self._INFERENCE_PARAMS["compression_ratio_threshold"],
+                    "log_prob_threshold": self._INFERENCE_PARAMS["log_prob_threshold"],
+                    "no_speech_threshold": self._INFERENCE_PARAMS["no_speech_threshold"],
+                    "hallucination_silence_threshold": self._INFERENCE_PARAMS["hallucination_silence_threshold"],
+                    "repetition_penalty": self._INFERENCE_PARAMS["repetition_penalty"],
+                    "no_repeat_ngram_size": self._INFERENCE_PARAMS["no_repeat_ngram_size"],
+                },
+            )
 
         self._model_source = str(self._MODEL_NAME)
         self._model_cache_path = str(Path("checkpoints/hf_cache").resolve())
