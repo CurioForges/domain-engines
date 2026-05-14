@@ -170,6 +170,66 @@ class IndexTTSEngine(BaseModel):
 
         torchaudio.save(str(path), audio[:, :keep], sr)
 
+    @staticmethod
+    def _expected_duration(text: str) -> float:
+        """按字符类型估算正常语速下的预期时长（秒）。
+
+        中文语音约 4 字/秒，英文约 14 字符/秒（含空格），
+        取两者加权避免中英混排误判。
+        额外加 0.3s 作为句末停顿余量。
+        """
+        cjk = sum(1 for ch in text if "一" <= ch <= "鿿")
+        ascii_chars = sum(1 for ch in text if ch.isascii() and not ch.isspace())
+        return cjk / 4.0 + ascii_chars / 14.0 + 0.3
+
+    def _correct_speech_rate(self, path: Path, text: str) -> None:
+        """若合成语速过慢，用 ffmpeg atempo 将音频压缩到正常语速。
+
+        触发条件：实际时长 > 预期时长 × 1.6。
+        atempo 上限 2.0（ffmpeg 单级限制），超过时链式两级滤镜。
+        """
+        import subprocess
+        import shutil
+
+        audio_data, sr = sf.read(str(path))
+        actual = len(audio_data) / sr
+        expected = self._expected_duration(text)
+        ratio = actual / expected if expected > 0 else 1.0
+
+        if ratio <= 1.6:
+            return
+
+        # 钳位到合理范围：最多加速 3 倍，避免极端情况
+        ratio = min(ratio, 3.0)
+        logger.info(
+            "TTS 语速过慢（%.1fx），atempo 修正：%.2f",
+            ratio, ratio, layer="ENGINE",
+        )
+
+        # ffmpeg atempo 单次只支持 [0.5, 2.0]，超过 2 倍需链式
+        if ratio <= 2.0:
+            atempo_filter = f"atempo={ratio:.4f}"
+        else:
+            # 两级：ratio = a * b，令 a = sqrt(ratio)，b = ratio/a
+            a = ratio ** 0.5
+            b = ratio / a
+            atempo_filter = f"atempo={a:.4f},atempo={b:.4f}"
+
+        tmp = path.with_suffix(".atempo.wav")
+        cmd = [
+            "ffmpeg", "-y", "-i", str(path),
+            "-filter:a", atempo_filter,
+            "-ar", str(sr),
+            str(tmp),
+        ]
+        result = subprocess.run(cmd, capture_output=True)
+        if result.returncode != 0:
+            logger.warning("atempo 修正失败，保留原始音频", layer="ENGINE")
+            tmp.unlink(missing_ok=True)
+            return
+
+        shutil.move(str(tmp), str(path))
+
     def _infer_impl(
         self,
         text: str,
@@ -214,6 +274,7 @@ class IndexTTSEngine(BaseModel):
             )
 
         self._trim_trailing_silence(output_path)
+        self._correct_speech_rate(output_path, text)
 
         audio_data, sr = sf.read(str(output_path))
         duration = len(audio_data) / sr
