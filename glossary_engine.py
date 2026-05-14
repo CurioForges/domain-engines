@@ -1,4 +1,4 @@
-"""名词对照表生成引擎：引擎层集成多领域持久化知识库。"""
+"""名词对照表生成引擎：3-pass 架构 — 领域检测 → 术语提取 → KB查询 + LLM翻译。"""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ from src.common import logger
 
 
 class GlossaryEngine(LLMBaseEngine):
-    """名词对照表生成引擎，引擎层集成多领域持久化知识库。
+    """名词对照表生成引擎，3-pass 架构。
 
     知识库目录（默认 data/knowledge/）下每个领域一个 JSON 文件：
         star_citizen.json / blender.json / ...
@@ -25,11 +25,10 @@ class GlossaryEngine(LLMBaseEngine):
           "terms": { "原文": "译文", ... }
         }
 
-    生命周期：
-      _load_impl     → 连接 Ollama，扫描目录加载所有 *.json KB 文件
-      _detect_domain → Pass 1：LLM 从描述列表分类领域（轻量调用）
-      _infer_impl    → Pass 2：注入 KB 后提取术语 + 输出领域标签
-      save_terms     → 保存到 active_domain 对应文件（不存在则新建）
+    3-Pass 生命周期：
+      Pass 1 _detect_domain  → 若已知领域输出 DOMAIN: slug，否则输出 DESC: text
+      Pass 2 _extract_terms  → 纯术语提取，只输出原文词条列表，无翻译
+      Pass 3 _translate_terms → 程序化 KB 查询 + LLM 仅翻译未命中词条
 
     task 层判断：
         if ge.active_domain:
@@ -50,8 +49,9 @@ class GlossaryEngine(LLMBaseEngine):
         super().__init__()
         self._kb_dir: Path = Path(kb_dir) if kb_dir else self._DEFAULT_KB_DIR
         self._all_kbs: dict[str, dict[str, str]] = {}  # domain → {term: translation}
-        self._kb_descs: dict[str, str] = {}             # domain → description (only domains with descriptions are classified)
+        self._kb_descs: dict[str, str] = {}             # domain → description
         self._active_domain: str | None = None
+        self._detected_desc: str | None = None
         self._kb_was_relevant: bool = False
 
     # ── 公开属性 ───────────────────────────────────────────────────────────
@@ -63,17 +63,13 @@ class GlossaryEngine(LLMBaseEngine):
 
     @property
     def kb_was_relevant(self) -> bool:
-        """上次 infer() 是否命中了已有 KB（区别于 LLM 新检测的领域）。"""
+        """上次 infer() 是否命中了已有 KB。"""
         return self._kb_was_relevant
 
     # ── 知识库 I/O ─────────────────────────────────────────────────────────
 
     def _load_all_kbs(self) -> tuple[dict[str, dict[str, str]], dict[str, str]]:
-        """扫描 KB 目录，返回 (terms_map, desc_map)。
-
-        terms_map : {domain_slug: {term: translation}} — 所有 KB
-        desc_map  : {domain_slug: description} — 仅含 description 字段的 KB，用于 Pass 1 分类
-        """
+        """扫描 KB 目录，返回 (terms_map, desc_map)。"""
         terms_map: dict[str, dict[str, str]] = {}
         desc_map: dict[str, str] = {}
         if not self._kb_dir.exists():
@@ -131,12 +127,21 @@ class GlossaryEngine(LLMBaseEngine):
         path = self._kb_dir / f"{target}.json"
         with GlossaryEngine._KB_WRITE_LOCK:
             existing_terms, meta = self._load_single_kb(path)
-            merged = {**new_terms, **existing_terms}  # existing wins — never overwrite curated entries
+
+            def _is_domain_term(k: str) -> bool:
+                if any(ch.isupper() for ch in k):
+                    return True
+                return len(k.split()) >= 2
+            filtered_new = {k: v for k, v in new_terms.items() if _is_domain_term(k)}
+            merged = {**filtered_new, **existing_terms}  # existing wins
 
             out: dict = {}
-            out["domain"] = meta.get("domain") or target  # 始终写入，新建文件时用 target slug
-            if desc := meta.get("description"):
-                out["description"] = desc
+            out["domain"] = meta.get("domain") or target
+            existing_desc = meta.get("description")
+            if existing_desc:
+                out["description"] = existing_desc
+            elif self._detected_desc:
+                out["description"] = self._detected_desc
             out["terms"] = merged
 
             self._kb_dir.mkdir(parents=True, exist_ok=True)
@@ -150,28 +155,60 @@ class GlossaryEngine(LLMBaseEngine):
             layer="ENGINE", component="GlossaryEngine",
         )
 
-    # ── 领域检测 Pass 1 ────────────────────────────────────────────────────
+    # ── 内部工具 ───────────────────────────────────────────────────────────
 
-    def _detect_domain(self, asr_text: str, meta_title: str = "") -> str | None:
-        """Pass 1：轻量 LLM 调用，从 KB 描述列表中分类领域。
+    @staticmethod
+    def _normalize_slug(raw: str) -> str:
+        """将任意文本规范化为合法文件名 slug。"""
+        slug = raw.lower().strip()
+        slug = re.sub(r"[\s\-]+", "_", slug)
+        slug = re.sub(r"[^a-z0-9_]", "", slug)
+        return slug[:40]
 
-        只有带 description 字段的 KB 才参与分类。
-        Returns domain slug (已知领域) 或 None（无匹配 / 无可用 KB）。
+    @staticmethod
+    def _normalize_domain(raw: str) -> str:
+        """从自然语言描述中衍生 slug（取前 2 词，避免过长）。"""
+        words = re.sub(r"[^\w\s]", "", raw.lower()).split()[:2]
+        return re.sub(r"_+", "_", "_".join(words)).strip("_")[:40] or "general"
+
+    # ── Pass 1：领域检测 ──────────────────────────────────────────────────
+
+    def _detect_domain(
+        self, asr_text: str, meta_title: str = ""
+    ) -> tuple[str | None, str | None]:
+        """Pass 1：已知领域 → DOMAIN: slug，未知领域 → DESC: one-line description。
+
+        Returns:
+            (domain_slug | None, description | None)
         """
-        if not self._kb_descs:
-            return None
-
-        domain_list = "\n".join(
-            f"- {slug}: {desc}" for slug, desc in self._kb_descs.items()
-        )
         excerpt = asr_text[:600]
 
+        if self._kb_descs:
+            domain_list = "\n".join(
+                f"- {slug}: {desc}" for slug, desc in self._kb_descs.items()
+            )
+            known_section = (
+                "If the content belongs to one of these domains, reply with:\n"
+                "  DOMAIN: <slug>\n\n"
+                "Known domains:\n" + domain_list
+            )
+        else:
+            known_section = "No known domains are available."
+
         user_lines = [
-            "Available domains:",
-            domain_list,
+            known_section,
             "",
-            "Reply with exactly one domain slug from the list above, or NONE.",
-            "No explanation.",
+            "If the content does NOT match any known domain, reply with:",
+            "  DESC: <description of the SUBJECT AREA / DOMAIN — NOT this specific video>",
+            "  Rules for DESC:",
+            "    • Mention the specific game/software/field by name",
+            "    • List key proper nouns: character names, brands, ship/product names, locations, factions",
+            "    • These proper nouns are what make this domain unique and matchable in the future",
+            "    • Max 200 chars",
+            "  Good example:  'Star Citizen space sim — ships (Carrack, Idris, Hammerhead), manufacturers (Aegis, Drake, Anvil), locations (Stanton, Pyro, Area18), developer CIG'",
+            "  Bad example:   'Star Citizen space simulation game — ships, factions, locations, game mechanics'  (too generic)",
+            "",
+            "Output EXACTLY ONE LINE — either DOMAIN: or DESC:. Nothing else.",
             "",
         ]
         if meta_title:
@@ -183,44 +220,168 @@ class GlossaryEngine(LLMBaseEngine):
                 "role": "system",
                 "content": (
                     "You are a domain classifier for video content. "
-                    "Reply with exactly one domain slug from the list, or NONE."
+                    "Reply with exactly one line: either DOMAIN: <slug> or DESC: <description>."
                 ),
             },
             {"role": "user", "content": "\n".join(user_lines)},
         ]
 
         try:
-            raw: str = super()._infer_impl(messages, temperature=0.0, num_ctx=2048) # type: ignore
+            raw: str = super()._infer_impl(messages, temperature=0.0, num_ctx=8192)  # type: ignore
         except Exception as exc:
             logger.warning(
-                "领域检测 Pass 1 失败，跳过 KB 注入 err=%s", exc,
+                "Pass 1 领域检测失败 err=%s", exc,
                 layer="ENGINE", component="GlossaryEngine",
             )
-            return None
+            return None, None
 
-        slug = raw.strip().splitlines()[0].strip().lower()
-        slug = re.sub(r"[^a-z0-9_]", "", slug)
-
-        if not slug or slug == "none":
-            logger.info("Pass 1: 未匹配到已知领域", layer="ENGINE", component="GlossaryEngine")
-            return None
-
-        if slug in self._kb_descs:
-            logger.info("Pass 1: 领域匹配 domain=%s", slug, layer="ENGINE", component="GlossaryEngine")
-            return slug
+        for line in raw.strip().splitlines():
+            stripped = line.strip()
+            upper = stripped.upper()
+            if upper.startswith("DOMAIN:"):
+                slug = self._normalize_slug(stripped[7:].strip())
+                if slug and slug != "none" and slug in self._kb_descs:
+                    logger.info(
+                        "Pass 1: 已知领域匹配 domain=%s", slug,
+                        layer="ENGINE", component="GlossaryEngine",
+                    )
+                    return slug, None
+            elif upper.startswith("DESC:"):
+                desc = stripped[5:].strip() or None
+                if desc:
+                    logger.info(
+                        "Pass 1: 未知领域，生成描述 desc=%r", desc,
+                        layer="ENGINE", component="GlossaryEngine",
+                    )
+                    return None, desc
 
         logger.info(
-            "Pass 1: LLM 返回未知 slug=%s，忽略", slug,
+            "Pass 1: 未解析到有效输出 raw=%r", raw[:120],
             layer="ENGINE", component="GlossaryEngine",
         )
-        return None
+        return None, None
 
-    @staticmethod
-    def _normalize_domain(raw: str) -> str:
-        """把 LLM 输出的领域名规范化为合法文件名 slug。"""
-        slug = re.sub(r"[^\w\s-]", "", raw.lower().strip())
-        slug = re.sub(r"[\s_-]+", "_", slug).strip("_")
-        return slug[:40] or "general"
+    # ── Pass 2：术语提取 ──────────────────────────────────────────────────
+
+    def _extract_terms(
+        self,
+        asr_text: str,
+        meta_title: str = "",
+        context_guidance: str = "",
+    ) -> list[str]:
+        """Pass 2：从 ASR 文本中提取需要一致翻译的原文词条。
+
+        只输出词条列表，不翻译。每行一个词条，最多 40 个。
+        """
+        user_lines: list[str] = []
+        if meta_title:
+            user_lines.append(f"Video title: {meta_title}")
+        if context_guidance:
+            user_lines.append(f"Context: {context_guidance}")
+        user_lines += [
+            "",
+            "Extract terms that MUST be translated consistently:",
+            "- Proper nouns: people names, place names, brand names, product names",
+            "- Technical jargon and domain-specific vocabulary",
+            "- Acronyms and abbreviations",
+            "- Do NOT include common words with obvious translations",
+            "",
+            "Output ONLY the original terms, one per line. No translations. No bullets. No numbers.",
+            "Maximum 40 terms.",
+            "",
+            f"Full transcript:\n{asr_text}",
+        ]
+
+        messages = [
+            {
+                "role": "system",
+                "content": (
+                    "You are a terminology extractor for subtitle localization. "
+                    "Output ONLY source-language terms — one term per line, nothing else."
+                ),
+            },
+            {"role": "user", "content": "\n".join(user_lines)},
+        ]
+
+        raw: str = super()._infer_impl(messages)  # type: ignore
+        terms: list[str] = []
+        for line in raw.strip().splitlines():
+            term = line.strip().strip("-•*1234567890. \t")
+            if term and len(term) <= 80:
+                terms.append(term)
+        return terms[:40]
+
+    # ── Pass 3：KB 查询 + LLM 翻译 ───────────────────────────────────────
+
+    def _translate_terms(
+        self,
+        terms: list[str],
+        known_kb: dict[str, str],
+        target_lang: str,
+        meta_title: str = "",
+    ) -> dict[str, str]:
+        """Pass 3：程序化 KB 查询命中的词条，LLM 仅翻译剩余未命中词条。
+
+        Returns: {term: translation}
+        """
+        result: dict[str, str] = {}
+        unmatched: list[str] = []
+
+        kb_lower: dict[str, str] = {k.lower(): v for k, v in known_kb.items()}
+        for term in terms:
+            hit = kb_lower.get(term.lower())
+            if hit is not None:
+                result[term] = hit
+            else:
+                unmatched.append(term)
+
+        logger.info(
+            "Pass 3: KB 命中 %s / %s 词条，LLM 翻译 %s 词条",
+            len(result), len(terms), len(unmatched),
+            layer="ENGINE", component="GlossaryEngine",
+        )
+
+        if not unmatched:
+            return result
+
+        terms_block = "\n".join(unmatched)
+        user_lines = [f"Target language: {target_lang}"]
+        if meta_title:
+            user_lines.append(f"Video title: {meta_title}")
+        user_lines += [
+            "",
+            "Translate each term below. Output ONLY lines in this exact format:",
+            "  original :: translation",
+            "Rules:",
+            "- Preserve the original word order in the translation (e.g. 'Anvil Odin' → '铁砧奥丁', not '奥丁铁砧').",
+            "- No headers, no explanations, no bullets.",
+            "",
+            f"Terms to translate:\n{terms_block}",
+        ]
+
+        messages = [
+            {
+                "role": "system",
+                "content": (
+                    "You are a terminology translator for video subtitle localization. "
+                    "Output ONLY lines in the format: original :: translation"
+                ),
+            },
+            {"role": "user", "content": "\n".join(user_lines)},
+        ]
+
+        raw: str = super()._infer_impl(messages)  # type: ignore
+        for line in raw.strip().splitlines():
+            stripped = line.strip()
+            if "::" not in stripped:
+                continue
+            src, _, tgt = stripped.partition("::")
+            src = src.strip().strip("-•* \t")
+            tgt = tgt.partition("::")[0].strip()
+            if src and tgt:
+                result[src] = tgt
+
+        return result
 
     # ── 生命周期 ───────────────────────────────────────────────────────────
 
@@ -239,10 +400,11 @@ class GlossaryEngine(LLMBaseEngine):
         self._all_kbs = {}
         self._kb_descs = {}
         self._active_domain = None
+        self._detected_desc = None
         self._kb_was_relevant = False
         super()._release_resources()
 
-    # ── 推理 Pass 2 ────────────────────────────────────────────────────────
+    # ── 主推理入口 ─────────────────────────────────────────────────────────
 
     def _infer_impl(  # type: ignore[override]
         self,
@@ -252,106 +414,57 @@ class GlossaryEngine(LLMBaseEngine):
         meta_title: str = "",
         context_guidance: str = "",
     ) -> dict[str, str]:
-        """两次 LLM 调用生成名词对照表。
+        """3-pass 名词对照表生成。
 
-        Pass 1 (_detect_domain): 领域分类 → 确定注入哪个 KB
-        Pass 2 (本方法主体):     术语提取 + 领域标签输出
-
-        Returns:
-            {原文术语: 译文术语}
+        Pass 1: 领域检测（已知→slug，未知→description）
+        Pass 2: 术语提取（纯原文词条列表，无翻译）
+        Pass 3: 程序化 KB 查询 + LLM 翻译未命中词条
         """
-        # Pass 1
-        matched_domain = self._detect_domain(asr_text, meta_title)
-        known = self._all_kbs.get(matched_domain, {}) if matched_domain else {}
-        kb_hit = bool(known)
+        # ── Pass 1 ─────────────────────────────────────────────────────────
+        matched_domain, detected_desc = self._detect_domain(asr_text, meta_title)
+        known_kb = self._all_kbs.get(matched_domain, {}) if matched_domain else {}
+        kb_hit = bool(known_kb)
 
-        # Pass 2
-        system_lines = [
-            "You are a terminology extractor for video subtitle localization.",
-            "Output lines in the format:  original :: translation",
-            "At the very last line, output exactly:  DOMAIN: {short_english_slug}",
-            "  (slug = lowercase, underscores, e.g. star_citizen / cooking / history)",
-            "Nothing else — no headers, no explanations.",
-        ]
-        if kb_hit:
-            kb_block = "\n".join(f"{s} :: {t}" for s, t in known.items())
-            system_lines.append(
-                f"\n## Known Translations (use these exactly, do not re-translate)\n{kb_block}"
-            )
+        # ── Pass 2 ─────────────────────────────────────────────────────────
+        raw_terms = self._extract_terms(asr_text, meta_title, context_guidance)
+        logger.info(
+            "Pass 2: 提取术语 count=%s sample=%s",
+            len(raw_terms), raw_terms[:8],
+            layer="ENGINE", component="GlossaryEngine",
+        )
 
-        prompt_lines: list[str] = [f"Target language: {target_lang}"]
-        if meta_title:
-            prompt_lines.append(f"Video title: {meta_title}")
-        if context_guidance:
-            prompt_lines.append(f"Context: {context_guidance}")
-        prompt_lines += [
-            "",
-            "Extract terms that MUST be translated consistently: proper nouns "
-            "(people, places, brands, products), technical jargon, acronyms, "
-            "and domain-specific vocabulary.",
-            "",
-            "Rules:",
-            "- Skip common words with obvious translations",
-            "- Include known translations from the list above unchanged",
-            "- Each line: exactly  original :: translation",
-            "- Max 40 terms",
-            "- Last line: DOMAIN: {slug}",
-            "",
-            f"Full ASR transcript:\n{asr_text}",
-        ]
+        # ── Pass 3 ─────────────────────────────────────────────────────────
+        result = self._translate_terms(raw_terms, known_kb, target_lang, meta_title)
 
-        messages = [
-            {"role": "system", "content": "\n".join(system_lines)},
-            {"role": "user",   "content": "\n".join(prompt_lines)},
-        ]
+        # 补充：KB 中出现在 ASR 原文中的词条（Pass 2 可能漏提取）
+        asr_lower = asr_text.lower()
+        for k, v in known_kb.items():
+            if k.lower() in asr_lower and k not in result:
+                result[k] = v
 
-        raw: str = super()._infer_impl(messages) # type: ignore
-        extracted, detected_domain = self._parse_raw(raw)
-
-        # 领域优先级：Pass 1 命中 > Pass 2 LLM 检测 > None
+        # ── 领域 / 描述 记录 ──────────────────────────────────────────────
         if matched_domain:
             final_domain = matched_domain
-        elif detected_domain:
-            final_domain = self._normalize_domain(detected_domain)
+        elif detected_desc:
+            # 从描述前 4 词衍生新域 slug，以便 save_terms 可以创建新 KB 文件
+            final_domain = self._normalize_domain(detected_desc)
         else:
             final_domain = None
 
         self._active_domain = final_domain
+        self._detected_desc = detected_desc
         self._kb_was_relevant = kb_hit
 
-        # known wins — KB translations take priority over LLM re-extraction
-        result = {**extracted, **known} if kb_hit else extracted
-
         logger.info(
-            "名词对照表生成完成 domain=%s kb_hit=%s extracted=%s total=%s",
+            "名词对照表生成完成 domain=%s kb_hit=%s terms=%s",
             final_domain or "unknown",
-            len(known) if kb_hit else 0,
-            len(extracted),
+            len(known_kb) if kb_hit else 0,
             len(result),
             layer="ENGINE", component="GlossaryEngine",
         )
         return result
 
-    # ── 内部工具 ───────────────────────────────────────────────────────────
-
-    @staticmethod
-    def _parse_raw(raw: str) -> tuple[dict[str, str], str | None]:
-        """解析 LLM 输出，返回 (glossary_dict, domain_slug | None)。"""
-        glossary: dict[str, str] = {}
-        domain: str | None = None
-        for line in raw.splitlines():
-            stripped = line.strip()
-            if stripped.upper().startswith("DOMAIN:"):
-                domain = stripped[7:].strip()
-                continue
-            if "::" not in stripped:
-                continue
-            src, _, tgt = stripped.partition("::")
-            src = src.strip().strip("-•* \t")
-            tgt = tgt.strip()
-            if src and tgt:
-                glossary[src] = tgt
-        return glossary, domain
+    # ── 日志摘要 ───────────────────────────────────────────────────────────
 
     def _format_infer_result_summary(
         self, result: object, *, args: tuple, kwargs: dict
