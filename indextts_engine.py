@@ -10,6 +10,7 @@ from typing import Optional
 import soundfile as sf
 import torch
 import torchaudio
+from src.common import logger
 
 from .base import BaseModel
 
@@ -43,7 +44,7 @@ class IndexTTSEngine(BaseModel):
         "temperature": 0.8,       # 降低随机性，减少 attention 回头复读
         "repetition_penalty": 10.0,
         "num_beams": 3,
-        "max_mel_tokens": 2000,   # 默认 600 (~6–8s)，长句触顶后模型易复读；扩至 ~20s
+        "max_mel_tokens": 1200,   # 默认 600 (~6–8s)，长句触顶后模型易复读；扩至 ~20s
     }
 
     # tn.processor 给每个 Normalizer 创建的 logger 名称，推理时产生大量 INFO 噪声
