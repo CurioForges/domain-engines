@@ -378,13 +378,29 @@ class RifeEngine(BaseModel):
 
         local_written_idx = 1
         local_write_queue.put((local_written_idx, local_prev))
-        local_changed = 0
-        local_diff = target_count - orig_count
+        local_changed = target_count - orig_count  # 新增帧数（返回值）
+
+        # 预计算每对相邻 source 帧对应的 output 帧时间位置（均匀时间线）。
+        # s_k = k * (N-1) / (M-1) 使首末 output 帧精确对齐首末 source 帧，
+        # 中间帧均匀分布，彻底消除 Bresenham 累加器导致的忽快忽慢卡顿。
+        local_pair_data: list[tuple[list[float], bool]] = [
+            ([], False) for _ in range(orig_count - 1)
+        ]
+        for _k in range(1, target_count):
+            _s = _k * (orig_count - 1) / (target_count - 1)
+            _i = min(int(_s), orig_count - 2)
+            _frac = _s - _i
+            _fracs, _inc = local_pair_data[_i]
+            if _frac >= 1.0 - 1e-9:   # ≈ source[_i+1]，直接输出源帧
+                local_pair_data[_i] = (_fracs, True)
+            else:
+                _fracs.append(_frac)
+                local_pair_data[_i] = (_fracs, _inc)
 
         local_max_pending = max(2, self._active_workers)
         local_pair_idx = 0
         local_next_flush = 0
-        local_pending: dict[int, tuple[np.ndarray, Future[list[np.ndarray]]]] = {}
+        local_pending: dict[int, Future[list[np.ndarray]]] = {}
         local_submitted = 0
         local_last_reported = 0
         local_start_time = time.perf_counter()
@@ -438,18 +454,14 @@ class RifeEngine(BaseModel):
             local_max_pending = max(2, self._active_workers)
 
         def _flush_ready(force_block: bool = False) -> None:
-            nonlocal local_changed, local_written_idx, local_next_flush
+            nonlocal local_written_idx, local_next_flush
             while local_next_flush in local_pending:
-                local_cur_frame, local_future = local_pending[local_next_flush]
+                local_future = local_pending[local_next_flush]
                 if not force_block and not local_future.done():
                     break
-                local_mids = local_future.result()
-                for local_mid in local_mids:
+                for local_frame in local_future.result():
                     local_written_idx += 1
-                    local_write_queue.put((local_written_idx, local_mid))
-                local_changed += len(local_mids)
-                local_written_idx += 1
-                local_write_queue.put((local_written_idx, local_cur_frame))
+                    local_write_queue.put((local_written_idx, local_frame))
                 _report_progress(force=False)
                 del local_pending[local_next_flush]
                 local_next_flush += 1
@@ -461,26 +473,27 @@ class RifeEngine(BaseModel):
                     if local_cur is None:
                         break
 
-                    local_cur_prog = (i + 1) / orig_count * local_diff
-                    local_next_prog = (i + 2) / orig_count * local_diff
-                    local_insert_n = int(local_next_prog) - int(local_cur_prog)
-
+                    local_fracs, local_include_cur = local_pair_data[i]
                     local_future: Future[list[np.ndarray]]
-                    if local_insert_n > 0:
+                    if local_fracs:
                         local_worker_id = local_pair_idx % self._active_workers
                         local_future = local_executor.submit(
-                            self._rife_between_parallel_task,
+                            self._rife_pair_parallel_task,
                             local_worker_id,
                             local_prev,
                             local_cur,
-                            local_insert_n,
+                            local_fracs,
+                            local_include_cur,
                             local_profile,
                             local_profile_lock,
                         )
                     else:
-                        local_future = local_executor.submit(lambda: [])
+                        _f1, _inc = local_cur, local_include_cur
+                        local_future = local_executor.submit(
+                            lambda _f=_f1, _ic=_inc: [_f] if _ic else []
+                        )
 
-                    local_pending[local_pair_idx] = (local_cur, local_future)
+                    local_pending[local_pair_idx] = local_future
                     local_pair_idx += 1
                     local_submitted += 1
                     local_prev = local_cur
@@ -559,6 +572,39 @@ class RifeEngine(BaseModel):
                     local_slot.model = local_model
         return local_slot.model, local_slot
 
+    def _rife_pair_parallel_task(
+        self,
+        worker_id: int,
+        f0: np.ndarray,
+        f1: np.ndarray,
+        fracs: list[float],
+        include_f1: bool,
+        profile: dict | None = None,
+        profile_lock: object = None,
+    ) -> list[np.ndarray]:
+        """并发线程任务：生成 (f0, f1) 间指定时间位置的帧，每对只推理一次 t=0.5。"""
+        local_model, local_slot = self._get_worker_model(worker_id)
+        assert local_slot.lock is not None
+        local_t0 = time.perf_counter()
+        try:
+            with local_slot.lock:  # pyright: ignore[reportGeneralTypeIssues]
+                infer_fn = lambda a, b: self._rife_infer_with_model(
+                    local_model, a, b, local_slot.device
+                )
+                return self._rife_pair_at_fracs(f0, f1, fracs, include_f1, infer_fn)
+        except RuntimeError as exc:
+            if "out of memory" in str(exc).lower():
+                if local_slot.device.startswith("cuda"):
+                    torch.cuda.empty_cache()
+                return self._rife_pair_at_fracs_linear(f0, f1, fracs, include_f1)
+            raise
+        finally:
+            if profile is not None and profile_lock is not None:
+                local_t1 = time.perf_counter()
+                with profile_lock:  # pyright: ignore[reportGeneralTypeIssues]
+                    profile["infer_s"] += (local_t1 - local_t0)
+                    profile["pairs"] += 1
+
     def _rife_between_parallel_task(
         self,
         worker_id: int,
@@ -597,6 +643,54 @@ class RifeEngine(BaseModel):
                     profile["infer_s"] += (local_t1 - local_t0)
                     profile["pairs"] += 1
 
+    # ─── 插帧辅助 ─────────────────────────────────────────────────────────────
+
+    @staticmethod
+    def _rife_pair_at_fracs(
+        f0: np.ndarray,
+        f1: np.ndarray,
+        fracs: list[float],
+        include_f1: bool,
+        infer_fn,
+    ) -> list[np.ndarray]:
+        """在 f0→f1 的指定时间位置生成帧。
+
+        推理一次 t=0.5 中间帧，再线性混合至各目标时刻：
+          frac ≤ 0.5: lerp(f0, mid, 2*frac)
+          frac > 0.5: lerp(mid, f1, 2*(frac-0.5))
+
+        fracs: 升序 ∈ (0,1) 的时间位置列表。
+        include_f1: 是否在末尾追加 f1。
+        """
+        result: list[np.ndarray] = []
+        if fracs:
+            mid = infer_fn(f0, f1)
+            for frac in fracs:
+                if abs(frac - 0.5) < 1e-9:
+                    result.append(mid)
+                elif frac < 0.5:
+                    alpha = 2.0 * frac
+                    result.append(cv2.addWeighted(f0, 1.0 - alpha, mid, alpha, 0))
+                else:
+                    alpha = 2.0 * (frac - 0.5)
+                    result.append(cv2.addWeighted(mid, 1.0 - alpha, f1, alpha, 0))
+        if include_f1:
+            result.append(f1)
+        return result
+
+    @staticmethod
+    def _rife_pair_at_fracs_linear(
+        f0: np.ndarray,
+        f1: np.ndarray,
+        fracs: list[float],
+        include_f1: bool,
+    ) -> list[np.ndarray]:
+        """OOM 降级：纯线性像素混合，无需 GPU 推理。"""
+        result = [cv2.addWeighted(f0, 1.0 - frac, f1, frac, 0) for frac in fracs]
+        if include_f1:
+            result.append(f1)
+        return result
+
     # ─── 插帧（减速）─────────────────────────────────────────────────────────
 
     def _insert_frames(
@@ -605,22 +699,26 @@ class RifeEngine(BaseModel):
         orig_count: int,
         target_count: int,
     ) -> tuple[list[np.ndarray], int]:
-        """均匀分布地在帧对之间插入 RIFE 中间帧。"""
-        local_diff   = target_count - orig_count
-        local_result: list[np.ndarray] = []
-        local_changed = 0
+        """均匀时间线插帧（非流式路径）。"""
+        local_result: list[np.ndarray] = [frames[0]]
 
-        for i in range(orig_count):
-            local_result.append(frames[i])
-            if i < orig_count - 1:
-                local_cur  = (i + 1) / orig_count * local_diff
-                local_next = (i + 2) / orig_count * local_diff
-                local_n    = int(local_next) - int(local_cur)
-                if local_n > 0:
-                    local_result.extend(self._rife_between(frames[i], frames[i + 1], local_n))
-                    local_changed += local_n
+        for i in range(orig_count - 1):
+            fracs: list[float] = []
+            include_f1 = False
+            for _k in range(1, target_count):
+                _s = _k * (orig_count - 1) / (target_count - 1)
+                if int(min(_s, orig_count - 2)) != i:
+                    continue
+                _frac = _s - i
+                if _frac >= 1.0 - 1e-9:
+                    include_f1 = True
+                else:
+                    fracs.append(_frac)
+            local_result.extend(
+                self._rife_pair_at_fracs(frames[i], frames[i + 1], fracs, include_f1, self._rife_infer)
+            )
 
-        return local_result, local_changed
+        return local_result, target_count - orig_count
 
     def _rife_between(
         self,
