@@ -548,16 +548,14 @@ class BaseModel(abc.ABC):
                 with local_class_lock:
                     with local_device_lock:
                         self.device = str(local_device)
-                        # stdout 重定向在类锁内：加载已串行化，避免多线程并发修改 sys.stdout
-                        devnull = Path(os.devnull).open('w')
-                        old_stdout = sys.stdout
-                        sys.stdout = devnull
+                        if _THREAD_LOCAL_STDOUT is not None:
+                            _ThreadLocalStdout.suppress()
                         try:
                             with BaseModel._quiet_third_party_loggers():
                                 self.load(device_id=local_device)
                         finally:
-                            sys.stdout = old_stdout
-                            devnull.close()
+                            if _THREAD_LOCAL_STDOUT is not None:
+                                _ThreadLocalStdout.restore()
                 self._is_loaded = True
             except Exception as e:
                 self._release_resources()
