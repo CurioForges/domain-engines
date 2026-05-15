@@ -445,6 +445,25 @@ class SplitPredictor:
 
         return best_idx
 
+    def cjk_split_char_pos(self, text: str, min_keep_ratio: float = 1 / 3) -> int | None:
+        """CJK 专用：用 spaCy 自身分词（jieba）解析自然文本，返回最佳切分字符位置。
+
+        与 best_split_index 的区别：直接对原始 CJK 文本做 nlp()，以 spaCy token
+        为"词"单元传入 score_boundaries，切点定位精确到原文字符偏移，避免逐字
+        空格拼接带来的分词失真。
+        """
+        doc = self._nlp(text)
+        tokens = [t for t in doc if t.text.strip()]
+        if len(tokens) < 2:
+            return None
+        words = [{"word": t.text} for t in tokens]
+        min_keep = max(1, int(len(tokens) * min_keep_ratio))
+        cut_idx = self.best_split_index(words, min_keep)
+        if cut_idx is None or cut_idx >= len(tokens):
+            return None
+        tok = tokens[cut_idx]
+        return tok.idx + len(tok.text)
+
 
 # ---------------------------------------------------------------------------
 # 工厂函数
