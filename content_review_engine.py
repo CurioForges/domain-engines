@@ -46,8 +46,8 @@ class ContentReviewEngine(LLMBaseEngine):
     infer() 输出：list[dict]，每条为 {"start": float, "end": float}
     """
 
-    _MODEL_NAME = "qwen3.6:27b"
-    _THINK = True
+    _MODEL_NAME = "qwen3.5:9b"
+    _THINK = False
 
     _INFERENCE_PARAMS = {
         "temperature": 0.1,
