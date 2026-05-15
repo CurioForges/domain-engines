@@ -11,7 +11,8 @@ class TranslationEngine(LLMBaseEngine):
     引擎内部维护翻译历史，自动保持术语和风格一致性。
     """
 
-    _MODEL_NAME = "qwen3.6:27b"
+    # _MODEL_NAME = "qwen3.6:27b"
+    _MODEL_NAME = "qwen3.5:9b"
     # _MODEL_NAME = "gemma4:latest"
     # _MODEL_NAME = "qwen2.5:32b"
     _THINK = False  # 翻译任务不需要推理，关闭以提升速度
@@ -26,6 +27,7 @@ class TranslationEngine(LLMBaseEngine):
     _CONTEXT_SIZE = 6
     _MAX_SCRIPT_RETRY = 3
     _MAX_OMISSION_RETRY = 2
+    _MIN_SPLIT_CHARS = 60  # 低于此长度不做拆分翻译
     # 译文尾部带有省略号（模型未翻译完即截断）时触发重试
     _OMISSION_SUFFIX_RE = regex.compile(r"(?:\.{2,}|\u2026+)\s*$")
     _LANG_TO_SCRIPTS: dict[str, tuple[str, ...]] = {
@@ -214,6 +216,84 @@ class TranslationEngine(LLMBaseEngine):
             },
         ]
 
+    @staticmethod
+    def _find_split_point(text: str, src_lang: str = "en") -> int:
+        """在文本中间区域找最佳语义断点。
+
+        优先使用 SplitPredictor（spaCy 依存句法评分），
+        不可用时降级为符号匹配（句号 > 连接词 > 逗号 > 空格）。
+        """
+        from src.engines.split_predictor import get_predictor
+
+        words_list = text.split()
+        predictor = get_predictor(src_lang)
+        if predictor and len(words_list) >= 4:
+            min_keep = max(1, len(words_list) // 5)
+            best_idx = predictor.best_split_index(
+                [{"word": w} for w in words_list], min_keep=min_keep
+            )
+            if best_idx is not None:
+                # 在原文中定位第 best_idx 个词结尾后的字符位置
+                pos = 0
+                for i, word in enumerate(words_list):
+                    word_pos = text.find(word, pos)
+                    if word_pos == -1:
+                        break
+                    pos = word_pos + len(word)
+                    if i == best_idx:
+                        while pos < len(text) and text[pos].isspace():
+                            pos += 1
+                        if 0 < pos < len(text):
+                            return pos
+                        break
+
+        # 降级：符号匹配
+        mid = len(text) // 2
+        lo = max(len(text) // 5, 1)
+        hi = min(len(text) * 4 // 5, len(text) - 1)
+        for pat in [
+            r"[.!?;]\s+",
+            r",\s+(?:and|but|so|because|however|although|while|when|since|though)\s",
+            r",\s+",
+            r"\s+",
+        ]:
+            candidates = [m.end() for m in regex.finditer(pat, text) if lo <= m.end() <= hi]
+            if candidates:
+                return min(candidates, key=lambda p: abs(p - mid))
+        return mid
+
+    def _split_and_translate(self, text: str) -> str:
+        """将原文在语义断点处拆成两半分别翻译后拼接，用于省略截断兜底。"""
+        split_pos = self._find_split_point(text)
+        part1 = text[:split_pos].strip()
+        part2 = text[split_pos:].strip()
+        if not part1 or not part2:
+            return text  # 拆分无效，返回原文
+        logger.warning(
+            "省略截断重试耗尽，执行语义拆分翻译 src_len=%d split=%d",
+            len(text), split_pos,
+            layer="ENGINE", component="TranslationEngine",
+        )
+        history = self._build_history_messages()
+        result1 = super()._infer_impl([
+            {"role": "system", "content": self._system_prompt},
+            *history,
+            {"role": "user", "content": self._build_user_message(part1)},
+        ])
+        result2 = super()._infer_impl([
+            {"role": "system", "content": self._system_prompt},
+            *history,
+            {"role": "user", "content": self._build_user_message(part2)},
+        ])
+        assert isinstance(result1, str) and isinstance(result2, str)
+        # 若某半段仍截断，对其再做一次拆分（最多一层递归）
+        if self._OMISSION_SUFFIX_RE.search(result1) and len(part1) >= self._MIN_SPLIT_CHARS:
+            result1 = self._split_and_translate(part1)
+        if self._OMISSION_SUFFIX_RE.search(result2) and len(part2) >= self._MIN_SPLIT_CHARS:
+            result2 = self._split_and_translate(part2)
+        sep = "" if self._is_cjk_target(self._target_language) else " "
+        return (result1.strip() + sep + result2.strip()).strip()
+
     def _build_user_message(self, text: str) -> str:
         """构造包含当前句相关术语的 user 消息体。
 
@@ -284,6 +364,10 @@ class TranslationEngine(LLMBaseEngine):
             ]
             local_result = super()._infer_impl(omission_messages)
             assert isinstance(local_result, str)
+
+        # 重试耗尽后仍有省略号 → 语义拆分分段翻译
+        if self._OMISSION_SUFFIX_RE.search(local_result) and len(text) >= self._MIN_SPLIT_CHARS:
+            local_result = self._split_and_translate(text)
 
         # ── 字符集校验 + 重试 ──────────────────────────────────────────────────
         local_retry = 0

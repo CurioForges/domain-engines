@@ -10,8 +10,10 @@ class LLMGeneralEngine(LLMBaseEngine):
     """
 
     # _MODEL_NAME = "gemma4:31b"
-    _MODEL_NAME = "qwen3.6:27b"
+    # _MODEL_NAME = "qwen3.6:27b"
+    _MODEL_NAME = "qwen3.5:9b"
     # _MODEL_NAME = "gemma2:27b"
+    _THINK = False
 
     _INFERENCE_PARAMS = {
         "temperature": 0.2,

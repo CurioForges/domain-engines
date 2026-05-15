@@ -42,6 +42,8 @@ class RifeEngine(BaseModel):
     _USE_FP16 = True
     # 关闭运行时按显存缩并发，稳定保持每卡 6 槽；显存不足时仍靠 OOM 降级线性插帧。
     _ENABLE_DYNAMIC_WORKER_SCALE = False
+    # frac 落在源帧 25% 区间内时直接输出源帧，跳过 RIFE 推理；提高低倍率减速性能。
+    _NEAR_EDGE_THRESHOLD = 0.25
 
     @staticmethod
     def _encoder_quality_args(encoder: str) -> list[str]:
@@ -93,6 +95,12 @@ class RifeEngine(BaseModel):
         self._model_state_cpu = {k: v.detach().cpu() for k, v in local_state.items()}
         self._worker_slots = self._build_worker_slots()
         self._active_workers = max(1, min(len(self._worker_slots), self._recommend_worker_count()))
+        logger.info(
+            "RIFE worker slots: %s active=%s devices=%s",
+            len(self._worker_slots), self._active_workers,
+            [s.device for s in self._worker_slots[: self._active_workers]],
+            layer="ENGINE", component="RifeEngine",
+        )
 
     def _infer_impl(
         self,
@@ -284,7 +292,7 @@ class RifeEngine(BaseModel):
         local_errors: list[Exception] = []
         local_ffmpeg_proc = None
         local_profile_lock = threading.Lock()
-        local_profile = {"read_s": 0.0, "infer_s": 0.0, "write_s": 0.0, "pairs": 0}
+        local_profile = {"read_s": 0.0, "infer_s": 0.0, "write_s": 0.0, "pairs": 0, "rife_skipped": 0}
 
         def _reader() -> None:
             local_cap = cv2.VideoCapture(str(input_path))
@@ -427,6 +435,7 @@ class RifeEngine(BaseModel):
                 local_infer_s = local_profile["infer_s"]
                 local_write_s = local_profile["write_s"]
                 local_pairs = int(local_profile["pairs"])
+                local_rife_skipped = int(local_profile["rife_skipped"])
             local_prof_total = local_read_s + local_infer_s + local_write_s
             if local_prof_total > 1e-6:
                 local_read_pct = (local_read_s / local_prof_total) * 100.0
@@ -438,11 +447,11 @@ class RifeEngine(BaseModel):
                 "%d/%d frames (%5.1f%%)"
                 " | elapsed: %6.1fs | speed: %5.1f fps | eta: %6.1fs"
                 " | prof r/i/w=%4.1f/%4.1f/%4.1f%%"
-                " | pairs=%d",
+                " | pairs=%d skipped=%d",
                 local_written_idx, target_count, local_pct,
                 local_elapsed, local_fps, local_eta,
                 local_read_pct, local_infer_pct, local_write_pct,
-                local_pairs,
+                local_pairs, local_rife_skipped,
                 layer="MODEL", component="RifeEngine",
                 console_line_refresh=True,
                 console_refresh_slot=_rife_slot,
@@ -605,9 +614,13 @@ class RifeEngine(BaseModel):
         finally:
             if profile is not None and profile_lock is not None:
                 local_t1 = time.perf_counter()
+                _near = RifeEngine._NEAR_EDGE_THRESHOLD
+                _skipped = fracs and not any(_near <= f <= 1.0 - _near for f in fracs)
                 with profile_lock:  # pyright: ignore[reportGeneralTypeIssues]
                     profile["infer_s"] += (local_t1 - local_t0)
                     profile["pairs"] += 1
+                    if _skipped:
+                        profile["rife_skipped"] += 1
 
     def _rife_between_parallel_task(
         self,
@@ -668,16 +681,24 @@ class RifeEngine(BaseModel):
         """
         result: list[np.ndarray] = []
         if fracs:
-            mid = infer_fn(f0, f1)
+            _near = RifeEngine._NEAR_EDGE_THRESHOLD
+            needs_rife = any(_near <= f <= 1.0 - _near for f in fracs)
+            mid: np.ndarray | None = infer_fn(f0, f1) if needs_rife else None
             for frac in fracs:
-                if abs(frac - 0.5) < 1e-9:
-                    result.append(mid)
-                elif frac < 0.5:
-                    alpha = 2.0 * frac
-                    result.append(cv2.addWeighted(f0, 1.0 - alpha, mid, alpha, 0))
+                if frac < _near:
+                    result.append(f0)
+                elif frac > 1.0 - _near:
+                    result.append(f1)
                 else:
-                    alpha = 2.0 * (frac - 0.5)
-                    result.append(cv2.addWeighted(mid, 1.0 - alpha, f1, alpha, 0))
+                    assert mid is not None
+                    if abs(frac - 0.5) < 1e-9:
+                        result.append(mid)
+                    elif frac < 0.5:
+                        alpha = 2.0 * frac
+                        result.append(cv2.addWeighted(f0, 1.0 - alpha, mid, alpha, 0))
+                    else:
+                        alpha = 2.0 * (frac - 0.5)
+                        result.append(cv2.addWeighted(mid, 1.0 - alpha, f1, alpha, 0))
         if include_f1:
             result.append(f1)
         return result
