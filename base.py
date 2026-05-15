@@ -68,13 +68,23 @@ class _ThreadLocalStdout(io.RawIOBase):
 _THREAD_LOCAL_STDOUT: _ThreadLocalStdout | None = None
 
 
+class _ThreadLocalStderr(_ThreadLocalStdout):
+    """线程局部 stderr 代理，与 _ThreadLocalStdout 同款逻辑。"""
+    _local: threading.local = threading.local()
+
+
+_THREAD_LOCAL_STDERR: _ThreadLocalStderr | None = None
+
+
 def _install_thread_local_stdout() -> None:
-    """将 sys.stdout 替换为线程局部代理（幂等）。"""
-    global _THREAD_LOCAL_STDOUT
-    if _THREAD_LOCAL_STDOUT is not None:
-        return
-    _THREAD_LOCAL_STDOUT = _ThreadLocalStdout(sys.stdout)
-    sys.stdout = _THREAD_LOCAL_STDOUT
+    """将 sys.stdout/stderr 替换为线程局部代理（幂等）。"""
+    global _THREAD_LOCAL_STDOUT, _THREAD_LOCAL_STDERR
+    if _THREAD_LOCAL_STDOUT is None:
+        _THREAD_LOCAL_STDOUT = _ThreadLocalStdout(sys.stdout)
+        sys.stdout = _THREAD_LOCAL_STDOUT
+    if _THREAD_LOCAL_STDERR is None:
+        _THREAD_LOCAL_STDERR = _ThreadLocalStderr(sys.stderr)
+        sys.stderr = _THREAD_LOCAL_STDERR
 
 class _SuppressTransformersPastKeyValuesTupleLog(logging.Filter):
     """HF GPT2 等使用 logger.warning_once() 提示 tuple past_key_values，不走 warnings 模块。"""
@@ -595,11 +605,15 @@ class BaseModel(abc.ABC):
         """统一推理入口。自动应用子类提供的推理上下文。"""
         if suppress_logs and _THREAD_LOCAL_STDOUT is not None:
             _ThreadLocalStdout.suppress()
+            if _THREAD_LOCAL_STDERR is not None:
+                _ThreadLocalStderr.suppress()
             try:
                 with self._get_inference_context():
                     return self._infer_impl(*args, **kwargs)
             finally:
                 _ThreadLocalStdout.restore()
+                if _THREAD_LOCAL_STDERR is not None:
+                    _ThreadLocalStderr.restore()
         else:
             with self._get_inference_context():
                 return self._infer_impl(*args, **kwargs)
