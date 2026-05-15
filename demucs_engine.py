@@ -1,9 +1,13 @@
 from .base import BaseModel, DeviceType
 from typing import Any, Union, Optional
 from pathlib import Path
+import threading
 import torch
 import soundfile as sf
 from demucs.apply import apply_model
+
+# 全局锁：防止多 job 并发时各自借用对方的卡，导致 4 份模型同时在显存
+_DUAL_GPU_LOCK = threading.Lock()
 
 class DemucsEngine(BaseModel):
     """Demucs 模型引擎 - 音频源分离。
@@ -250,40 +254,66 @@ class DemucsEngine(BaseModel):
             peer_idx = next(i for i in range(n_cuda) if i != self_idx)
             peer_device = f"cuda:{peer_idx}"
 
-        if peer_device is not None:
-            import copy
-            from concurrent.futures import ThreadPoolExecutor
+        if peer_device is not None and _DUAL_GPU_LOCK.acquire(blocking=False):
+            # 获得锁：本 job 独占双卡推理窗口，避免并发 job 各自借卡导致 4 份模型同时占显存
+            try:
+                import demucs.pretrained
+                from concurrent.futures import ThreadPoolExecutor
 
-            shifts_a = total_shifts // 2
-            shifts_b = total_shifts - shifts_a
-            peer_model = copy.deepcopy(self.model).to(peer_device)
-            peer_model.eval()
+                shifts_a = total_shifts // 2
+                shifts_b = total_shifts - shifts_a
+                # 用官方 API 加载 peer 模型，避免 CUDA tensor deepcopy 的未定义行为
+                peer_model = demucs.pretrained.get_model(self._MODEL_NAME).to(peer_device)
+                peer_model.eval()
 
-            _logger.info(
-                "Demucs 双卡并发启动: %s×%d + %s×%d",
-                self.device, shifts_a, peer_device, shifts_b,
-                layer="MODEL", component="DemucsEngine",
-            )
+                _logger.info(
+                    "Demucs 双卡并发启动: %s×%d + %s×%d",
+                    self.device, shifts_a, peer_device, shifts_b,
+                    layer="MODEL", component="DemucsEngine",
+                )
 
-            def _run(model: "torch.nn.Module", device: str, shifts: int) -> "torch.Tensor":
-                return apply_model(model, local_waveform, shifts=shifts, device=device, **_apply_kwargs)
+                def _run(model: "torch.nn.Module", device: str, shifts: int) -> "torch.Tensor":
+                    return apply_model(model, local_waveform, shifts=shifts, device=device, **_apply_kwargs)
 
-            with ThreadPoolExecutor(max_workers=2) as _pool:
-                _fa = _pool.submit(_run, self.model, self.device, shifts_a)
-                _fb = _pool.submit(_run, peer_model, peer_device, shifts_b)
-                result_a = _fa.result()
-                result_b = _fb.result().to(result_a.device)
-
-            del peer_model
-            torch.cuda.empty_cache()
-
-            local_sources = (result_a * shifts_a + result_b * shifts_b) / total_shifts
+                try:
+                    with ThreadPoolExecutor(max_workers=2) as _pool:
+                        _fa = _pool.submit(_run, self.model, self.device, shifts_a)
+                        _fb = _pool.submit(_run, peer_model, peer_device, shifts_b)
+                        result_a = _fa.result()
+                        result_b = _fb.result().to(result_a.device)
+                    local_sources = (result_a * shifts_a + result_b * shifts_b) / total_shifts
+                except Exception as _dual_err:
+                    _logger.warning(
+                        "Demucs 双卡推理失败，退化为单卡: %s",
+                        _dual_err,
+                        layer="MODEL", component="DemucsEngine",
+                    )
+                    local_sources = apply_model(
+                        self.model,
+                        local_waveform,
+                        shifts=total_shifts,
+                        device=self.device,
+                        **_apply_kwargs,
+                    )
+                finally:
+                    del peer_model
+                    torch.cuda.empty_cache()
+            finally:
+                _DUAL_GPU_LOCK.release()
         else:
-            _logger.info(
-                "Demucs 单卡模式: %s shifts=%d",
-                self.device, total_shifts,
-                layer="MODEL", component="DemucsEngine",
-            )
+            if peer_device is not None:
+                # 未能获得双卡锁（另一个 job 正在使用双卡）→ 退化为单卡
+                _logger.info(
+                    "Demucs 双卡锁已被占用，降级为单卡: %s shifts=%d",
+                    self.device, total_shifts,
+                    layer="MODEL", component="DemucsEngine",
+                )
+            else:
+                _logger.info(
+                    "Demucs 单卡模式: %s shifts=%d",
+                    self.device, total_shifts,
+                    layer="MODEL", component="DemucsEngine",
+                )
             local_sources = apply_model(
                 self.model,
                 local_waveform,
