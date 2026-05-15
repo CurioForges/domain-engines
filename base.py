@@ -23,6 +23,13 @@ logger.setup()
 warnings.filterwarnings("ignore")
 
 
+# 无论线程是否设置了 suppress，始终丢弃包含这些子串的 print() 输出。
+# 用途：第三方库在内部新线程里触发的 print，无法通过线程局部 suppress 拦截。
+_GLOBAL_SUPPRESS_SUBSTRINGS: tuple[str, ...] = (
+    "Using cache found in",   # torch.hub 懒加载 silero-vad 时的缓存提示
+)
+
+
 class _ThreadLocalStdout(io.RawIOBase):
     """线程局部 stdout 代理：通过 threading.local 实现各线程独立的静默控制。
 
@@ -36,6 +43,10 @@ class _ThreadLocalStdout(io.RawIOBase):
         self._real = real_stdout
 
     def write(self, data: str) -> int:
+        if isinstance(data, str):
+            for _pat in _GLOBAL_SUPPRESS_SUBSTRINGS:
+                if _pat in data:
+                    return len(data)
         if getattr(self._local, "suppressed", False):
             return len(data) if isinstance(data, str) else len(data)
         return self._real.write(data)
