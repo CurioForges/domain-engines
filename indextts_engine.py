@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import contextlib
-import io
 import logging
 import re
 import threading
@@ -264,7 +263,7 @@ class IndexTTSEngine(BaseModel):
                 except Exception:
                     pass
 
-        with self._quiet_wetext_loggers(), contextlib.redirect_stderr(io.StringIO()):
+        with self._quiet_wetext_loggers():
             self.model.infer(
                 spk_audio_prompt=str(ref_path),
                 text=text,
