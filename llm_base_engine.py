@@ -1,5 +1,6 @@
 from .base import BaseModel
 from typing import Optional, Iterator
+import time
 import ollama
 from src.common import logger, get_config
 
@@ -17,6 +18,8 @@ class LLMBaseEngine(BaseModel):
     # 内部配置（外部不可改动）
     _MODEL_NAME = "qwen3.5:4b"
     _THINK = True  # 子类设为 False 可关闭 Qwen3 推理模式
+    _OLLAMA_RETRY_ATTEMPTS = 3   # Ollama 500 瞬态错误最大重试次数
+    _OLLAMA_RETRY_DELAY_S  = 2.0 # 每次重试前等待秒数
 
     @classmethod
     def _get_ollama_host(cls) -> str:
@@ -40,6 +43,41 @@ class LLMBaseEngine(BaseModel):
         self.device = "ollama"
         # 运行时降级标志：_THINK=True 时尝试开启，若模型不支持则自动降为 False
         self._think_enabled: bool = self._THINK
+
+    def _ollama_chat_with_retry(self, client, *, think: bool | None = None, **kwargs):
+        """Ollama chat 调用，带 500 瞬态错误重试和 thinking 自动降级。
+
+        - 500 / "model failed to load"：等 _OLLAMA_RETRY_DELAY_S 后重试，最多 _OLLAMA_RETRY_ATTEMPTS 次。
+        - "does not support thinking"：立即关闭 thinking 重试，不消耗延迟配额。
+        """
+        _think = self._think_enabled if think is None else think
+        _last_exc: Exception | None = None
+        for _attempt in range(self._OLLAMA_RETRY_ATTEMPTS):
+            try:
+                return client.chat(think=_think, **kwargs)
+            except Exception as exc:
+                _s = str(exc)
+                if _think and "does not support thinking" in _s:
+                    logger.warning(
+                        "模型不支持思考模式，降级为普通推理 model=%s",
+                        self.model_name, layer="ENGINE", component="LLMBaseEngine",
+                    )
+                    self._think_enabled = False
+                    _think = False
+                    continue  # 立即重试，不计入延迟重试次数
+                if "500" in _s or "model failed to load" in _s.lower():
+                    _last_exc = exc
+                    if _attempt < self._OLLAMA_RETRY_ATTEMPTS - 1:
+                        logger.warning(
+                            "Ollama 500 瞬态错误，%.1fs 后重试 (%d/%d) err=%s",
+                            self._OLLAMA_RETRY_DELAY_S,
+                            _attempt + 1, self._OLLAMA_RETRY_ATTEMPTS, exc,
+                            layer="ENGINE", component="LLMBaseEngine",
+                        )
+                        time.sleep(self._OLLAMA_RETRY_DELAY_S)
+                        continue
+                raise
+        raise _last_exc  # type: ignore[misc]
 
     def _load_impl(self, device_id: Optional[str] = None) -> None:
         """验证 Ollama 服务可用且目标模型已加载。"""
@@ -73,7 +111,8 @@ class LLMBaseEngine(BaseModel):
         self.model = local_client
 
         # 预热：触发模型加载进显存，消除第一次推理的冷启动延迟
-        local_client.chat(
+        self._ollama_chat_with_retry(
+            local_client,
             model=self.model_name,
             messages=[{"role": "user", "content": "hi"}],
             options={"num_predict": 1},
@@ -116,60 +155,23 @@ class LLMBaseEngine(BaseModel):
         if stream:
             return self._stream_impl(messages, local_options)
 
-        try:
-            local_response = self.model.chat(
-                model=self.model_name,
-                messages=messages,
-                options=local_options,
-                think=self._think_enabled,
-            )
-        except Exception as exc:
-            if self._think_enabled and "does not support thinking" in str(exc):
-                logger.warning(
-                    "模型不支持思考模式，降级为普通推理 model=%s",
-                    self.model_name,
-                    layer="ENGINE",
-                    component="LLMBaseEngine",
-                )
-                self._think_enabled = False
-                local_response = self.model.chat(
-                    model=self.model_name,
-                    messages=messages,
-                    options=local_options,
-                    think=False,
-                )
-            else:
-                raise
+        local_response = self._ollama_chat_with_retry(
+            self.model,
+            model=self.model_name,
+            messages=messages,
+            options=local_options,
+        )
         return local_response.message.content or ""
 
     def _stream_impl(self, messages: list[dict], options: dict) -> Iterator[str]:
         """流式推理内部实现。"""
-        try:
-            local_chunks = self.model.chat(
-                model=self.model_name,
-                messages=messages,
-                options=options,
-                stream=True,
-                think=self._think_enabled,
-            )
-        except Exception as exc:
-            if self._think_enabled and "does not support thinking" in str(exc):
-                logger.warning(
-                    "模型不支持思考模式，降级为普通推理 model=%s",
-                    self.model_name,
-                    layer="ENGINE",
-                    component="LLMBaseEngine",
-                )
-                self._think_enabled = False
-                local_chunks = self.model.chat(
-                    model=self.model_name,
-                    messages=messages,
-                    options=options,
-                    stream=True,
-                    think=False,
-                )
-            else:
-                raise
+        local_chunks = self._ollama_chat_with_retry(
+            self.model,
+            model=self.model_name,
+            messages=messages,
+            options=options,
+            stream=True,
+        )
         for local_chunk in local_chunks:
             yield local_chunk.message.content or ""
 

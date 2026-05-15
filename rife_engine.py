@@ -35,15 +35,15 @@ class RifeEngine(BaseModel):
     _SCALE_LIST   = [4.0, 2.0, 1.0]
     _ENCODER_FALLBACK = "libx264"
     # 实测甜点：单卡 6 路约 80fps（再高收益变小还可能争用），无需再拉高并发。
-    _MAX_WORKERS_PER_GPU = 6
-    _MAX_TOTAL_WORKERS = 12  # 双卡 ×6；单卡时槽位数自然为 6
+    _MAX_WORKERS_PER_GPU = 12
+    _MAX_TOTAL_WORKERS = 24  # 双卡 ×12；单卡时槽位数自然为 12
     _MIN_FREE_VRAM_MB = 1000
     _SCALE_CHECK_INTERVAL = 12
     _USE_FP16 = True
-    # 关闭运行时按显存缩并发，稳定保持每卡 6 槽；显存不足时仍靠 OOM 降级线性插帧。
+    # 关闭运行时按显存缩并发，稳定保持每卡 12 槽；显存不足时仍靠 OOM 降级线性插帧。
     _ENABLE_DYNAMIC_WORKER_SCALE = False
-    # frac 落在源帧 25% 区间内时直接输出源帧，跳过 RIFE 推理；提高低倍率减速性能。
-    _NEAR_EDGE_THRESHOLD = 0.25
+    # frac 落在源帧边缘区间内时直接输出源帧，跳过 RIFE 推理；提高低倍率减速性能。
+    _NEAR_EDGE_THRESHOLD = 0.45
 
     @staticmethod
     def _encoder_quality_args(encoder: str) -> list[str]:
@@ -487,29 +487,15 @@ class RifeEngine(BaseModel):
                         break
 
                     local_fracs, local_include_cur = local_pair_data[i]
-                    local_future: Future[list[np.ndarray]]
-                    if local_fracs:
-                        local_worker_id = local_pair_idx % self._active_workers
-                        local_future = local_executor.submit(
-                            self._rife_pair_parallel_task,
-                            local_worker_id,
-                            local_prev,
-                            local_cur,
-                            local_fracs,
-                            local_include_cur,
-                            local_profile,
-                            local_profile_lock,
-                        )
-                    else:
-                        _f1, _inc = local_cur, local_include_cur
-                        local_future = local_executor.submit(
-                            lambda _f=_f1, _ic=_inc: [_f] if _ic else []
-                        )
-
-                    local_pending[local_pair_idx] = local_future
+                    _wid = local_pair_idx % self._active_workers
+                    local_pending[local_pair_idx] = local_executor.submit(
+                        self._rife_pair_parallel_task,
+                        _wid, local_prev, local_cur, local_fracs, local_include_cur,
+                        local_profile, local_profile_lock,
+                    )
                     local_pair_idx += 1
-                    local_submitted += 1
                     local_prev = local_cur
+                    local_submitted += 1
                     _refresh_worker_scale()
 
                     if len(local_pending) >= local_max_pending:
@@ -537,9 +523,8 @@ class RifeEngine(BaseModel):
         local_slots: list[RifeEngine._WorkerSlot] = []
         if torch.cuda.is_available() and self.device != "cpu":
             local_gpu_count = torch.cuda.device_count()
-            # 交错构建：第 1 轮每卡 1 个，第 2 轮每卡再 1 个...
-            # 这样 active_workers 增长时会自然分摊到多卡。
-            for slot_round in range(self._MAX_WORKERS_PER_GPU):
+            _slots_per_gpu = self._MAX_WORKERS_PER_GPU
+            for slot_round in range(_slots_per_gpu):
                 for gpu_idx in range(local_gpu_count):
                     local_slots.append(
                         self._WorkerSlot(device=f"cuda:{gpu_idx}", model=None, lock=threading.Lock())
