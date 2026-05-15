@@ -229,7 +229,20 @@ class DemucsEngine(BaseModel):
         elif local_waveform.dim() == 2:
             local_waveform = local_waveform.unsqueeze(0)
 
-        total_shifts = self._INFERENCE_PARAMS["shifts"]
+        # 根据音频时长动态调整推理参数，防止长音频 OOM
+        # apply_model 每个 shift 在 CPU 侧积累一份完整输出 tensor（≈ duration_sec × 2ch × 4stems × 4B）
+        # 44 分钟音频 × shifts=4 × 双卡并发 ≈ 30GB+ 系统 RAM → OOM Killer
+        audio_duration_sec = local_waveform.shape[-1] / (sample_rate or self._TARGET_SAMPLE_RATE)
+        if audio_duration_sec >= 3600:      # ≥ 60 分钟：单卡 shifts=1，防止 RAM 爆炸
+            total_shifts = 1
+            _force_single_gpu = True
+        elif audio_duration_sec >= 1200:    # ≥ 20 分钟：单卡 shifts=4，禁用双卡
+            total_shifts = self._INFERENCE_PARAMS["shifts"]
+            _force_single_gpu = True
+        else:                               # < 20 分钟：允许双卡加速
+            total_shifts = self._INFERENCE_PARAMS["shifts"]
+            _force_single_gpu = False
+
         _apply_kwargs = dict(
             split=self._INFERENCE_PARAMS["split"],
             segment=self._INFERENCE_PARAMS["segment"],
@@ -239,17 +252,17 @@ class DemucsEngine(BaseModel):
 
         # 双卡并发：将 shifts 均分到两张 GPU，各跑 shifts//2，最终取均值。
         # 统计上等价于单卡 shifts=total_shifts，耗时约减半。
-        # 如果检测到的 CUDA 设备少于 2 张，退化为单卡全量 shifts。
+        # 如果检测到的 CUDA 设备少于 2 张，或音频过长，退化为单卡全量 shifts。
         from src.common import logger as _logger
 
         peer_device: str | None = None
         n_cuda = torch.cuda.device_count() if torch.cuda.is_available() else 0
         _logger.info(
-            "Demucs 设备检测: self.device=%s cuda_count=%d",
-            self.device, n_cuda,
+            "Demucs 设备检测: self.device=%s cuda_count=%d duration=%.1fs shifts=%d force_single=%s",
+            self.device, n_cuda, audio_duration_sec, total_shifts, _force_single_gpu,
             layer="MODEL", component="DemucsEngine",
         )
-        if n_cuda >= 2:
+        if n_cuda >= 2 and not _force_single_gpu:
             self_idx = int(self.device.split(":")[-1]) if ":" in self.device else 0
             peer_idx = next(i for i in range(n_cuda) if i != self_idx)
             peer_device = f"cuda:{peer_idx}"
