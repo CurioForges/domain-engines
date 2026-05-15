@@ -139,7 +139,7 @@ class RifeEngine(BaseModel):
                 "frames_changed": 0,
             }
 
-        local_fps, local_orig_count = self._probe_video_info(local_in, local_orig_dur)
+        local_fps, local_orig_count, local_fps_str = self._probe_video_info(local_in, local_orig_dur)
         local_target_count = max(2, round(local_orig_count / local_ratio))
         local_frames_diff  = local_target_count - local_orig_count
 
@@ -151,7 +151,7 @@ class RifeEngine(BaseModel):
                 local_changed = self._insert_frames_streaming(
                     local_in,
                     local_out,
-                    local_fps,
+                    local_fps_str,
                     local_encoder,
                     local_orig_count,
                     local_target_count,
@@ -207,9 +207,10 @@ class RifeEngine(BaseModel):
         except Exception:
             return 30.0
 
-    def _probe_video_info(self, input_path: Path, orig_duration: float) -> tuple[float, int]:
-        """读取视频 fps 与帧数，失败时提供稳定兜底。"""
+    def _probe_video_info(self, input_path: Path, orig_duration: float) -> tuple[float, int, str]:
+        """读取视频 fps 与帧数，失败时提供稳定兜底。返回 (fps_float, frame_count, fps_str)。"""
         local_fps = 30.0
+        local_fps_str = "30"
         local_count = 0
         try:
             local_probe = subprocess.run(
@@ -226,7 +227,8 @@ class RifeEngine(BaseModel):
                     (s for s in local_data.get("streams", []) if s.get("codec_type") == "video"),
                     {},
                 )
-                local_fps = self._safe_parse_fps(local_vstream.get("r_frame_rate"))
+                local_fps_str = local_vstream.get("r_frame_rate") or "30"
+                local_fps = self._safe_parse_fps(local_fps_str)
                 local_count = int(local_vstream.get("nb_frames", 0) or 0)
         except Exception:
             pass
@@ -238,6 +240,7 @@ class RifeEngine(BaseModel):
             local_cap.release()
             if local_cap_fps > 1e-6:
                 local_fps = local_cap_fps
+                local_fps_str = str(local_cap_fps)
             if local_cap_count > 0:
                 local_count = local_cap_count
 
@@ -245,7 +248,8 @@ class RifeEngine(BaseModel):
             local_count = max(2, round(orig_duration * local_fps))
         if local_fps <= 1e-6:
             local_fps = 30.0
-        return local_fps, local_count
+            local_fps_str = "30"
+        return local_fps, local_count, local_fps_str
 
     @staticmethod
     def _select_video_encoder() -> str:
@@ -269,7 +273,7 @@ class RifeEngine(BaseModel):
         self,
         input_path: Path,
         output_path: Path,
-        fps: float,
+        fps_str: str,
         encoder: str,
         orig_count: int,
         target_count: int,
@@ -310,7 +314,7 @@ class RifeEngine(BaseModel):
                     "-f", "rawvideo",
                     "-pix_fmt", "bgr24",
                     "-s", f"{local_width}x{local_height}",
-                    "-r", str(fps),
+                    "-r", fps_str,
                     "-i", "-",
                     "-an",
                     "-vf", "format=yuv420p",

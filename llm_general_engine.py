@@ -25,6 +25,7 @@ class LLMGeneralEngine(LLMBaseEngine):
         system: Optional[str] = None,
         history: Optional[list[dict]] = None,
         stream: bool = False,
+        num_predict: Optional[int] = None,
     ) -> str | Iterator[str]:
         """执行通用 LLM 推理。
 
@@ -33,6 +34,7 @@ class LLMGeneralEngine(LLMBaseEngine):
             system: 系统提示词（可选）
             history: 对话历史（可选）格式：[{"role": "user/assistant", "content": "..."}]
             stream: 是否流式输出
+            num_predict: 最大输出 token 数（可选，含 thinking token）
 
         Returns:
             - stream=False：完整回复（str）
@@ -48,4 +50,4 @@ class LLMGeneralEngine(LLMBaseEngine):
 
         local_messages.append({"role": "user", "content": prompt})
 
-        return super()._infer_impl(local_messages, stream=stream)
+        return super()._infer_impl(local_messages, stream=stream, num_predict=num_predict)

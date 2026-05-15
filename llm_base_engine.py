@@ -89,6 +89,7 @@ class LLMBaseEngine(BaseModel):
         stream: bool = False,
         temperature: Optional[float] = None,
         num_ctx: Optional[int] = None,
+        num_predict: Optional[int] = None,
     ) -> str | Iterator[str]:
         """执行 LLM 推理。
 
@@ -98,6 +99,7 @@ class LLMBaseEngine(BaseModel):
             stream: 是否流式输出
             temperature: 温度（可选，覆盖默认值）
             num_ctx: 上下文长度（可选，覆盖默认值）
+            num_predict: 最大输出 token 数（可选，含 thinking token）
 
         Returns:
             - stream=False：完整回复文本（str）
@@ -108,6 +110,8 @@ class LLMBaseEngine(BaseModel):
             "top_p": self._INFERENCE_PARAMS["top_p"],
             "num_ctx": num_ctx if num_ctx is not None else self._INFERENCE_PARAMS["num_ctx"],
         }
+        if num_predict is not None:
+            local_options["num_predict"] = num_predict
 
         if stream:
             return self._stream_impl(messages, local_options)
