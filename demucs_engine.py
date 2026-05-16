@@ -26,7 +26,7 @@ class DemucsEngine(BaseModel):
 
     # 推理参数 - 最高质量
     _INFERENCE_PARAMS = {
-        "shifts": 2,     # 随机时移次数：多次推理取均值，减少 bleed artifact（代价：耗时约 4x）
+        "shifts": 1,     # 随机时移次数：多次推理取均值，减少 bleed artifact（代价：耗时约 4x）
         "split": True,
         "segment": None,  # None = 使用模型原生 chunk size（~7.8s），waveform 在 CPU 逐块送 GPU
         "overlap": 0.25,
@@ -219,8 +219,8 @@ class DemucsEngine(BaseModel):
 
             waveform = local_audio_tensor
 
-        # waveform 保留在 CPU；apply_model 通过 device 参数逐块搬运，
-        # 避免整段长音频一次性占满显存。
+        # waveform 保留在 CPU；apply_model 逐块搬运，避免整段占满显存
+        # chunk_b 会在双卡路径里单独搬到 peer GPU
         local_waveform = waveform.cpu()
 
         # 确保输入格式正确：apply_model 需要 (batch, channels, samples)
@@ -270,9 +270,10 @@ class DemucsEngine(BaseModel):
                 half_ov = min(int(self._TARGET_SAMPLE_RATE * 5), mid // 4)  # 每侧 5 秒
                 xfade = 2 * half_ov  # 交叠区总长（cross_a / cross_b 各覆盖这段）
 
-                chunk_a = local_waveform[:, :, : mid + half_ov]   # [0, mid+half_ov)
-                chunk_b = local_waveform[:, :, mid - half_ov :]   # [mid-half_ov, total)
+                chunk_a = local_waveform[:, :, : mid + half_ov].to(self.device)   # [0, mid+half_ov)，一次性搬到 cuda:0（~1GB）
+                chunk_b = local_waveform[:, :, mid - half_ov :].to(peer_device)  # [mid-half_ov, total)，一次性搬到 cuda:1（~1GB）
 
+                peer_model = None
                 peer_model = demucs.pretrained.get_model(self._MODEL_NAME).to(peer_device)
                 peer_model.eval()
 
@@ -290,36 +291,57 @@ class DemucsEngine(BaseModel):
                     with ThreadPoolExecutor(max_workers=2) as _pool:
                         _fa = _pool.submit(_run_chunk, self.model, chunk_a, self.device)
                         _fb = _pool.submit(_run_chunk, peer_model, chunk_b, peer_device)
-                        result_a = _fa.result()   # (1, sources, ch, mid+half_ov)
-                        result_b = _fb.result()   # (1, sources, ch, total-mid+half_ov)
+                        result_a = _fa.result()                      # (1,src,ch,mid+ov) on cuda:0
+                        result_b = _fb.result().to(result_a.device)  # cuda:1 → cuda:0
 
-                    # 立即搬到 CPU 释放 VRAM；cross_a / cross_b 均覆盖同一段音频 [mid-half_ov, mid+half_ov)
-                    body_a  = result_a[:, :, :, :-xfade].cpu()   # [0, mid-half_ov)
-                    cross_a = result_a[:, :, :, -xfade:].cpu()   # [mid-half_ov, mid+half_ov)，GPU0 视角
-                    cross_b = result_b[:, :, :, :xfade].cpu()    # [mid-half_ov, mid+half_ov)，GPU1 视角
-                    body_b  = result_b[:, :, :, xfade:].cpu()    # [mid+half_ov, total)
+                    # 输入 chunk 和 peer 模型不再需要，立即释放腾出显存
+                    del chunk_a, chunk_b
+                    del peer_model
+                    peer_model = None
+                    torch.cuda.empty_cache()
+                    # cuda:0 此时：model(~0.5GB) + result_a(~4GB) + result_b(~4GB) ≈ 8.5GB
+
+                    dev = result_a.device
+                    fade_out = torch.linspace(1.0, 0.0, xfade, device=dev).view(1, 1, 1, -1)
+                    fade_in  = torch.linspace(0.0, 1.0, xfade, device=dev).view(1, 1, 1, -1)
+                    n_src = result_a.shape[1]
+                    n_ch  = result_a.shape[2]
+
+                    # CPU 预分配最终输出；逐 stem 拼接后立即搬 CPU，
+                    # 每次只在 cuda:0 持有一个 stem（~2GB），避免全量 cat 把峰值推到 17GB+
+                    local_sources = torch.zeros(1, n_src, n_ch, total_samples, dtype=result_a.dtype)
+                    for s in range(n_src):
+                        blend_s = (result_a[:, s:s+1, :, -xfade:] * fade_out +
+                                   result_b[:, s:s+1, :, :xfade]  * fade_in)
+                        stem_s = torch.cat([
+                            result_a[:, s:s+1, :, :-xfade],
+                            blend_s,
+                            result_b[:, s:s+1, :, xfade:],
+                        ], dim=-1)   # (1,1,ch,total) ~2GB on cuda:0
+                        local_sources[:, s:s+1, :, :] = stem_s.cpu()
+                        del blend_s, stem_s
+                    # 峰值：result_a(4) + result_b(4) + model(0.5) + stem_s(2) ≈ 10.5GB ✓
+
                     del result_a, result_b
                     torch.cuda.empty_cache()
-
-                    # 线性交叉淡化：GPU0 淡出，GPU1 淡入
-                    fade_out = torch.linspace(1.0, 0.0, xfade).view(1, 1, 1, -1)
-                    fade_in  = torch.linspace(0.0, 1.0, xfade).view(1, 1, 1, -1)
-                    blend = cross_a * fade_out + cross_b * fade_in
-
-                    # 拼接后总长 = (mid-half_ov) + xfade + (total-mid-half_ov) = total ✓
-                    local_sources = torch.cat([body_a, blend, body_b], dim=-1)
                 except Exception as _dual_err:
                     _logger.warning(
                         "Demucs 双卡推理失败，退化为单卡: %s",
                         _dual_err,
                         layer="MODEL", component="DemucsEngine",
                     )
+                    # 先清干净显存（peer 模型 + OOM 碎片），再跑 fallback
+                    if peer_model is not None:
+                        del peer_model
+                        peer_model = None
+                    torch.cuda.empty_cache()
                     local_sources = apply_model(
                         self.model, local_waveform,
                         shifts=total_shifts, device=self.device, **_apply_kwargs,
                     )
                 finally:
-                    del peer_model
+                    if peer_model is not None:
+                        del peer_model
                     torch.cuda.empty_cache()
             finally:
                 _DUAL_GPU_LOCK.release()
