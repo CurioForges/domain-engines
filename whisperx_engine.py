@@ -171,7 +171,9 @@ class WhisperXEngine(BaseModel):
         transcribe_kwargs: dict = {}
         if forced_language:
             transcribe_kwargs["language"] = forced_language
-        transcribed = self.model.transcribe(local_audio, **transcribe_kwargs)
+        # batch_size=1 强制顺序解码，使 condition_on_previous_text 在 chunk 间生效，
+        # 避免长连续语音在 30s 边界处因上下文断裂导致的内容丢失。
+        transcribed = self.model.transcribe(local_audio, batch_size=1, **transcribe_kwargs)
 
         # 转写结果中取实际语言（自动检测时由模型填入）
         detected_lang = str(transcribed.get("language") or "en")
