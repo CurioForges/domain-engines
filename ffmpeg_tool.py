@@ -287,11 +287,14 @@ class FfmpegTool:
 
         if refresh > 0:
             size_mb = output_size / 1_048_576
+            out_dur = FfmpegTool.get_duration(out_path) if out_path else 0.0
+            dur_str = f"  时长 {out_dur:.2f}s" if out_dur > 0 else ""
             logger.info(
-                "执行完成，耗时 %.2f 秒  输出 %s  (%.2f MB)",
+                "执行完成，耗时 %.2f 秒  输出 %s  (%.2f MB)%s",
                 elapsed,
                 Path(out_path).name if out_path else "-",
                 size_mb,
+                dur_str,
                 layer="MODEL",
                 component="FfmpegTool",
                 console_line_refresh=True,
