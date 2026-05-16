@@ -26,7 +26,7 @@ class DemucsEngine(BaseModel):
 
     # 推理参数 - 最高质量
     _INFERENCE_PARAMS = {
-        "shifts": 4,     # 随机时移次数：多次推理取均值，减少 bleed artifact（代价：耗时约 4x）
+        "shifts": 1,     # 随机时移次数：多次推理取均值，减少 bleed artifact（代价：耗时约 4x）
         "split": True,
         "segment": None,  # None = 使用模型原生 chunk size（~7.8s），waveform 在 CPU 逐块送 GPU
         "overlap": 0.25,
@@ -219,8 +219,8 @@ class DemucsEngine(BaseModel):
 
             waveform = local_audio_tensor
 
-        # waveform 保留在 CPU；apply_model 通过 device 参数逐块搬运，
-        # 避免整段长音频一次性占满显存。
+        # waveform 保留在 CPU；apply_model 逐块搬运，避免整段占满显存
+        # chunk_b 会在双卡路径里单独搬到 peer GPU
         local_waveform = waveform.cpu()
 
         # 确保输入格式正确：apply_model 需要 (batch, channels, samples)
@@ -229,7 +229,10 @@ class DemucsEngine(BaseModel):
         elif local_waveform.dim() == 2:
             local_waveform = local_waveform.unsqueeze(0)
 
-        total_shifts = self._INFERENCE_PARAMS["shifts"]
+        # ≥ 60 分钟的超长音频：单卡也降低 shifts，避免积累 tensor 过大
+        audio_duration_sec = local_waveform.shape[-1] / (sample_rate or self._TARGET_SAMPLE_RATE)
+        total_shifts = 1 if audio_duration_sec >= 3600 else self._INFERENCE_PARAMS["shifts"]
+
         _apply_kwargs = dict(
             split=self._INFERENCE_PARAMS["split"],
             segment=self._INFERENCE_PARAMS["segment"],
@@ -237,16 +240,15 @@ class DemucsEngine(BaseModel):
             progress=self._INFERENCE_PARAMS["progress"],
         )
 
-        # 双卡并发：将 shifts 均分到两张 GPU，各跑 shifts//2，最终取均值。
-        # 统计上等价于单卡 shifts=total_shifts，耗时约减半。
-        # 如果检测到的 CUDA 设备少于 2 张，退化为单卡全量 shifts。
+        # 双卡策略：按时间轴将音频切成两半，各送一张 GPU 并行推理，最后在交叠区交叉淡化拼接。
+        # 相比 shifts 切分（每张卡处理完整音频）：每张卡输出 tensor 减半，峰值内存与单卡相当。
         from src.common import logger as _logger
 
         peer_device: str | None = None
         n_cuda = torch.cuda.device_count() if torch.cuda.is_available() else 0
         _logger.info(
-            "Demucs 设备检测: self.device=%s cuda_count=%d",
-            self.device, n_cuda,
+            "Demucs 设备检测: self.device=%s cuda_count=%d duration=%.1fs shifts=%d",
+            self.device, n_cuda, audio_duration_sec, total_shifts,
             layer="MODEL", component="DemucsEngine",
         )
         if n_cuda >= 2:
@@ -255,54 +257,96 @@ class DemucsEngine(BaseModel):
             peer_device = f"cuda:{peer_idx}"
 
         if peer_device is not None and _DUAL_GPU_LOCK.acquire(blocking=False):
-            # 获得锁：本 job 独占双卡推理窗口，避免并发 job 各自借卡导致 4 份模型同时占显存
+            # 获得锁：同一时刻只有一个 job 使用双卡，避免 peer 模型重复占显存
             try:
                 import demucs.pretrained
                 from concurrent.futures import ThreadPoolExecutor
 
-                shifts_a = total_shifts // 2
-                shifts_b = total_shifts - shifts_a
-                # 用官方 API 加载 peer 模型，避免 CUDA tensor deepcopy 的未定义行为
+                # 按中点切分，两侧各延伸 half_ov 秒形成交叠区，总交叠 xfade = 2×half_ov
+                # chunk_a: [0, mid+half_ov)，chunk_b: [mid-half_ov, total)
+                # 共同区域: [mid-half_ov, mid+half_ov)，长度 xfade
+                total_samples = local_waveform.shape[-1]
+                mid = total_samples // 2
+                half_ov = min(int(self._TARGET_SAMPLE_RATE * 5), mid // 4)  # 每侧 5 秒
+                xfade = 2 * half_ov  # 交叠区总长（cross_a / cross_b 各覆盖这段）
+
+                chunk_a = local_waveform[:, :, : mid + half_ov].to(self.device)   # [0, mid+half_ov)，一次性搬到 cuda:0（~1GB）
+                chunk_b = local_waveform[:, :, mid - half_ov :].to(peer_device)  # [mid-half_ov, total)，一次性搬到 cuda:1（~1GB）
+
+                peer_model = None
                 peer_model = demucs.pretrained.get_model(self._MODEL_NAME).to(peer_device)
                 peer_model.eval()
 
                 _logger.info(
-                    "Demucs 双卡并发启动: %s×%d + %s×%d",
-                    self.device, shifts_a, peer_device, shifts_b,
+                    "Demucs 双卡音频切分: %s[前半] + %s[后半] shifts=%d xfade=%.1fs",
+                    self.device, peer_device, total_shifts,
+                    xfade / self._TARGET_SAMPLE_RATE,
                     layer="MODEL", component="DemucsEngine",
                 )
 
-                def _run(model: "torch.nn.Module", device: str, shifts: int) -> "torch.Tensor":
-                    return apply_model(model, local_waveform, shifts=shifts, device=device, **_apply_kwargs)
+                def _run_chunk(model: "torch.nn.Module", chunk: "torch.Tensor", device: str) -> "torch.Tensor":
+                    return apply_model(model, chunk, shifts=total_shifts, device=device, **_apply_kwargs)
 
                 try:
                     with ThreadPoolExecutor(max_workers=2) as _pool:
-                        _fa = _pool.submit(_run, self.model, self.device, shifts_a)
-                        _fb = _pool.submit(_run, peer_model, peer_device, shifts_b)
-                        result_a = _fa.result()
-                        result_b = _fb.result().to(result_a.device)
-                    local_sources = (result_a * shifts_a + result_b * shifts_b) / total_shifts
+                        _fa = _pool.submit(_run_chunk, self.model, chunk_a, self.device)
+                        _fb = _pool.submit(_run_chunk, peer_model, chunk_b, peer_device)
+                        result_a = _fa.result()                      # (1,src,ch,mid+ov) on cuda:0
+                        result_b = _fb.result().to(result_a.device)  # cuda:1 → cuda:0
+
+                    # 输入 chunk 和 peer 模型不再需要，立即释放腾出显存
+                    del chunk_a, chunk_b
+                    del peer_model
+                    peer_model = None
+                    torch.cuda.empty_cache()
+                    # cuda:0 此时：model(~0.5GB) + result_a(~4GB) + result_b(~4GB) ≈ 8.5GB
+
+                    dev = result_a.device
+                    fade_out = torch.linspace(1.0, 0.0, xfade, device=dev).view(1, 1, 1, -1)
+                    fade_in  = torch.linspace(0.0, 1.0, xfade, device=dev).view(1, 1, 1, -1)
+                    n_src = result_a.shape[1]
+                    n_ch  = result_a.shape[2]
+
+                    # CPU 预分配最终输出；逐 stem 拼接后立即搬 CPU，
+                    # 每次只在 cuda:0 持有一个 stem（~2GB），避免全量 cat 把峰值推到 17GB+
+                    local_sources = torch.zeros(1, n_src, n_ch, total_samples, dtype=result_a.dtype)
+                    for s in range(n_src):
+                        blend_s = (result_a[:, s:s+1, :, -xfade:] * fade_out +
+                                   result_b[:, s:s+1, :, :xfade]  * fade_in)
+                        stem_s = torch.cat([
+                            result_a[:, s:s+1, :, :-xfade],
+                            blend_s,
+                            result_b[:, s:s+1, :, xfade:],
+                        ], dim=-1)   # (1,1,ch,total) ~2GB on cuda:0
+                        local_sources[:, s:s+1, :, :] = stem_s.cpu()
+                        del blend_s, stem_s
+                    # 峰值：result_a(4) + result_b(4) + model(0.5) + stem_s(2) ≈ 10.5GB ✓
+
+                    del result_a, result_b
+                    torch.cuda.empty_cache()
                 except Exception as _dual_err:
                     _logger.warning(
                         "Demucs 双卡推理失败，退化为单卡: %s",
                         _dual_err,
                         layer="MODEL", component="DemucsEngine",
                     )
+                    # 先清干净显存（peer 模型 + OOM 碎片），再跑 fallback
+                    if peer_model is not None:
+                        del peer_model
+                        peer_model = None
+                    torch.cuda.empty_cache()
                     local_sources = apply_model(
-                        self.model,
-                        local_waveform,
-                        shifts=total_shifts,
-                        device=self.device,
-                        **_apply_kwargs,
+                        self.model, local_waveform,
+                        shifts=total_shifts, device=self.device, **_apply_kwargs,
                     )
                 finally:
-                    del peer_model
+                    if peer_model is not None:
+                        del peer_model
                     torch.cuda.empty_cache()
             finally:
                 _DUAL_GPU_LOCK.release()
         else:
             if peer_device is not None:
-                # 未能获得双卡锁（另一个 job 正在使用双卡）→ 退化为单卡
                 _logger.info(
                     "Demucs 双卡锁已被占用，降级为单卡: %s shifts=%d",
                     self.device, total_shifts,
@@ -315,11 +359,8 @@ class DemucsEngine(BaseModel):
                     layer="MODEL", component="DemucsEngine",
                 )
             local_sources = apply_model(
-                self.model,
-                local_waveform,
-                shifts=total_shifts,
-                device=self.device,
-                **_apply_kwargs,
+                self.model, local_waveform,
+                shifts=total_shifts, device=self.device, **_apply_kwargs,
             )
 
         # 构建返回结果（仅使用局部变量）
