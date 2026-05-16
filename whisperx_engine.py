@@ -78,14 +78,16 @@ class WhisperXEngine(BaseModel):
         "log_prob_threshold": -1.0,
         # 丢弃判定：should_skip = no_speech_prob > threshold AND avg_logprob < log_prob_threshold。
         # threshold 越高越难触发丢弃（保留更多内容）；0.6 是 faster-whisper 默认值。
-        # 输入已是 Demucs 分离的纯人声，非语音部分已静音，真实语音的 no_speech_prob 极低，
-        # 使用默认 0.6 只过滤 Whisper 高度确信的静音段，不影响弱人声识别。
-        "no_speech_threshold": 0.6,
+        # 输入已是 Demucs 分离的纯人声，no_speech 判断无意义；设 1.0 完全禁用该过滤器。
+        "no_speech_threshold": 1.0,
         # 说话人句间自然停顿可达 1-2s；原值 1.0s 会误触幻觉防护丢弃含停顿的段。
         "hallucination_silence_threshold": 2.0,
         # 对解码重复做轻度约束，保留真实重复但抑制异常长连刷。
         "repetition_penalty": 1.05,
         "no_repeat_ngram_size": 3,
+        # beam search 停止条件：收满 patience×beam_size 个完成路径才停止，
+        # 避免真正最优路径在前 beam_size 个完成后才展开而被截断。
+        "patience": 2.0,
     }
 
     def __init__(self, device_id: Optional[int] = None):
@@ -137,6 +139,7 @@ class WhisperXEngine(BaseModel):
                     "hallucination_silence_threshold": self._INFERENCE_PARAMS["hallucination_silence_threshold"],
                     "repetition_penalty": self._INFERENCE_PARAMS["repetition_penalty"],
                     "no_repeat_ngram_size": self._INFERENCE_PARAMS["no_repeat_ngram_size"],
+                    "patience": self._INFERENCE_PARAMS["patience"],
                 },
             )
 
