@@ -3,6 +3,8 @@
 from .content_review_engine import ContentReviewEngine
 from .indextts_engine import IndexTTSEngine
 from .demucs_engine import DemucsEngine
+from .flux_kontext_engine import FluxKontextEngine
+from .paddleocr_engine import PaddleOCREngine
 from .gemini_image_engine import GeminiImageEngine
 from .ffmpeg_tool import FfmpegTool
 from .glossary_engine import GlossaryEngine
@@ -17,6 +19,8 @@ __all__ = [
     "ContentReviewEngine",
     "IndexTTSEngine",
     "DemucsEngine",
+    "FluxKontextEngine",
+    "PaddleOCREngine",
     "FfmpegTool",
     "GeminiImageEngine",
     "GlossaryEngine",

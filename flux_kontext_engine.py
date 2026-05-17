@@ -1,0 +1,160 @@
+"""FLUX.1-Kontext 图片编辑引擎。
+
+职责：接收封面图 + 中文标题，将图中英文标题替换为中文后输出。
+使用 device_map="auto" 自动跨双卡分片，支持 2×16GB 配置。
+"""
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Optional
+
+import torch
+
+from .base import BaseModel
+from src.common import logger
+from src.common.config import get_models_dir
+
+
+class FluxKontextEngine(BaseModel):
+    """FLUX.1-Kontext-dev 本地图片编辑引擎。
+
+    使用 Accelerate device_map="auto" 跨 GPU 分片，无需手动指定设备。
+    模型约 24GB（bfloat16），2×16GB 可正常运行。
+
+    用法：
+        with FluxKontextEngine() as engine:
+            out = engine.infer(
+                image=Path("cover.jpg"),
+                prompt="Replace the English title with Chinese text: 深度学习入门",
+                output_path=Path("cover_zh.png"),
+            )
+    """
+
+    _MODEL_NAME = "black-forest-labs/FLUX.1-Kontext-dev"
+
+    _INFERENCE_PARAMS = {
+        "num_inference_steps": 28,
+        # Kontext 已对输入图条件化，guidance 不需要太高，2.5 是官方推荐起点
+        "guidance_scale": 2.5,
+    }
+
+    def __init__(self, model_id: Optional[str] = None) -> None:
+        super().__init__()
+        self.model_name = model_id or self._MODEL_NAME
+        # device_map="auto" 由 Accelerate 管理分片，self.device 仅作日志标记
+        self.device = "auto"
+
+    def _load_impl(self, device_id: Optional[str] = None) -> None:
+        """加载 FLUX-Kontext pipeline，跨双卡自动分片。
+
+        device_id 由基类传入，但 device_map="auto" 时忽略该参数，
+        由 Accelerate 根据实际显存自动分配每层落点。
+        """
+        from diffusers import FluxKontextPipeline  # type: ignore[import]
+        from src.common.config import get_hf_token
+
+        local_model_dir = get_models_dir() / "flux-kontext"
+        model_source = (
+            str(local_model_dir) if local_model_dir.exists() else self.model_name
+        )
+
+        load_kwargs: dict = dict(
+            torch_dtype=torch.bfloat16,
+            device_map="balanced",   # Accelerate 双卡均分分片
+            low_cpu_mem_usage=True,
+        )
+        if not local_model_dir.exists():
+            token = get_hf_token()
+            if not token:
+                raise RuntimeError(
+                    "FLUX.1-Kontext-dev 是受限仓库，需要 HuggingFace token。\n"
+                    "在 config.toml [huggingface] token 或环境变量 HUGGINGFACE_TOKEN 中配置。\n"
+                    "并在 https://huggingface.co/black-forest-labs/FLUX.1-Kontext-dev 接受协议。"
+                )
+            load_kwargs["token"] = token
+
+        self.model = FluxKontextPipeline.from_pretrained(model_source, **load_kwargs)
+
+        self._model_source = model_source
+        self._model_cache_path = (
+            str(local_model_dir.resolve())
+            if local_model_dir.exists()
+            else str(Path("checkpoints/hf_cache").resolve())
+        )
+        logger.info(
+            "FLUX-Kontext 加载完成 source=%s dtype=bfloat16 device_map=auto",
+            model_source,
+            layer="ENGINE",
+            component="FluxKontextEngine",
+        )
+
+    def _infer_impl(  # type: ignore[override]
+        self,
+        image: Path,
+        prompt: str,
+        output_path: Path,
+        *,
+        num_inference_steps: int = _INFERENCE_PARAMS["num_inference_steps"],
+        guidance_scale: float = _INFERENCE_PARAMS["guidance_scale"],
+        seed: int = 42,
+    ) -> Path:
+        """编辑封面图：按 prompt 指令替换图中的英文文字。
+
+        Args:
+            image:               输入封面图路径。
+            prompt:              编辑指令，包含要替换的中文内容。
+                                 例："Replace the English title with Chinese: 深度学习"
+            output_path:         输出图路径（.png / .jpg）。
+            num_inference_steps: 扩散步数，默认 28。
+            guidance_scale:      引导强度，默认 2.5。
+            seed:                随机种子，固定可复现。
+
+        Returns:
+            已保存的输出图绝对路径。
+        """
+        from PIL import Image  # type: ignore[import]
+
+        src = Path(image)
+        if not src.exists():
+            raise FileNotFoundError(f"输入图不存在: {src}")
+
+        dst = Path(output_path)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+
+        pil_image = Image.open(src).convert("RGB")
+        width, height = pil_image.size
+
+        # device_map="auto" 下 generator 只能绑定 cpu，Accelerate 内部搬卡
+        generator = torch.Generator("cpu").manual_seed(seed)
+
+        result = self.model(  # type: ignore[misc]
+            image=pil_image,
+            prompt=prompt,
+            height=height,
+            width=width,
+            num_inference_steps=num_inference_steps,
+            guidance_scale=guidance_scale,
+            generator=generator,
+        ).images[0]
+
+        result.save(dst)
+
+        logger.info(
+            "FLUX-Kontext 编辑完成 output=%s size=%dx%d steps=%d guidance=%.2f",
+            dst,
+            width,
+            height,
+            num_inference_steps,
+            guidance_scale,
+            layer="ENGINE",
+            component="FluxKontextEngine",
+        )
+        return dst.resolve()
+
+    def _release_resources(self) -> None:
+        if self.model is not None:
+            del self.model
+        if torch.cuda.is_available():
+            # device_map="auto" 可能用了多张卡，全部清理
+            for i in range(torch.cuda.device_count()):
+                torch.cuda.empty_cache()
