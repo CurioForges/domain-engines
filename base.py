@@ -392,7 +392,7 @@ class BaseModel(abc.ABC):
 
     def _describe_model_source(self) -> str:
         """仅返回引擎显式上报的模型来源。"""
-        return str(self.model_name) if self._model_source else "unset"
+        return str(self._model_source) if self._model_source else "unset"
 
     def _describe_model_cache_path(self) -> str:
         """仅返回引擎显式上报的模型缓存目录。"""
