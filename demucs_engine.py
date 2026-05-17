@@ -302,8 +302,9 @@ class DemucsEngine(BaseModel):
                     # cuda:0 此时：model(~0.5GB) + result_a(~4GB) + result_b(~4GB) ≈ 8.5GB
 
                     dev = result_a.device
-                    fade_out = torch.linspace(1.0, 0.0, xfade, device=dev).view(1, 1, 1, -1)
-                    fade_in  = torch.linspace(0.0, 1.0, xfade, device=dev).view(1, 1, 1, -1)
+                    _t = torch.linspace(0.0, 1.0, xfade, device=dev)
+                    fade_out = torch.cos(_t * (torch.pi / 2)).view(1, 1, 1, -1)
+                    fade_in  = torch.sin(_t * (torch.pi / 2)).view(1, 1, 1, -1)
                     n_src = result_a.shape[1]
                     n_ch  = result_a.shape[2]
 
