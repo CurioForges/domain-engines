@@ -14,9 +14,6 @@ from src.common import logger
 
 from .base import BaseModel
 
-
-
-
 class IndexTTSEngine(BaseModel):
     """IndexTTS 2.0 声纹克隆引擎 - 中文语音合成（Bilibili）。
 
