@@ -54,8 +54,9 @@ class FluxKontextEngine(BaseModel):
         from src.common.config import get_hf_token
 
         local_model_dir = get_models_dir() / "flux-kontext"
-        model_source = (
-            str(local_model_dir) if local_model_dir.exists() else self.model_name
+        hf_cached_dir = (
+            Path("checkpoints/hf_cache")
+            / f"models--{self.model_name.replace('/', '--')}"
         )
 
         load_kwargs: dict = dict(
@@ -63,7 +64,17 @@ class FluxKontextEngine(BaseModel):
             device_map="balanced",   # Accelerate 双卡均分分片
             low_cpu_mem_usage=True,
         )
-        if not local_model_dir.exists():
+
+        if local_model_dir.exists():
+            # 手动放置的本地权重目录
+            model_source = str(local_model_dir)
+        elif hf_cached_dir.exists():
+            # 已在 HF cache 中，离线加载无需 token
+            model_source = self.model_name
+            load_kwargs["local_files_only"] = True
+        else:
+            # 首次下载，需要 token（受限仓库）
+            model_source = self.model_name
             token = get_hf_token()
             if not token:
                 raise RuntimeError(
@@ -79,7 +90,7 @@ class FluxKontextEngine(BaseModel):
         self._model_cache_path = (
             str(local_model_dir.resolve())
             if local_model_dir.exists()
-            else str(Path("checkpoints/hf_cache").resolve())
+            else str(hf_cached_dir.resolve())
         )
         logger.info(
             "FLUX-Kontext 加载完成 source=%s dtype=bfloat16 device_map=auto",
@@ -136,6 +147,10 @@ class FluxKontextEngine(BaseModel):
             guidance_scale=guidance_scale,
             generator=generator,
         ).images[0]
+
+        # 模型内部会将尺寸对齐到特定倍数，生成后 resize 回原始分辨率
+        if result.size != (width, height):
+            result = result.resize((width, height), Image.LANCZOS)
 
         result.save(dst)
 
