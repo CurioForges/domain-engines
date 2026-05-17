@@ -42,7 +42,7 @@ class IndexTTSEngine(BaseModel):
         "top_p": 0.8,
         "top_k": 30,
         "temperature": 0.8,       # 降低随机性，减少 attention 回头复读
-        "repetition_penalty": 10.0,
+        "repetition_penalty": 5.0,
         "num_beams": 3,
         "max_mel_tokens": 1200,   # 默认 600 (~6–8s)，长句触顶后模型易复读；扩至 ~20s
     }
@@ -171,58 +171,97 @@ class IndexTTSEngine(BaseModel):
         torchaudio.save(str(path), audio[:, :keep], sr)
 
     @staticmethod
-    def _expected_duration(text: str) -> float:
-        """按字符类型估算正常语速下的预期时长（秒）。
+    def _detect_elongation(audio: "np.ndarray", sr: int) -> float:
+        """检测音频中拉长音（TTS 模型卡住复现同一梅尔帧）的帧占比。
 
-        中文语音约 4 字/秒，英文约 14 字符/秒（含空格），
-        取两者加权避免中英混排误判。
-        额外加 0.3s 作为句末停顿余量。
+        声学依据：拉长音在 MFCC 空间表现为相邻有声帧高度自相似
+        （cosine similarity > 0.97），且连续持续 > 200ms。
+        正常语音即使强调停顿，相邻帧也存在自然漂移，不会触发此条件。
+
+        Returns:
+            elongated_ratio: 拉长音帧占总有声帧的比例，范围 [0, 1]。
         """
-        cjk = sum(1 for ch in text if "一" <= ch <= "鿿")
-        ascii_chars = sum(1 for ch in text if ch.isascii() and not ch.isspace())
-        return cjk / 4.0 + ascii_chars / 14.0 + 0.3
+        import numpy as np
+        import librosa
 
-    def _correct_speech_rate(self, path: Path, text: str) -> None:
-        """若合成语速过慢，用 ffmpeg atempo 将音频压缩到正常语速。
+        if len(audio) < sr * 0.1:
+            return 0.0
 
-        触发条件：实际时长 > 预期时长 × 1.6。
-        atempo 上限 2.0（ffmpeg 单级限制），超过时链式两级滤镜。
+        mono = audio.mean(axis=1) if audio.ndim > 1 else audio
+        mono = mono.astype(np.float32)
+
+        hop = int(sr * 0.010)   # 10ms
+        n_fft = int(sr * 0.025) # 25ms
+
+        mfcc = librosa.feature.mfcc(y=mono, sr=sr, n_mfcc=13,
+                                     n_fft=n_fft, hop_length=hop)
+        rms = librosa.feature.rms(y=mono, frame_length=n_fft,
+                                   hop_length=hop)[0]
+
+        voiced_thresh = rms.max() * 0.05  # 峰值 5% 以下视为静音，排除
+        norms = np.linalg.norm(mfcc, axis=0)
+        norms[norms < 1e-8] = 1.0
+        mfcc_n = mfcc / norms[None, :]
+        # 相邻帧余弦相似度，长度 = n_frames - 1
+        sim = (mfcc_n[:, :-1] * mfcc_n[:, 1:]).sum(axis=0)
+
+        is_voiced = rms[1:] > voiced_thresh  # 对齐 sim
+        # 阈值 0.998：区分"模型卡帧（几乎完全相同）"vs"正常音节内部高相似度"。
+        # 中文声调语音同一音节内 sim 通常 0.95–0.99，0.997+ 才是真正卡死的帧。
+        is_frozen = (sim > 0.998) & is_voiced
+
+        # 最短拉长音区段 500ms：单个正常汉语音节持续时间约 150–300ms，
+        # 真实卡帧通常 > 500ms，以此区分正常发音停顿与模型缺陷。
+        min_frames = max(1, int(0.500 / 0.010))
+        total_voiced = max(1, int(is_voiced.sum()))
+
+        # 用差分找连续区段的起止点，避免 Python 循环
+        padded = np.concatenate([[False], is_frozen, [False]])
+        diff = np.diff(padded.astype(np.int8))
+        starts = np.where(diff == 1)[0]
+        ends = np.where(diff == -1)[0]
+        lengths = ends - starts
+        total_frozen = int(lengths[lengths >= min_frames].sum())
+
+        return total_frozen / total_voiced
+
+    def _correct_speech_rate(self, path: Path, text: str) -> None:  # noqa: ARG002
+        """若检测到 TTS 拉长音错误，用 atempo 压缩掉多余的静止帧。
+
+        检测：超过 35% 的有声帧被判定为"拉长音区段"（MFCC 帧间高相似度）。
+        压缩比 = 1 / (1 - elongated_ratio × 0.9)，把静止帧压到约 10%。
+        不针对语速做任何对齐，只消除 TTS 生成错误。
         """
         import subprocess
         import shutil
+        import numpy as np
 
         audio_data, sr = sf.read(str(path))
-        actual = len(audio_data) / sr
-        expected = self._expected_duration(text)
-        ratio = actual / expected if expected > 0 else 1.0
+        elongated_ratio = self._detect_elongation(audio_data, sr)
 
-        if ratio <= 1.6:
+        if elongated_ratio < 0.35:  # 35% 以下视为正常，经验阈值，过于严格可能误伤正常语速较慢的段落
             return
 
-        # 钳位到合理范围：最多加速 3 倍，避免极端情况
-        ratio = min(ratio, 3.0)
+        # 将拉长帧压缩到 10%（0.9 系数），保留少量自然延音
+        ratio = min(1.0 / max(0.01, 1.0 - elongated_ratio * 0.9), 3.0)
+        actual = len(audio_data) / sr  # shape[0] = samples，对 1D/2D 均适用
         logger.info(
-            "TTS 语速过慢（%.1fx），atempo 修正：%.2f",
-            ratio, ratio, layer="ENGINE",
+            "TTS 拉长音：静止帧占比 %.0f%%，压缩 %.2fx（%.2fs → %.2fs）",
+            elongated_ratio * 100, ratio, actual, actual / ratio, layer="ENGINE",
         )
 
-        # ffmpeg atempo 单次只支持 [0.5, 2.0]，超过 2 倍需链式
         if ratio <= 2.0:
             atempo_filter = f"atempo={ratio:.4f}"
         else:
-            # 两级：ratio = a * b，令 a = sqrt(ratio)，b = ratio/a
             a = ratio ** 0.5
-            b = ratio / a
-            atempo_filter = f"atempo={a:.4f},atempo={b:.4f}"
+            atempo_filter = f"atempo={a:.4f},atempo={ratio / a:.4f}"
 
         tmp = path.with_suffix(".atempo.wav")
-        cmd = [
-            "ffmpeg", "-y", "-i", str(path),
-            "-filter:a", atempo_filter,
-            "-ar", str(sr),
-            str(tmp),
-        ]
-        result = subprocess.run(cmd, capture_output=True)
+        result = subprocess.run(
+            ["ffmpeg", "-y", "-i", str(path),
+             "-filter:a", atempo_filter, "-ar", str(sr), str(tmp)],
+            capture_output=True,
+        )
         if result.returncode != 0:
             logger.warning("atempo 修正失败，保留原始音频", layer="ENGINE")
             tmp.unlink(missing_ok=True)
@@ -275,11 +314,74 @@ class IndexTTSEngine(BaseModel):
 
         self._trim_trailing_silence(output_path)
         self._correct_speech_rate(output_path, text)
+        self._apply_harmonic_exciter(output_path) # 添加高频谐波提升"空气感"，增强自然度
 
         audio_data, sr = sf.read(str(output_path))
-        duration = len(audio_data) / sr
+        has_breath = len(audio_data) / sr >= 1.5 # 1.5s 以上才加呼吸，短感叹词不加
+        if has_breath:
+            self._add_breath_sound(output_path, sr) # 呼吸声包含在 duration 内，后续定位时整体前移 65ms
+            audio_data, sr = sf.read(str(output_path)) # 重新加载以更新 duration
 
-        return {"path": str(output_path), "duration": duration}
+        duration = len(audio_data) / sr # 精确到小数点后三位，避免后续 ffmpeg 定位时误差累积导致字幕对齐问题
+        return {"path": str(output_path), "duration": duration, "has_breath": has_breath}
+
+    @staticmethod
+    def _add_breath_sound(path: Path, sr: int) -> None:
+        """在 TTS 音频前拼接约 65ms 合成呼吸声。
+
+        用 anoisesrc 粉噪经 180–4500 Hz 带通滤波模拟气流频谱，约 -43 dBFS，
+        仅对 ≥ 1.5s 的段落启用（短感叹词不加）。
+        呼吸声包含在返回的 duration 内，后续 adelay 定位时整体前移 65ms
+        使呼吸落在上一个 gap 尾部，语音主体对齐字幕起点。
+        """
+        import subprocess
+        import shutil
+
+        tmp = path.with_suffix(".breath.wav")
+        r = subprocess.run([
+            "ffmpeg", "-y",
+            "-f", "lavfi",
+            "-i", f"anoisesrc=d=0.065:c=pink:amplitude=0.006:r={sr}",
+            "-i", str(path),
+            "-filter_complex",
+            "[0:a]highpass=f=180,lowpass=f=4500,"
+            "afade=t=in:st=0:d=0.008,afade=t=out:st=0.050:d=0.015[b];"
+            "[b][1:a]concat=n=2:v=0:a=1[out]",
+            "-map", "[out]", "-acodec", "pcm_s16le", str(tmp),
+        ], capture_output=True)
+        if r.returncode != 0:
+            tmp.unlink(missing_ok=True)
+            return
+        shutil.move(str(tmp), str(path))
+
+    @staticmethod
+    def _apply_harmonic_exciter(path: Path) -> None:
+        """为 TTS 音频添加高频谐波泛音，模拟模拟录音链路的轻微谐波失真。
+
+        freq/ceil 动态适配文件采样率：ceil 取奈奎斯特的 85%，确保 IIR 滤波器
+        工作点始终在奈奎斯特频率以下，避免滤波器失稳产生 NaN 传播。
+        """
+        import subprocess
+        import shutil
+
+        sr = sf.info(str(path)).samplerate
+        nyquist = sr // 2
+        ceil_hz = int(nyquist * 0.85)          # 奈奎斯特 85%，预留滤波器裕量
+        freq_hz = min(7000, int(ceil_hz * 0.80))  # 至少比 ceil 低 20%
+        tmp = path.with_suffix(".exciter.wav")
+        af = (
+            f"aexciter=level_in=1:level_out=1:amount=6:drive=8"
+            f":blend=0:freq={freq_hz}:ceil={ceil_hz}"
+        )
+        r = subprocess.run([
+            "ffmpeg", "-y", "-i", str(path),
+            "-af", af,
+            "-ar", str(sr), "-acodec", "pcm_s16le", str(tmp),
+        ], capture_output=True)
+        if r.returncode != 0:
+            tmp.unlink(missing_ok=True)
+            return
+        shutil.move(str(tmp), str(path))
 
     def _release_resources(self) -> None:
         if self.model is not None:

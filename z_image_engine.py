@@ -45,7 +45,7 @@ class ZImageEngine(BaseModel):
         self.model = ZImagePipeline.from_pretrained(
             model_source,
             torch_dtype=local_dtype,
-            low_cpu_mem_usage=False,
+            low_cpu_mem_usage=True,
         )
         self.model.to(local_device)
         self._model_source = model_source

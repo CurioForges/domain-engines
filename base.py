@@ -392,7 +392,7 @@ class BaseModel(abc.ABC):
 
     def _describe_model_source(self) -> str:
         """仅返回引擎显式上报的模型来源。"""
-        return str(self.model_name) if self._model_source else "unset"
+        return str(self._model_source) if self._model_source else "unset"
 
     def _describe_model_cache_path(self) -> str:
         """仅返回引擎显式上报的模型缓存目录。"""
@@ -532,6 +532,7 @@ class BaseModel(abc.ABC):
         "pyannote", "speechbrain",
         "transformers", "diffusers", "huggingface_hub",
         "silero", "torch", "demucs",
+        "accelerate",
     )
 
     @staticmethod
@@ -571,12 +572,16 @@ class BaseModel(abc.ABC):
                         self.device = str(local_device)
                         if _THREAD_LOCAL_STDOUT is not None:
                             _ThreadLocalStdout.suppress()
+                        if _THREAD_LOCAL_STDERR is not None:
+                            _ThreadLocalStderr.suppress()
                         try:
                             with BaseModel._quiet_third_party_loggers():
                                 self.load(device_id=local_device)
                         finally:
                             if _THREAD_LOCAL_STDOUT is not None:
                                 _ThreadLocalStdout.restore()
+                            if _THREAD_LOCAL_STDERR is not None:
+                                _ThreadLocalStderr.restore()
                 self._is_loaded = True
             except Exception as e:
                 self._release_resources()

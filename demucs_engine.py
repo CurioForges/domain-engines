@@ -51,7 +51,7 @@ class DemucsEngine(BaseModel):
 
     # ── vocals 轨 RMS 帧门：硬归零 Demucs bleed 残余 ───────────────────────
     _VOCALS_GATE_FRAME_MS: int = 200      # 帧长：均摊单样本尖峰
-    _VOCALS_GATE_FLOOR_DB: float = -35.0  # 低于此帧 RMS 则归零
+    _VOCALS_GATE_FLOOR_DB: float = -60.0  # 低于此帧 RMS 则归零
     _VOCALS_GATE_SMOOTH_FRAMES: int = 5   # 包络平滑窗口（帧数），防咔哒声
 
     def _apply_vocals_gate(self, audio_np: "Any", sr: int) -> "Any":
