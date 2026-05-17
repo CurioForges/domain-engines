@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 from typing import Optional
 
@@ -92,6 +93,11 @@ class FluxKontextEngine(BaseModel):
             if local_model_dir.exists()
             else str(hf_cached_dir.resolve())
         )
+        # 压制 FLUX pipeline 在 infer 时打出的尺寸对齐提示（patch-size 对齐行为，非错误）
+        logging.getLogger("diffusers.pipelines.flux.pipeline_flux_kontext").setLevel(
+            logging.ERROR
+        )
+
         logger.info(
             "FLUX-Kontext 加载完成 source=%s dtype=bfloat16 device_map=auto",
             model_source,
