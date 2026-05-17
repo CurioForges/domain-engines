@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from pathlib import Path
 from typing import Optional
 
@@ -55,10 +56,8 @@ class FluxKontextEngine(BaseModel):
         from src.common.config import get_hf_token
 
         local_model_dir = get_models_dir() / "flux-kontext"
-        hf_cached_dir = (
-            Path("checkpoints/hf_cache")
-            / f"models--{self.model_name.replace('/', '--')}"
-        )
+        hf_cache_root = Path(os.environ.get("HF_HUB_CACHE", str(get_models_dir() / "hf_cache")))
+        hf_cached_dir = hf_cache_root / f"models--{self.model_name.replace('/', '--')}"
 
         load_kwargs: dict = dict(
             torch_dtype=torch.bfloat16,
@@ -96,13 +95,6 @@ class FluxKontextEngine(BaseModel):
         # 压制 FLUX pipeline 在 infer 时打出的尺寸对齐提示（patch-size 对齐行为，非错误）
         logging.getLogger("diffusers.pipelines.flux.pipeline_flux_kontext").setLevel(
             logging.ERROR
-        )
-
-        logger.info(
-            "FLUX-Kontext 加载完成 source=%s dtype=bfloat16 device_map=auto",
-            model_source,
-            layer="ENGINE",
-            component="FluxKontextEngine",
         )
 
     def _infer_impl(  # type: ignore[override]
@@ -160,16 +152,6 @@ class FluxKontextEngine(BaseModel):
 
         result.save(dst)
 
-        logger.info(
-            "FLUX-Kontext 编辑完成 output=%s size=%dx%d steps=%d guidance=%.2f",
-            dst,
-            width,
-            height,
-            num_inference_steps,
-            guidance_scale,
-            layer="ENGINE",
-            component="FluxKontextEngine",
-        )
         return dst.resolve()
 
     def _release_resources(self) -> None:

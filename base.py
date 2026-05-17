@@ -532,6 +532,7 @@ class BaseModel(abc.ABC):
         "pyannote", "speechbrain",
         "transformers", "diffusers", "huggingface_hub",
         "silero", "torch", "demucs",
+        "accelerate",
     )
 
     @staticmethod

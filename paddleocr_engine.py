@@ -10,6 +10,7 @@ from typing import Optional, Union
 
 from .base import BaseModel
 from src.common import logger
+from src.common.config import get_models_dir
 
 
 class PaddleOCREngine(BaseModel):
@@ -50,20 +51,17 @@ class PaddleOCREngine(BaseModel):
     def _load_impl(self, device_id: Optional[str] = None) -> None:
         from paddleocr import PaddleOCR  # type: ignore[import]
 
+        paddle_dir = get_models_dir() / "paddleocr"
         self.model = PaddleOCR(
             use_angle_cls=True,   # 支持旋转文字检测
             lang=self._lang,
             use_gpu=self._use_gpu,
+            det_model_dir=str(paddle_dir / "det" / self._lang),
+            rec_model_dir=str(paddle_dir / "rec" / self._lang),
+            cls_model_dir=str(paddle_dir / "cls"),
         )
         self._model_source = f"paddleocr/{self._lang}"
-        self._model_cache_path = str(Path.home() / ".paddleocr")
-        logger.info(
-            "PaddleOCR 加载完成 lang=%s use_gpu=%s",
-            self._lang,
-            self._use_gpu,
-            layer="ENGINE",
-            component="PaddleOCREngine",
-        )
+        self._model_cache_path = str(paddle_dir.resolve())
 
     def _infer_impl(  # type: ignore[override]
         self,
@@ -113,14 +111,6 @@ class PaddleOCREngine(BaseModel):
                 })
 
         regions.sort(key=lambda r: r["area"], reverse=True)
-
-        logger.info(
-            "PaddleOCR 检测完成 regions=%d image=%s",
-            len(regions),
-            src.name,
-            layer="ENGINE",
-            component="PaddleOCREngine",
-        )
         return {"regions": regions}
 
     def _release_resources(self) -> None:
