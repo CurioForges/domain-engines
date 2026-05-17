@@ -571,12 +571,16 @@ class BaseModel(abc.ABC):
                         self.device = str(local_device)
                         if _THREAD_LOCAL_STDOUT is not None:
                             _ThreadLocalStdout.suppress()
+                        if _THREAD_LOCAL_STDERR is not None:
+                            _ThreadLocalStderr.suppress()
                         try:
                             with BaseModel._quiet_third_party_loggers():
                                 self.load(device_id=local_device)
                         finally:
                             if _THREAD_LOCAL_STDOUT is not None:
                                 _ThreadLocalStdout.restore()
+                            if _THREAD_LOCAL_STDERR is not None:
+                                _ThreadLocalStderr.restore()
                 self._is_loaded = True
             except Exception as e:
                 self._release_resources()
