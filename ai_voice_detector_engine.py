@@ -23,7 +23,7 @@ class AIVoiceDetectorEngine(BaseModel):
             # result: {"is_ai": bool, "confidence": float, "label": str}
     """
 
-    _MODEL_NAME = "Heem2/speech-based-AI-detector"
+    _MODEL_NAME = "MelodyMachine/Deepfake-audio-detection-V2"
     _LOAD_PROGRESS_REFRESH_SEC: float = 0.0
     _INFER_PROGRESS_REFRESH_SEC: float = 0.0
 
