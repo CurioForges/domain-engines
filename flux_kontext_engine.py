@@ -66,11 +66,19 @@ class FluxKontextEngine(BaseModel):
         )
 
         # 8-bit 量化：bitsandbytes 可用时载入 INT8 模型，显存占用 24GB → ~12GB
+        # diffusers >= 0.33 要求用 PipelineQuantizationConfig 而非 transformers BitsAndBytesConfig
         _use_bnb = False
         try:
             import bitsandbytes  # noqa: F401
-            from transformers import BitsAndBytesConfig
-            load_kwargs["quantization_config"] = BitsAndBytesConfig(load_in_8bit=True)
+            try:
+                from diffusers import PipelineQuantizationConfig
+                load_kwargs["quantization_config"] = PipelineQuantizationConfig(
+                    quant_backend="bitsandbytes",
+                    quant_kwargs={"load_in_8bit": True},
+                )
+            except (ImportError, TypeError):
+                from transformers import BitsAndBytesConfig
+                load_kwargs["quantization_config"] = BitsAndBytesConfig(load_in_8bit=True)
             _use_bnb = True
         except ImportError:
             pass
