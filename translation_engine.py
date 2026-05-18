@@ -69,6 +69,14 @@ class TranslationEngine(LLMBaseEngine):
             "• Minimal implicit verbs only; never drop other words to compensate.",
             "• No markdown, emojis, labels, quotes. Use 《》 for titles only (Chinese).",
             "• If a <terms> block is present: use those translations exactly, verbatim.",
+
+            "\n## Spoken Chinese — Colloquial Style",
+            "Output will be spoken aloud as dubbing. Prioritize how it SOUNDS over how it reads.",
+            "• Use spoken connectors: 但是/不过 over 然而; 所以 over 因此/故而; 虽然 over 尽管。",
+            "• Avoid written nominalization: '对X的实现' → 'X实现了'; '进行了X操作' → '做了X'。",
+            "• Avoid passive where unnatural in speech: '被证明' → '证明了'; '已被发现' → '发现了'。",
+            "• Prefer natural spoken phrasing: 其实/说白了/没问题/搞定 over stiff formal equivalents.",
+            "• Keep clauses breath-friendly — one thought per clause; split long sentences where natural.",
         ]
 
         if context_guidance and context_guidance.strip():
