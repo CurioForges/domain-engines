@@ -299,6 +299,7 @@ class IndexTTSEngine(BaseModel):
                 except Exception:
                     pass
 
+        self._infer_progress_hint = "GPT 推理"
         with self._quiet_wetext_loggers():
             self.model.infer(
                 spk_audio_prompt=str(ref_path),
@@ -309,15 +310,19 @@ class IndexTTSEngine(BaseModel):
                 **self._INFERENCE_PARAMS,
             )
 
+        self._infer_progress_hint = "修整静音"
         self._trim_trailing_silence(output_path)
+        self._infer_progress_hint = "语速校正"
         self._correct_speech_rate(output_path, text)
-        self._apply_harmonic_exciter(output_path) # 添加高频谐波提升"空气感"，增强自然度
+        self._infer_progress_hint = "谐波增强"
+        self._apply_harmonic_exciter(output_path)
 
         audio_data, sr = sf.read(str(output_path))
-        has_breath = len(audio_data) / sr >= 1.5 # 1.5s 以上才加呼吸，短感叹词不加
+        has_breath = len(audio_data) / sr >= 1.5
         if has_breath:
-            self._add_breath_sound(output_path, sr) # 呼吸声包含在 duration 内，后续定位时整体前移 65ms
-            audio_data, sr = sf.read(str(output_path)) # 重新加载以更新 duration
+            self._infer_progress_hint = "呼吸声"
+            self._add_breath_sound(output_path, sr)
+            audio_data, sr = sf.read(str(output_path))
 
         duration = len(audio_data) / sr # 精确到小数点后三位，避免后续 ffmpeg 定位时误差累积导致字幕对齐问题
         return {"path": str(output_path), "duration": duration, "has_breath": has_breath}
@@ -384,4 +389,6 @@ class IndexTTSEngine(BaseModel):
         if self.model is not None:
             del self.model
         if torch.cuda.is_available():
+            import gc
+            gc.collect()
             torch.cuda.empty_cache()
