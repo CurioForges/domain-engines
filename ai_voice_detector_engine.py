@@ -41,12 +41,15 @@ class AIVoiceDetectorEngine(BaseModel):
     def _load_impl(self, device_id: Optional[str] = None) -> None:
         from transformers import pipeline  # type: ignore[import]
 
+        from src.common.config import get_hf_token
         hf_cache = get_models_dir() / "hf_cache"
+        token = get_hf_token() or None
         self.model = pipeline(
             "audio-classification",
             model=self.model_name,
             device="cpu",
             cache_dir=str(hf_cache),
+            token=token,
         )
         self._model_source = self.model_name
         self._model_cache_path = str(hf_cache)
