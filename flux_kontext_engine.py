@@ -73,10 +73,10 @@ class FluxKontextEngine(BaseModel):
             try:
                 from diffusers import PipelineQuantizationConfig
                 load_kwargs["quantization_config"] = PipelineQuantizationConfig(
-                    quant_backend="bitsandbytes",
+                    quant_backend="bitsandbytes_8bit",  # diffusers >= 0.33 使用 bitsandbytes_8bit
                     quant_kwargs={"load_in_8bit": True},
                 )
-            except (ImportError, TypeError):
+            except (ImportError, TypeError, ValueError):
                 from transformers import BitsAndBytesConfig
                 load_kwargs["quantization_config"] = BitsAndBytesConfig(load_in_8bit=True)
             _use_bnb = True
