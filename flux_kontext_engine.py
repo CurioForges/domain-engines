@@ -61,11 +61,12 @@ class FluxKontextEngine(BaseModel):
 
         load_kwargs: dict = dict(
             torch_dtype=torch.bfloat16,
-            device_map="balanced",   # Accelerate 双卡均分分片
             low_cpu_mem_usage=True,
         )
 
         # 8-bit 量化：bitsandbytes 可用时载入 INT8 模型，显存占用 24GB → ~12GB
+        # bitsandbytes 不支持 device_map="balanced" 跨卡 offload，量化时单卡加载
+        # 无量化时启用 device_map="balanced" 双卡均分
         # diffusers >= 0.33 要求用 PipelineQuantizationConfig 而非 transformers BitsAndBytesConfig
         _use_bnb = False
         try:
@@ -73,7 +74,7 @@ class FluxKontextEngine(BaseModel):
             try:
                 from diffusers import PipelineQuantizationConfig
                 load_kwargs["quantization_config"] = PipelineQuantizationConfig(
-                    quant_backend="bitsandbytes_8bit",  # diffusers >= 0.33 使用 bitsandbytes_8bit
+                    quant_backend="bitsandbytes_8bit",
                     quant_kwargs={"load_in_8bit": True},
                 )
             except (ImportError, TypeError, ValueError):
@@ -81,7 +82,8 @@ class FluxKontextEngine(BaseModel):
                 load_kwargs["quantization_config"] = BitsAndBytesConfig(load_in_8bit=True)
             _use_bnb = True
         except ImportError:
-            pass
+            # bitsandbytes 不可用：全精度 24GB，需双卡均分
+            load_kwargs["device_map"] = "balanced"
 
         if local_model_dir.exists():
             # 手动放置的本地权重目录
