@@ -91,15 +91,10 @@ class FluxKontextEngine(BaseModel):
         self.model = FluxKontextPipeline.from_pretrained(model_source, **load_kwargs)
 
         self.model.enable_vae_slicing()
-
-        # torch.compile 与 8-bit 量化不兼容，有 bitsandbytes 时跳过
-        if not _use_bnb:
-            try:
-                self.model.transformer = torch.compile(
-                    self.model.transformer, mode="reduce-overhead", fullgraph=False,
-                )
-            except Exception as exc:
-                logger.warning("torch.compile 失败，跳过: %s", exc, layer="引擎层")
+        # device_map="balanced" 令 Accelerate 在每个模块上挂 AlignDevicesHook；
+        # 每次重载模型 hook 对象地址不同，torch.compile 视为新函数反复重编，
+        # 命中 cache_size_limit(8) 后回退 eager，且后台编译线程在 GC 时引发 SIGSEGV。
+        # 因此不对此模型使用 torch.compile。
 
         self._model_source = model_source
         self._model_cache_path = (
@@ -176,10 +171,12 @@ class FluxKontextEngine(BaseModel):
 
     def _release_resources(self) -> None:
         if self.model is not None:
-            del self.model
+            self.model = None
+        # 不调用 gc.collect()：从 ThreadPoolExecutor 线程触发 GC 会导致主线程
+        # asyncio 正在管理的 SQLAlchemy greenlet 被提前终结，idle callback 再
+        # g_switch 时访问已释放内存 → SIGSEGV。
+        # CUDA 显存通过引用计数 + empty_cache() 释放，无需手动 GC。
         if torch.cuda.is_available():
-            import gc
-            gc.collect()
             # device_map="balanced" 跨双卡分片，逐卡切换 current device 再清缓存
             for i in range(torch.cuda.device_count()):
                 with torch.cuda.device(i):

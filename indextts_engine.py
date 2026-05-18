@@ -389,6 +389,4 @@ class IndexTTSEngine(BaseModel):
         if self.model is not None:
             del self.model
         if torch.cuda.is_available():
-            import gc
-            gc.collect()
             torch.cuda.empty_cache()
