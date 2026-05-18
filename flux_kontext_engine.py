@@ -64,26 +64,10 @@ class FluxKontextEngine(BaseModel):
             low_cpu_mem_usage=True,
         )
 
-        # 8-bit 量化：bitsandbytes 可用时载入 INT8 模型，显存占用 24GB → ~12GB
-        # bitsandbytes 不支持 device_map="balanced" 跨卡 offload，量化时单卡加载
-        # 无量化时启用 device_map="balanced" 双卡均分
-        # diffusers >= 0.33 要求用 PipelineQuantizationConfig 而非 transformers BitsAndBytesConfig
+        # 全精度 bfloat16 约 24GB，2×16GB 双卡均分（每卡 ~12GB），无需量化。
+        # bitsandbytes INT8 在单卡上实测仍需 ~15GB，超出 16GB 上限；故不使用量化路径。
         _use_bnb = False
-        try:
-            import bitsandbytes  # noqa: F401
-            try:
-                from diffusers import PipelineQuantizationConfig
-                load_kwargs["quantization_config"] = PipelineQuantizationConfig(
-                    quant_backend="bitsandbytes_8bit",
-                    quant_kwargs={"load_in_8bit": True},
-                )
-            except (ImportError, TypeError, ValueError):
-                from transformers import BitsAndBytesConfig
-                load_kwargs["quantization_config"] = BitsAndBytesConfig(load_in_8bit=True)
-            _use_bnb = True
-        except ImportError:
-            # bitsandbytes 不可用：全精度 24GB，需双卡均分
-            load_kwargs["device_map"] = "balanced"
+        load_kwargs["device_map"] = "balanced"
 
         if local_model_dir.exists():
             # 手动放置的本地权重目录
