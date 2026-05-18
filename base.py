@@ -614,6 +614,11 @@ class BaseModel(abc.ABC):
             self._release_resources()
             self._is_loaded = False
             self.model = None
+            try:
+                with open("/proc/sys/vm/drop_caches", "w") as _f:
+                    _f.write("3")
+            except OSError:
+                pass
             
     def _release_resources(self) -> None:
         """子类重写此方法执行具体的清理操作。
