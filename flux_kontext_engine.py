@@ -35,7 +35,7 @@ class FluxKontextEngine(BaseModel):
     _MODEL_NAME = "black-forest-labs/FLUX.1-Kontext-dev"
 
     _INFERENCE_PARAMS = {
-        "num_inference_steps": 28,
+        "num_inference_steps": 12,  # 擦除任务，12 步质量足够；完整生成建议 28
         # Kontext 已对输入图条件化，guidance 不需要太高，2.5 是官方推荐起点
         "guidance_scale": 2.5,
     }
@@ -65,6 +65,16 @@ class FluxKontextEngine(BaseModel):
             low_cpu_mem_usage=True,
         )
 
+        # 8-bit 量化：bitsandbytes 可用时载入 INT8 模型，显存占用 24GB → ~12GB
+        _use_bnb = False
+        try:
+            import bitsandbytes  # noqa: F401
+            from transformers import BitsAndBytesConfig
+            load_kwargs["quantization_config"] = BitsAndBytesConfig(load_in_8bit=True)
+            _use_bnb = True
+        except ImportError:
+            pass
+
         if local_model_dir.exists():
             # 手动放置的本地权重目录
             model_source = str(local_model_dir)
@@ -85,6 +95,17 @@ class FluxKontextEngine(BaseModel):
             load_kwargs["token"] = token
 
         self.model = FluxKontextPipeline.from_pretrained(model_source, **load_kwargs)
+
+        self.model.enable_vae_slicing()
+
+        # torch.compile 与 8-bit 量化不兼容，有 bitsandbytes 时跳过
+        if not _use_bnb:
+            try:
+                self.model.transformer = torch.compile(
+                    self.model.transformer, mode="reduce-overhead", fullgraph=False,
+                )
+            except Exception as exc:
+                logger.warning("torch.compile 失败，跳过: %s", exc, layer="引擎层")
 
         self._model_source = model_source
         self._model_cache_path = (
@@ -114,7 +135,7 @@ class FluxKontextEngine(BaseModel):
             prompt:              编辑指令，包含要替换的中文内容。
                                  例："Replace the English title with Chinese: 深度学习"
             output_path:         输出图路径（.png / .jpg）。
-            num_inference_steps: 扩散步数，默认 28。
+            num_inference_steps: 扩散步数，默认 12（擦除任务足够；复杂生成可传 28）。
             guidance_scale:      引导强度，默认 2.5。
             seed:                随机种子，固定可复现。
 
@@ -136,6 +157,10 @@ class FluxKontextEngine(BaseModel):
         # device_map="auto" 下 generator 只能绑定 cpu，Accelerate 内部搬卡
         generator = torch.Generator("cpu").manual_seed(seed)
 
+        def _step_callback(pipe, step_index: int, timestep, callback_kwargs: dict):
+            self._infer_progress_hint = f"step {step_index + 1}/{num_inference_steps}"
+            return {}
+
         result = self.model(  # type: ignore[misc]
             image=pil_image,
             prompt=prompt,
@@ -144,6 +169,7 @@ class FluxKontextEngine(BaseModel):
             num_inference_steps=num_inference_steps,
             guidance_scale=guidance_scale,
             generator=generator,
+            callback_on_step_end=_step_callback,
         ).images[0]
 
         # 模型内部会将尺寸对齐到特定倍数，生成后 resize 回原始分辨率
@@ -158,6 +184,9 @@ class FluxKontextEngine(BaseModel):
         if self.model is not None:
             del self.model
         if torch.cuda.is_available():
-            # device_map="auto" 可能用了多张卡，全部清理
+            import gc
+            gc.collect()
+            # device_map="balanced" 跨双卡分片，逐卡切换 current device 再清缓存
             for i in range(torch.cuda.device_count()):
-                torch.cuda.empty_cache()
+                with torch.cuda.device(i):
+                    torch.cuda.empty_cache()

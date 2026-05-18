@@ -149,10 +149,12 @@ def timed_infer_call(run_impl: Callable[..., Any]) -> Callable[..., Any]:
                 if local_stop.is_set():
                     break
                 local_elapsed = time.perf_counter() - local_t0
+                _hint = getattr(self, "_infer_progress_hint", "")
                 try:
                     logger.info(
-                        "进行中 %8.1f 秒",
+                        "进行中 %8.1f 秒%s",
                         local_elapsed,
+                        f" {_hint}" if _hint else "",
                         layer="MODEL",
                         component=_eng,
                         console_line_refresh=True,
@@ -200,6 +202,7 @@ def timed_infer_call(run_impl: Callable[..., Any]) -> Callable[..., Any]:
             local_stop.set()
             if local_hb is not None:
                 local_hb.join(timeout=2.0)
+            self._infer_progress_hint = ""
             local_elapsed = time.perf_counter() - local_t0
             logger.info(
                 "执行完成，耗时 %.2f 秒 %s",
@@ -260,6 +263,7 @@ def timed_load_call(run_impl: Callable[..., Any]) -> Callable[..., Any]:
 
         tf_log_filter = _SuppressTransformersPastKeyValuesTupleLog()
         tf_handlers: list[tuple[logging.Handler, logging.Filter]] = []
+        _load_ok = False
         try:
             try:
                 import transformers.utils.logging as _tf_logging  # noqa: PLC0415
@@ -270,7 +274,9 @@ def timed_load_call(run_impl: Callable[..., Any]) -> Callable[..., Any]:
             for _h in list(logging.getLogger("transformers").handlers) + list(logging.getLogger().handlers):
                 _h.addFilter(tf_log_filter)
                 tf_handlers.append((_h, tf_log_filter))
-            return run_impl(self, device_id)
+            result = run_impl(self, device_id)
+            _load_ok = True
+            return result
         finally:
             for _target, _f in tf_handlers:
                 try:
@@ -283,8 +289,10 @@ def timed_load_call(run_impl: Callable[..., Any]) -> Callable[..., Any]:
             local_elapsed = time.perf_counter() - local_t0
             local_model_source = self._describe_model_source()
             local_model_cache = self._describe_model_cache_path()
+            _status = "载入完成" if _load_ok else "载入失败"
             logger.info(
-                "载入完成，耗时 %.2f 秒 device=%s source=%s cache=%s",
+                "%s，耗时 %.2f 秒 device=%s source=%s cache=%s",
+                _status,
                 local_elapsed,
                 local_device_label,
                 local_model_source,
@@ -379,6 +387,8 @@ class BaseModel(abc.ABC):
         self._model_source: str | None = None
         self._model_cache_path: str | None = None
         self._is_loaded = False
+        # 推理期进度提示，由子类 step callback 写入，心跳线程读取追加到刷新行。
+        self._infer_progress_hint: str = ""
 
     def _format_infer_result_summary(
         self,
