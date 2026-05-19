@@ -35,7 +35,7 @@ class FluxKontextEngine(BaseModel):
     _MODEL_NAME = "black-forest-labs/FLUX.1-Kontext-dev"
 
     _INFERENCE_PARAMS = {
-        "num_inference_steps": 12,  # 擦除任务，12 步质量足够；完整生成建议 28
+        "num_inference_steps": 6,   # 擦除任务 6 步兼顾质量与速度（12 步速度的 2x）
         # Kontext 已对输入图条件化，guidance 不需要太高，2.5 是官方推荐起点
         "guidance_scale": 2.5,
     }
@@ -124,7 +124,7 @@ class FluxKontextEngine(BaseModel):
             prompt:              编辑指令，包含要替换的中文内容。
                                  例："Replace the English title with Chinese: 深度学习"
             output_path:         输出图路径（.png / .jpg）。
-            num_inference_steps: 扩散步数，默认 12（擦除任务足够；复杂生成可传 28）。
+            num_inference_steps: 扩散步数，默认 6（擦除任务速度与质量折中）。
             guidance_scale:      引导强度，默认 2.5。
             seed:                随机种子，固定可复现。
 
