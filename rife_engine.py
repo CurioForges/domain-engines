@@ -43,8 +43,8 @@ class RifeEngine(BaseModel):
     # 关闭运行时按显存缩并发，稳定保持每卡 12 槽；显存不足时仍靠 OOM 降级线性插帧。
     _ENABLE_DYNAMIC_WORKER_SCALE = False
     # frac 落在源帧边缘区间内时直接输出源帧，跳过 RIFE 推理；提高低倍率减速性能。
-    _NEAR_EDGE_THRESHOLD = 0.45
-
+    _NEAR_EDGE_THRESHOLD = 0.25
+    
     @staticmethod
     def _encoder_quality_args(encoder: str) -> list[str]:
         if "nvenc" in encoder:

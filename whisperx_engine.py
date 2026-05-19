@@ -184,6 +184,7 @@ class WhisperXEngine(BaseModel):
                 self._align_cache[detected_lang] = whisperx.load_align_model(
                     language_code=detected_lang,
                     device=local_device,
+                    model_dir=str(Path("checkpoints/torch_cache/hub/checkpoints").resolve()),
                 )
             except Exception as exc:
                 logger.warning(
