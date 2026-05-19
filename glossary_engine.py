@@ -268,23 +268,35 @@ class GlossaryEngine(LLMBaseEngine):
         asr_text: str,
         meta_title: str = "",
         context_guidance: str = "",
+        domain_context: str = "",
     ) -> list[str]:
         """Pass 2：从 ASR 文本中提取需要一致翻译的原文词条。
 
         只输出词条列表，不翻译。每行一个词条，最多 40 个。
+        domain_context 来自 Pass 1 的领域描述，限定提取范围。
         """
         user_lines: list[str] = []
         if meta_title:
             user_lines.append(f"Video title: {meta_title}")
+        if domain_context:
+            user_lines.append(f"Domain: {domain_context}")
         if context_guidance:
             user_lines.append(f"Context: {context_guidance}")
         user_lines += [
             "",
             "Extract terms that MUST be translated consistently:",
-            "- Proper nouns: people names, place names, brand names, product names",
-            "- Technical jargon and domain-specific vocabulary",
-            "- Acronyms and abbreviations",
-            "- Do NOT include common words with obvious translations",
+            "- Proper nouns specific to this domain: character/entity names, brand names, product names, location names",
+            "- Technical jargon and domain-specific vocabulary (game mechanics, software features, field-specific concepts)",
+            "- Acronyms and abbreviations unique to this domain",
+        ]
+        if domain_context:
+            user_lines += [
+                "- ONLY include terms that are relevant to the domain described above",
+                "- Do NOT include generic words, common verbs, or terms unrelated to this domain",
+            ]
+        else:
+            user_lines.append("- Do NOT include common words with obvious translations")
+        user_lines += [
             "",
             "Output ONLY the original terms, one per line. No translations. No bullets. No numbers.",
             "Maximum 40 terms.",
@@ -296,7 +308,8 @@ class GlossaryEngine(LLMBaseEngine):
             {
                 "role": "system",
                 "content": (
-                    "You are a terminology extractor for subtitle localization. "
+                    "You are a domain-aware terminology extractor for subtitle localization. "
+                    "Extract ONLY terms that are specific and important to the given domain. "
                     "Output ONLY source-language terms — one term per line, nothing else."
                 ),
             },
@@ -319,6 +332,7 @@ class GlossaryEngine(LLMBaseEngine):
         known_kb: dict[str, str],
         target_lang: str,
         meta_title: str = "",
+        domain_context: str = "",
     ) -> dict[str, str]:
         """Pass 3：程序化 KB 查询命中的词条，LLM 仅翻译剩余未命中词条。
 
@@ -327,11 +341,14 @@ class GlossaryEngine(LLMBaseEngine):
         result: dict[str, str] = {}
         unmatched: list[str] = []
 
+        # kb_lower: 小写 key → 译文；kb_canonical: 小写 key → KB 原始 key（保留规范大小写）
         kb_lower: dict[str, str] = {k.lower(): v for k, v in known_kb.items()}
+        kb_canonical: dict[str, str] = {k.lower(): k for k in known_kb}
         for term in terms:
-            hit = kb_lower.get(term.lower())
+            key = term.lower()
+            hit = kb_lower.get(key)
             if hit is not None:
-                result[term] = hit
+                result[kb_canonical[key]] = hit  # 用 KB 规范 key，不用 LLM 提取的大小写
             else:
                 unmatched.append(term)
 
@@ -348,11 +365,14 @@ class GlossaryEngine(LLMBaseEngine):
         user_lines = [f"Target language: {target_lang}"]
         if meta_title:
             user_lines.append(f"Video title: {meta_title}")
+        if domain_context:
+            user_lines.append(f"Domain: {domain_context}")
         user_lines += [
             "",
             "Translate each term below. Output ONLY lines in this exact format:",
             "  original :: translation",
             "Rules:",
+            "- Use the domain-appropriate translation convention for proper nouns.",
             "- Preserve the original word order in the translation (e.g. 'Anvil Odin' → '铁砧奥丁', not '奥丁铁砧').",
             "- No headers, no explanations, no bullets.",
             "",
@@ -363,7 +383,7 @@ class GlossaryEngine(LLMBaseEngine):
             {
                 "role": "system",
                 "content": (
-                    "You are a terminology translator for video subtitle localization. "
+                    "You are a domain-aware terminology translator for video subtitle localization. "
                     "Output ONLY lines in the format: original :: translation"
                 ),
             },
@@ -425,8 +445,15 @@ class GlossaryEngine(LLMBaseEngine):
         known_kb = self._all_kbs.get(matched_domain, {}) if matched_domain else {}
         kb_hit = bool(known_kb)
 
+        # Pass 1 的领域描述透传给 Pass 2，限定提取范围
+        domain_context = ""
+        if matched_domain and matched_domain in self._kb_descs:
+            domain_context = self._kb_descs[matched_domain]
+        elif detected_desc:
+            domain_context = detected_desc
+
         # ── Pass 2 ─────────────────────────────────────────────────────────
-        raw_terms = self._extract_terms(asr_text, meta_title, context_guidance)
+        raw_terms = self._extract_terms(asr_text, meta_title, context_guidance, domain_context)
         logger.info(
             "Pass 2: 提取术语 count=%s sample=%s",
             len(raw_terms), raw_terms[:8],
@@ -434,13 +461,16 @@ class GlossaryEngine(LLMBaseEngine):
         )
 
         # ── Pass 3 ─────────────────────────────────────────────────────────
-        result = self._translate_terms(raw_terms, known_kb, target_lang, meta_title)
+        result = self._translate_terms(raw_terms, known_kb, target_lang, meta_title, domain_context)
 
         # 补充：KB 中出现在 ASR 原文中的词条（Pass 2 可能漏提取）
+        # result_lower_keys 用于大小写不敏感的去重检查，避免同词条以不同大小写重复注入
         asr_lower = asr_text.lower()
+        result_lower_keys = {rk.lower() for rk in result}
         for k, v in known_kb.items():
-            if k.lower() in asr_lower and k not in result:
+            if k.lower() in asr_lower and k.lower() not in result_lower_keys:
                 result[k] = v
+                result_lower_keys.add(k.lower())
 
         # ── 领域 / 描述 记录 ──────────────────────────────────────────────
         if matched_domain:
