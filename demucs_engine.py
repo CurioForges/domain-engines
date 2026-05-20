@@ -49,55 +49,29 @@ class DemucsEngine(BaseModel):
             else:
                 self.device = "cpu"
 
-    # ── vocals 轨 RMS 帧门：硬归零 Demucs bleed 残余 ───────────────────────
-    _VOCALS_GATE_FRAME_MS: int = 200      # 帧长：均摊单样本尖峰
-    _VOCALS_GATE_FLOOR_DB: float = -60.0  # 低于此帧 RMS 则归零
-    _VOCALS_GATE_SMOOTH_FRAMES: int = 5   # 包络平滑窗口（帧数），防咔哒声
+    @staticmethod
+    def _apply_vocals_gate(wav_path: "Path") -> None:
+        """用 FFmpeg agate 滤镜对 vocals WAV 做带过渡的噪声门，原路径覆盖。
 
-    def _apply_vocals_gate(self, audio_np: "Any", sr: int) -> "Any":
-        """对 vocals numpy 数组应用 RMS 帧门，静音区硬归零。
-
-        Args:
-            audio_np: float32 numpy array，shape (samples,) 或 (channels, samples)
-            sr: 采样率
-
-        Returns:
-            同形状的 numpy array，静音帧已归零
+        threshold=0.001（≈-60dB）：低于此 RMS 的段视为静音。
+        attack=200ms / release=200ms：开门/关门渐变时长，消除硬切咔哒声。
+        range=0：门完全关闭时输出为零（全静音）。
+        detection=rms：与原实现保持一致，按 RMS 判断。
         """
-        import numpy as np
+        import subprocess, shutil
+        from pathlib import Path as _Path
 
-        squeeze = audio_np.ndim == 1
-        if squeeze:
-            audio_np = audio_np[np.newaxis, :]  # (1, samples)
-
-        frame_len = int(sr * self._VOCALS_GATE_FRAME_MS / 1000)
-        n_frames = audio_np.shape[-1] // frame_len
-        threshold_linear = 10 ** (self._VOCALS_GATE_FLOOR_DB / 20.0)
-
-        gate = np.zeros(n_frames, dtype=np.float32)
-        for i in range(n_frames):
-            chunk = audio_np[:, i * frame_len : (i + 1) * frame_len]
-            rms = float(np.sqrt(np.mean(chunk.astype(np.float32) ** 2) + 1e-12))
-            gate[i] = 1.0 if rms >= threshold_linear else 0.0
-
-        k = self._VOCALS_GATE_SMOOTH_FRAMES
-        if k > 1:
-            padded = np.pad(gate, (k // 2, k // 2), mode="edge")
-            smooth = np.array(
-                [padded[j : j + k].max() for j in range(len(gate))],
-                dtype=np.float32,
-            )
-        else:
-            smooth = gate
-
-        result = audio_np.copy()
-        for i in range(n_frames):
-            result[:, i * frame_len : (i + 1) * frame_len] *= smooth[i]
-        tail = n_frames * frame_len
-        if tail < result.shape[-1] and n_frames > 0:
-            result[:, tail:] *= smooth[-1]
-
-        return result.squeeze(0) if squeeze else result
+        tmp = _Path(str(wav_path) + ".gate_tmp.wav")
+        subprocess.run(
+            [
+                "ffmpeg", "-y", "-i", str(wav_path),
+                "-af", "agate=threshold=0.001:attack=200:release=200:range=0:detection=rms",
+                str(tmp),
+            ],
+            check=True,
+            capture_output=True,
+        )
+        shutil.move(str(tmp), str(wav_path))
 
     def _resample(self, waveform: torch.Tensor, src_sr: int, tgt_sr: int) -> torch.Tensor:
         """重采样音频（多相滤波器，无混叠失真）。
@@ -391,9 +365,9 @@ class DemucsEngine(BaseModel):
                 local_output_path = local_output_dir / f"{local_audio_path.stem}_{stem_name}.wav"
                 # stem_audio 形状: (channels, samples)，需要转置为 (samples, channels)
                 local_audio_np = stem_audio.numpy()  # (channels, samples)
-                if stem_name == "vocals":
-                    local_audio_np = self._apply_vocals_gate(local_audio_np, sample_rate)
                 sf.write(str(local_output_path), local_audio_np.T, sample_rate)
+                if stem_name == "vocals":
+                    self._apply_vocals_gate(local_output_path)
                 local_output_paths[stem_name] = str(local_output_path)
 
             return local_output_paths

@@ -230,12 +230,132 @@ class WhisperXEngine(BaseModel):
         local_segments = self._split_multi_sentence_segments(
             local_segments, language=forced_language or detected_lang
         )
+
+        # 间隔填补：对转录后仍存在的大间隔重新推理，补回被 VAD 跳过的语音
+        local_segments = self._fill_gaps(
+            local_audio, local_segments,
+            language=forced_language or detected_lang,
+        )
+
         local_text = " ".join(s["text"] for s in local_segments)
 
         return {
             "text": local_text.strip(),
             "segments": local_segments,
         }
+
+    def _fill_gaps(
+        self,
+        audio,
+        segments: list[dict],
+        *,
+        language: str = "en",
+        gap_threshold: float = 2.0,
+        context_sec: float = 3.0,
+    ) -> list[dict]:
+        """对转录后仍存在的大间隔重新推理，补回被 VAD 跳过的语音段。
+
+        对每个 > gap_threshold 秒的间隔，取前后各 context_sec 秒窗口重新转录，
+        将落在间隔内（非上下文重叠区）的新段插入结果列表。
+        """
+        import whisperx
+        import numpy as np
+
+        if not segments:
+            return segments
+
+        SR = 16000  # whisperx.load_audio 固定输出 16kHz
+        total_sec = len(audio) / SR
+
+        # 收集所有大间隔（首段之前和尾段之后不处理）
+        gaps: list[tuple[float, float]] = []
+        for i in range(1, len(segments)):
+            gap_s = float(segments[i - 1]["end"])
+            gap_e = float(segments[i]["start"])
+            if gap_e - gap_s > gap_threshold:
+                gaps.append((gap_s, gap_e))
+
+        if not gaps:
+            return segments
+
+        logger.info(
+            "ASR 间隔填补: 发现 %d 处间隔 > %.1fs，逐一重新推理",
+            len(gaps), gap_threshold, layer="MODEL",
+        )
+
+        extra: list[dict] = []
+        transcribe_kwargs: dict = {"language": language}
+        align_entry = self._align_cache.get(language)
+
+        for gap_s, gap_e in gaps:
+            win_s = max(0.0, gap_s - context_sec)
+            win_e = min(total_sec, gap_e + context_sec)
+            win_audio = audio[int(win_s * SR) : int(win_e * SR)]
+
+            try:
+                result = self.model.transcribe(win_audio, batch_size=1, **transcribe_kwargs)
+            except Exception as exc:
+                logger.warning("间隔填补推理失败 gap=%.1f-%.1f err=%s", gap_s, gap_e, exc, layer="MODEL")
+                continue
+
+            # 对齐得到词级时间戳，用于精确提取落在间隔内的词
+            segs_to_use = result.get("segments", [])
+            if align_entry is not None:
+                try:
+                    import whisperx as _wx
+                    _am, _meta = align_entry
+                    aligned = _wx.align(segs_to_use, _am, _meta, win_audio, device=self.device)
+                    segs_to_use = aligned.get("segments", segs_to_use)
+                except Exception:
+                    pass
+
+            gap_words: list[dict] = []
+            for seg in segs_to_use:
+                words = seg.get("words") or []
+                if words:
+                    for w in words:
+                        w_s = float(w.get("start") or 0) + win_s
+                        w_e = float(w.get("end") or 0) + win_s
+                        # 词的中心点落在间隔内即纳入
+                        if gap_s <= (w_s + w_e) / 2 <= gap_e:
+                            gap_words.append({"word": w.get("word", ""), "start": w_s, "end": w_e})
+                else:
+                    # 无词时间戳：用段中心点判断
+                    abs_s = float(seg.get("start") or 0) + win_s
+                    abs_e = float(seg.get("end") or 0) + win_s
+                    if gap_s <= (abs_s + abs_e) / 2 <= gap_e and abs_e > abs_s:
+                        new_seg = {
+                            "start": round(max(abs_s, gap_s), 3),
+                            "end":   round(min(abs_e, gap_e), 3),
+                            "text":  str(seg.get("text") or "").strip(),
+                            "words": [],
+                        }
+                        if new_seg["text"]:
+                            extra.append(new_seg)
+                            logger.info(
+                                "间隔填补插入(无词时间戳) %.1f-%.1f %r",
+                                new_seg["start"], new_seg["end"], new_seg["text"][:60], layer="MODEL",
+                            )
+
+            if gap_words:
+                new_seg = {
+                    "start": round(gap_words[0]["start"], 3),
+                    "end":   round(gap_words[-1]["end"], 3),
+                    "text":  _join_words(gap_words),
+                    "words": gap_words,
+                }
+                if new_seg["text"]:
+                    extra.append(new_seg)
+                    logger.info(
+                        "间隔填补插入 %.1f-%.1f %r",
+                        new_seg["start"], new_seg["end"], new_seg["text"][:60], layer="MODEL",
+                    )
+
+        if not extra:
+            return segments
+
+        merged = sorted(segments + extra, key=lambda s: float(s["start"]))
+        return merged
 
     @staticmethod
     def _split_multi_sentence_segments(
