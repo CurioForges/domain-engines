@@ -63,6 +63,9 @@ class WhisperXEngine(BaseModel):
 
     _MODEL_NAME = "large-v3"
     _COMPUTE_TYPE = "float32"  # float16 更快但精度略低，float32 用于最高质量
+    # 推理前将音频减速至此倍率（保音高），让模型在更宽松的音素密度下识别；
+    # 推理完毕后把所有时间戳乘以此值还原到原始时间轴。
+    _TEMPO: float = 0.85
 
     _INFERENCE_PARAMS = {
         # 维持较稳健的束搜索，避免过度探索导致重复坍缩。
@@ -165,6 +168,15 @@ class WhisperXEngine(BaseModel):
         local_device = self.device
         local_audio = whisperx.load_audio(str(local_audio_path))
 
+        # 保音高变速：减慢至 _TEMPO 倍（rate < 1 → 音频时长 ×1/rate），
+        # 让模型在更低的音素密度下识别；推理结束后时间戳统一乘以 _TEMPO 还原。
+        local_audio = self._stretch_audio(local_audio, rate=self._TEMPO)
+        logger.info(
+            "ASR 预处理：保音高变速 tempo=%.2f 拉伸后时长 %.1fs",
+            self._TEMPO, len(local_audio) / 16000,
+            layer="MODEL", component="WhisperXEngine",
+        )
+
         # 若调用方指定语言则固定使用，否则由 WhisperX 自动检测
         forced_language = language or None
 
@@ -236,6 +248,9 @@ class WhisperXEngine(BaseModel):
             local_audio, local_segments,
             language=forced_language or detected_lang,
         )
+
+        # 时间戳还原：所有时间戳均在拉伸域内，乘以 _TEMPO 映射回原始时间轴
+        local_segments = self._scale_timestamps(local_segments, factor=self._TEMPO)
 
         local_text = " ".join(s["text"] for s in local_segments)
 
@@ -519,6 +534,42 @@ class WhisperXEngine(BaseModel):
                     words[idx]["end"] = round(t_start + (j + 1) * slot, 3)
             else:
                 i += 1
+
+    @staticmethod
+    def _stretch_audio(audio: "Any", rate: float) -> "Any":
+        """保音高变速：使用相位声码器改变音频速度但不改变音高。
+
+        rate < 1 → 减速（时长变长）；rate > 1 → 加速（时长变短）。
+        输入输出均为 16kHz float32 ndarray，与 whisperx.load_audio 兼容。
+        """
+        import librosa
+        import numpy as np
+        return librosa.effects.time_stretch(
+            np.asarray(audio, dtype="float32"), rate=rate
+        )
+
+    @staticmethod
+    def _scale_timestamps(segments: list[dict], factor: float) -> list[dict]:
+        """将 segments（含词级时间戳）的所有时间字段统一乘以 factor。
+
+        用于在拉伸域推理完毕后，将时间戳映射回原始时间轴（factor = _TEMPO）。
+        """
+        scaled: list[dict] = []
+        for seg in segments:
+            new_seg = dict(seg)
+            new_seg["start"] = round(float(seg.get("start") or 0) * factor, 3)
+            new_seg["end"]   = round(float(seg.get("end")   or 0) * factor, 3)
+            new_words: list[dict] = []
+            for w in seg.get("words") or []:
+                nw = dict(w)
+                if nw.get("start") is not None:
+                    nw["start"] = round(float(nw["start"]) * factor, 3)
+                if nw.get("end") is not None:
+                    nw["end"]   = round(float(nw["end"])   * factor, 3)
+                new_words.append(nw)
+            new_seg["words"] = new_words
+            scaled.append(new_seg)
+        return scaled
 
     def _release_resources(self) -> None:
         if self.model is not None:
