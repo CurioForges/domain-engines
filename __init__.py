@@ -1,8 +1,8 @@
 """GCP 模型层 — 统一模型接口与 VRAM 管理。"""
 
+from .cover_engine import CoverEngine, DEFAULT_TEMPLATES
 from .indextts_engine import IndexTTSEngine
 from .demucs_engine import DemucsEngine
-from .flux_kontext_engine import FluxKontextEngine
 from .paddleocr_engine import PaddleOCREngine
 from .ffmpeg_tool import FfmpegTool
 from .glossary_engine import GlossaryEngine
@@ -13,9 +13,10 @@ from .translation_engine import TranslationEngine
 from .whisperx_engine import WhisperXEngine
 
 __all__ = [
+    "CoverEngine",
+    "DEFAULT_TEMPLATES",
     "IndexTTSEngine",
     "DemucsEngine",
-    "FluxKontextEngine",
     "PaddleOCREngine",
     "FfmpegTool",
     "GlossaryEngine",
