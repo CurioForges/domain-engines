@@ -10,7 +10,6 @@ import cv2
 import shutil
 import sys
 import subprocess
-import json
 import threading
 import time
 from queue import Queue
@@ -28,11 +27,11 @@ class RifeEngine(BaseModel):
     权重：checkpoints/rife/flownet.pkl
     """
 
-    _INFER_PROGRESS_REFRESH_SEC = 0.0  # 自带 stdout 帧进度；不写 stderr 单行计时
+    # _INFER_PROGRESS_REFRESH_SEC = 0.0  # 自带 stdout 帧进度；不写 stderr 单行计时
     _MODEL_NAME   = "rife-v4"
     _CODE_DIR     = Path(__file__).parent / "rife"
     _CKPT_PATH    = Path(__file__).parent.parent.parent / "checkpoints" / "rife" / "flownet.pkl"
-    _SCALE_LIST   = [4.0, 2.0, 1.0]
+    _SCALE_LIST   = [8.0, 4.0, 2.0]
     _ENCODER_FALLBACK = "libx264"
     # 实测甜点：单卡 6 路约 80fps（再高收益变小还可能争用），无需再拉高并发。
     _MAX_WORKERS_PER_GPU = 12
@@ -51,17 +50,21 @@ class RifeEngine(BaseModel):
             return ["-rc", "vbr", "-cq", "18"]
         return []
 
+    # WSL2 下多线程同时触发 Triton JIT 会死锁；序列化每个 worker 的首次编译
+    _GLOBAL_COMPILE_LOCK: threading.Lock = threading.Lock()
+
     @dataclass
     class _WorkerSlot:
         device: str
         model: object = None
         lock: object = None
 
-    def __init__(self, device_id: Optional[int] = None):
+    def __init__(self, device_id: Optional[int] = None, warmup_video: Optional[Union[str, Path]] = None):
         super().__init__()
         self.model_name = self._MODEL_NAME
         if device_id is not None:
             self.device = f"cuda:{device_id}" if device_id >= 0 else "cpu"
+        self._warmup_video = Path(warmup_video) if warmup_video is not None else None
 
     def _load_impl(self, device_id: Optional[str] = None) -> None:
         """加载 RIFE IFNet flownet。"""
@@ -95,6 +98,11 @@ class RifeEngine(BaseModel):
         self._model_state_cpu = {k: v.detach().cpu() for k, v in local_state.items()}
         self._worker_slots = self._build_worker_slots()
         self._active_workers = max(1, min(len(self._worker_slots), self._recommend_worker_count()))
+        # 仅在调用方传入 warmup_video 时才执行 torch.compile 预热；
+        # 未传入时保持 eager 模式，避免形状不匹配导致首段在后台线程触发
+        # Triton 重编译（WSL2 下会死锁或大幅降速）。
+        if self._warmup_video is not None and torch.cuda.is_available() and hasattr(torch, "compile"):
+            self._precompile_workers()
         logger.info(
             "RIFE worker slots: %s active=%s devices=%s",
             len(self._worker_slots), self._active_workers,
@@ -221,23 +229,10 @@ class RifeEngine(BaseModel):
         local_fps_str = "30"
         local_count = 0
         try:
-            local_probe = subprocess.run(
-                ["ffprobe", "-v", "quiet", "-print_format", "json", "-show_streams", str(input_path)],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=15,
-            )
-            if local_probe.returncode == 0 and local_probe.stdout:
-                local_data = json.loads(local_probe.stdout)
-                local_vstream = next(
-                    (s for s in local_data.get("streams", []) if s.get("codec_type") == "video"),
-                    {},
-                )
-                local_fps_str = local_vstream.get("r_frame_rate") or "30"
-                local_fps = self._safe_parse_fps(local_fps_str)
-                local_count = int(local_vstream.get("nb_frames", 0) or 0)
+            local_vstream = FfmpegTool.probe_video_stream(input_path)
+            local_fps_str = local_vstream.get("r_frame_rate") or "30"
+            local_fps = self._safe_parse_fps(local_fps_str)
+            local_count = int(local_vstream.get("nb_frames", 0) or 0)
         except Exception:
             pass
 
@@ -262,19 +257,8 @@ class RifeEngine(BaseModel):
     @staticmethod
     def _select_video_encoder() -> str:
         """优先 NVENC，不可用时回退 libx264。"""
-        try:
-            local_encoders = subprocess.run(
-                ["ffmpeg", "-hide_banner", "-encoders"],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=10,
-            )
-            if local_encoders.returncode == 0 and "h264_nvenc" in local_encoders.stdout:
-                return "h264_nvenc"
-        except Exception:
-            pass
+        if FfmpegTool.has_encoder("h264_nvenc"):
+            return "h264_nvenc"
         return RifeEngine._ENCODER_FALLBACK
 
     def _insert_frames_streaming(
@@ -336,8 +320,8 @@ class RifeEngine(BaseModel):
                     "-movflags", "+faststart",
                     str(output_path),
                 ]
-                local_ffmpeg_proc = subprocess.Popen(
-                    local_cmd,
+                local_ffmpeg_proc = FfmpegTool.popen(
+                    local_cmd[1:],  # popen 自己前置 ["ffmpeg"]
                     stdin=subprocess.PIPE,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
@@ -422,7 +406,7 @@ class RifeEngine(BaseModel):
             nonlocal local_last_reported
             if target_count <= 0:
                 return
-            if not force and (local_written_idx - local_last_reported) < 8:
+            if not force and (local_written_idx - local_last_reported) < 1:
                 return
             local_last_reported = local_written_idx
             local_pct = min(100.0, (local_written_idx / target_count) * 100.0)
@@ -554,12 +538,40 @@ class RifeEngine(BaseModel):
             return 1
         return min(local_count, len(self._worker_slots), self._MAX_TOTAL_WORKERS)
 
+    def _precompile_workers(self) -> None:
+        """在主线程（无 subprocess）中顺序编译所有 worker 模型并预热。
+
+        第一个 worker 触发真实 Triton JIT 编译（约 30-60s），后续 worker
+        从磁盘缓存加载已编译 kernel（每个约 2-5s）。完成后 slot.model 已就绪，
+        推理阶段 _get_worker_model 直接返回，不再触发任何编译。
+        """
+        # 用实际输入形状预热，确保 CUDA graph 也随 Triton kernel 一并捕获。
+        # 从传入视频探测分辨率，按 RIFE 的 32 对齐规则推算 tensor 形状。
+        _ph, _pw = 1088, 1920  # 默认 1080p padded
+        if self._warmup_video is not None and self._warmup_video.exists():
+            _w, _h = FfmpegTool.get_video_dimensions(self._warmup_video)
+            if _w > 0 and _h > 0:
+                _ph = (((_h - 1) // 32) + 1) * 32
+                _pw = (((_w - 1) // 32) + 1) * 32
+        _warmup_shape = (1, 6, _ph, _pw)
+        _seen: set[str] = set()
+        for slot in self._worker_slots:
+            m = self._model_cls()
+            m.load_state_dict(self._model_state_cpu)
+            m.to(slot.device).half().eval()
+            m = torch.compile(m, mode="default")
+            _dummy = torch.zeros(*_warmup_shape, device=slot.device, dtype=torch.float16)
+            with torch.inference_mode():
+                m(_dummy, self._SCALE_LIST)
+            del _dummy
+            slot.model = m
+
     def _get_worker_model(self, worker_id: int):
-        """按 worker 槽位懒加载独立模型。"""
+        """按 worker 槽位懒加载独立模型（编译时已在 _precompile_workers 完成）。"""
         local_slot = self._worker_slots[worker_id]
         if local_slot.model is None:
             assert local_slot.lock is not None
-            with local_slot.lock: #   # pyright: ignore[reportGeneralTypeIssues]
+            with local_slot.lock:  # pyright: ignore[reportGeneralTypeIssues]
                 if local_slot.model is None:
                     local_model = self._model_cls()
                     local_model.load_state_dict(self._model_state_cpu)
@@ -606,44 +618,6 @@ class RifeEngine(BaseModel):
                     profile["pairs"] += 1
                     if _skipped:
                         profile["rife_skipped"] += 1
-
-    def _rife_between_parallel_task(
-        self,
-        worker_id: int,
-        f0: np.ndarray,
-        f1: np.ndarray,
-        n: int,
-        profile: dict | None = None,
-        profile_lock: object = None,
-    ) -> list[np.ndarray]:
-        """并发线程任务：使用槽位私有模型执行多帧插值。"""
-        local_model, local_slot = self._get_worker_model(worker_id)
-        assert local_slot.lock is not None
-        local_t0 = time.perf_counter()
-        try:
-            with local_slot.lock:  # pyright: ignore[reportGeneralTypeIssues]
-                return self._rife_between_with_infer(
-                    f0,
-                    f1,
-                    n,
-                    lambda a, b: self._rife_infer_with_model(local_model, a, b, local_slot.device),
-                )
-        except RuntimeError as exc:
-            # 稳定性优先：OOM 时降级为线性插值，保证任务完成。
-            if "out of memory" in str(exc).lower():
-                if local_slot.device.startswith("cuda"):
-                    torch.cuda.empty_cache()
-                return [
-                    cv2.addWeighted(f0, 1 - (j + 1) / (n + 1), f1, (j + 1) / (n + 1), 0)
-                    for j in range(n)
-                ]
-            raise
-        finally:
-            if profile is not None and profile_lock is not None:
-                local_t1 = time.perf_counter()
-                with profile_lock:  # pyright: ignore[reportGeneralTypeIssues]
-                    profile["infer_s"] += (local_t1 - local_t0)
-                    profile["pairs"] += 1
 
     # ─── 插帧辅助 ─────────────────────────────────────────────────────────────
 
@@ -701,44 +675,6 @@ class RifeEngine(BaseModel):
             result.append(f1)
         return result
 
-    # ─── 插帧（减速）─────────────────────────────────────────────────────────
-
-    def _insert_frames(
-        self,
-        frames: list[np.ndarray],
-        orig_count: int,
-        target_count: int,
-    ) -> tuple[list[np.ndarray], int]:
-        """均匀时间线插帧（非流式路径）。"""
-        local_result: list[np.ndarray] = [frames[0]]
-
-        for i in range(orig_count - 1):
-            fracs: list[float] = []
-            include_f1 = False
-            for _k in range(1, target_count):
-                _s = _k * (orig_count - 1) / (target_count - 1)
-                if int(min(_s, orig_count - 2)) != i:
-                    continue
-                _frac = _s - i
-                if _frac >= 1.0 - 1e-9:
-                    include_f1 = True
-                else:
-                    fracs.append(_frac)
-            local_result.extend(
-                self._rife_pair_at_fracs(frames[i], frames[i + 1], fracs, include_f1, self._rife_infer)
-            )
-
-        return local_result, target_count - orig_count
-
-    def _rife_between(
-        self,
-        f0: np.ndarray,
-        f1: np.ndarray,
-        n: int,
-    ) -> list[np.ndarray]:
-        """在 f0 与 f1 之间插入 n 帧，失败时回退到线性混合。"""
-        return self._rife_between_with_infer(f0, f1, n, self._rife_infer)
-
     def _rife_between_with_infer(
         self,
         f0: np.ndarray,
@@ -754,15 +690,6 @@ class RifeEngine(BaseModel):
                 cv2.addWeighted(f0, 1 - (j + 1) / (n + 1), f1, (j + 1) / (n + 1), 0)
                 for j in range(n)
             ]
-
-    def _rife_between_recursive(
-        self,
-        f0: np.ndarray,
-        f1: np.ndarray,
-        n: int,
-    ) -> list[np.ndarray]:
-        """递归生成多帧中间结果，避免重复同一中间帧。"""
-        return self._rife_between_recursive_with_infer(f0, f1, n, self._rife_infer)
 
     def _rife_between_recursive_with_infer(
         self,
@@ -782,10 +709,6 @@ class RifeEngine(BaseModel):
         local_left = self._rife_between_recursive_with_infer(f0, local_mid, local_left_n, infer_fn)
         local_right = self._rife_between_recursive_with_infer(local_mid, f1, local_right_n, infer_fn)
         return local_left + [local_mid] + local_right
-
-    def _rife_infer(self, f0: np.ndarray, f1: np.ndarray) -> np.ndarray:
-        """单步 RIFE 插值：在 f0 和 f1 之间生成一帧。"""
-        return self._rife_infer_with_model(self.model, f0, f1, self._torch_device)
 
     def _rife_infer_with_model(self, model, f0: np.ndarray, f1: np.ndarray, device: str) -> np.ndarray:
         """单步 RIFE 插值（指定模型实例）。"""
@@ -821,34 +744,10 @@ class RifeEngine(BaseModel):
         local_out = (local_raw.permute(1, 2, 0).detach().cpu().numpy() * 255.0).clip(0, 255).astype(np.uint8)
         return cv2.cvtColor(local_out, cv2.COLOR_RGB2BGR)
 
-    # ─── 抽帧（加速）─────────────────────────────────────────────────────────
-
-    @staticmethod
-    def _remove_frames(
-        frames: list[np.ndarray],
-        orig_count: int,
-        target_count: int,
-    ) -> tuple[list[np.ndarray], int]:
-        """均匀删帧，保护首尾帧。"""
-        local_to_remove  = orig_count - target_count
-        local_removable  = list(range(1, orig_count - 1))
-        local_to_remove  = min(local_to_remove, len(local_removable))
-
-        local_step       = len(local_removable) / local_to_remove if local_to_remove else 1
-        local_delete_set = {
-            local_removable[int(j * local_step)]
-            for j in range(local_to_remove)
-        }
-
-        local_result = [f for i, f in enumerate(frames) if i not in local_delete_set]
-        return local_result, len(local_delete_set)
-
     def _release_resources(self) -> None:
-        if self.model is not None:
-            del self.model
+        self.model = None
         if hasattr(self, "_worker_slots"):
             for local_slot in self._worker_slots:
-                if local_slot.model is not None:
-                    del local_slot.model
+                local_slot.model = None
         if torch.cuda.is_available():
             torch.cuda.empty_cache()

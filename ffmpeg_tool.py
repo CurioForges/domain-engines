@@ -538,6 +538,41 @@ class FfmpegTool:
             return 0.0
 
     @staticmethod
+    def probe_video_stream(file_path: Union[str, Path]) -> dict:
+        """返回第一个视频流的 ffprobe 信息字典；探测失败时返回空 dict。"""
+        _ensure_ffmpeg_path()
+        path = Path(file_path)
+        if not path.exists():
+            return {}
+        result = subprocess.run(
+            ["ffprobe", "-v", "quiet", "-print_format", "json", "-show_streams", str(path)],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15,
+        )
+        if result.returncode != 0:
+            return {}
+        data = FfmpegTool._safe_load_json(result.stdout)
+        return next((s for s in data.get("streams", []) if s.get("codec_type") == "video"), {})
+
+    @staticmethod
+    def has_encoder(name: str) -> bool:
+        """检查 ffmpeg 是否支持指定编码器名称。"""
+        _ensure_ffmpeg_path()
+        try:
+            result = subprocess.run(
+                ["ffmpeg", "-hide_banner", "-encoders"],
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10,
+            )
+            return result.returncode == 0 and name in result.stdout
+        except Exception:
+            return False
+
+    @staticmethod
+    def popen(ffmpeg_args: List[str], **kwargs) -> subprocess.Popen:
+        """创建 ffmpeg 子进程（Popen），自动解析路径。用于 rawvideo 流式管道场景。"""
+        _ensure_ffmpeg_path()
+        return subprocess.Popen(["ffmpeg"] + ffmpeg_args, **kwargs)
+
+    @staticmethod
     def get_video_dimensions(file_path: Union[str, Path]) -> tuple[int, int]:
         """返回视频流的 (width, height)；探测失败时返回 (0, 0)。
 

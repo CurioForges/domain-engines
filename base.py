@@ -11,7 +11,7 @@ from contextlib import nullcontext
 from enum import Enum
 from functools import wraps
 from pathlib import Path
-from typing import Any, Callable, Iterator, Optional
+from typing import Any, Callable, Iterator, Optional, Self
 
 from src.common import logger
 from src.common.logger import finalize_console_refresh_line
@@ -566,7 +566,7 @@ class BaseModel(abc.ABC):
                 if null_h in lg.handlers:
                     lg.removeHandler(null_h)
 
-    def __enter__(self) -> "BaseModel":
+    def __enter__(self) -> Self:
         if not self._is_loaded:
             try:
                 BaseModel._ensure_model_cache_env()
