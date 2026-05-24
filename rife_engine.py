@@ -138,6 +138,20 @@ class RifeEngine(BaseModel):
 
         local_orig_dur = FfmpegTool.get_duration(str(local_in), strict=True)
 
+        if local_orig_dur <= 0:
+            shutil.copy2(str(local_in), str(local_out))
+            logger.warning(
+                "RifeEngine: 源文件时长为 0，跳过插帧直接复制 path=%s", local_in,
+                layer="MODEL", component="RifeEngine",
+            )
+            return {
+                "output": str(local_out),
+                "original_duration": 0.0,
+                "actual_duration": 0.0,
+                "method": "copy_zero_duration",
+                "frames_changed": 0,
+            }
+
         if target_duration is not None and target_duration > 0:
             local_ratio = local_orig_dur / target_duration
         elif speed_ratio is not None:
