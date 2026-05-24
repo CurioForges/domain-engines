@@ -239,7 +239,7 @@ class WhisperXEngine(BaseModel):
                 "words": local_seg_words,
             })
 
-        local_segments = self._split_multi_sentence_segments(
+        local_segments = self._fix_segments(
             local_segments, language=forced_language or detected_lang
         )
 
@@ -373,19 +373,20 @@ class WhisperXEngine(BaseModel):
         return merged
 
     @staticmethod
-    def _split_multi_sentence_segments(
+    def _fix_segments(
         segments: list[dict],
         *,
-        max_duration: float = 15.0,
         language: str = "en",
     ) -> list[dict]:
-        """保留 WhisperX 原始句级边界，修复语义断裂的边界，对超长 segment 内部拆分。
+        """三阶段处理，确保每个输出 segment 是完整语义单元。
 
-        Phase 1: 检查相邻 segment 接合处的语义完整性，若边界得分过低则合并。
-        Phase 2: 对超过 max_duration 的 segment 使用依存句法预测器拆分。
+        Phase 0: 清理 word token 尾部省略号（迟疑音转写标记）。
+        Phase 1: 按句末标点拆分，将 segment 对齐到自然句边界。
+        Phase 2: 用依存句法预测器检测语义断裂，合并相邻不完整片段为完整句。
         无 word 列表的 segment 原样保留。
         """
-        _BAD_BOUNDARY = -0.5
+        _TERMINAL  = set(".?!。！？")
+        _BAD_SCORE = -0.5
 
         predictor = None
         try:
@@ -402,91 +403,8 @@ class WhisperXEngine(BaseModel):
                 "words": list(w_list),
             }
 
-        # ── Phase 1: 修复语义断裂的边界 ──────────────────────────────
-        repaired: list[dict] = []
+        # ── Phase 0: 清理省略号 ──────────────────────────────────────
         for seg in segments:
-            words = list(seg.get("words") or [])
-            if not words:
-                repaired.append(seg)
-                continue
-
-            if repaired:
-                prev = repaired[-1]
-                prev_words = list(prev.get("words") or [])
-                # 拖尾省略号 + 短间隔：说话人迟疑/拉长音后停顿再续，两段属于同一句。
-                # 4.0s 覆盖说话人停顿思考的情形（"Chapter 1... [3.5s] playthrough they did"）。
-                # 合并时去掉省略号——它是迟疑音的转写标记，保留会干扰翻译模型。
-                if (prev_words
-                        and prev.get("text", "").rstrip().endswith("...")
-                        and float(seg.get("start") or 0) - float(prev.get("end") or 0) < 4.0):
-                    last_w = {**prev_words[-1], "word": prev_words[-1].get("word", "").rstrip(".")}
-                    repaired[-1] = _make_seg(prev_words[:-1] + [last_w] + words)
-                    continue
-
-                # 句末无终止标点 + 短间隔：WhisperX 在句中切了一刀，下段是同句的延续。
-                # 正常句子几乎都以 . ? ! 结尾；缺标点说明当前段是不完整的。
-                # 1.0s：说话人连续语流中的正常呼吸停顿；超过 1s 通常是真实句间间隔，不合并。
-                _prev_tail = prev.get("text", "").rstrip()
-                if (prev_words
-                        and _prev_tail
-                        and _prev_tail[-1] not in ".?!"
-                        and float(seg.get("start") or 0) - float(prev.get("end") or 0) < 1.0):
-                    repaired[-1] = _make_seg(prev_words + words)
-                    continue
-
-                # 检查与前一个有词 segment 的接合处（需要预测器）
-                if predictor is not None and prev_words:
-                    combined = prev_words + words
-                    scores = predictor.score_boundaries(combined)
-                    junc = len(prev_words) - 1
-                    if junc < len(scores) and scores[junc] < _BAD_BOUNDARY:
-                        repaired[-1] = _make_seg(combined)
-                        continue
-
-            repaired.append(seg)
-
-        # ── Phase 2: 拆分超长 segment ────────────────────────────────
-        result: list[dict] = []
-        for seg in repaired:
-            words = list(seg.get("words") or [])
-            if not words:
-                result.append(seg)
-                continue
-
-            seg_dur = float(words[-1].get("end") or 0) - float(words[0].get("start") or 0)
-            if seg_dur < max_duration:
-                result.append(seg)
-                continue
-
-            buf: list[dict] = []
-            for w in words:
-                buf.append(w)
-                buf_dur = float(buf[-1].get("end") or 0) - float(buf[0].get("start") or 0)
-
-                if buf_dur >= max_duration:
-                    min_keep = max(1, len(buf) // 3)
-                    cut_idx: int | None = None
-
-                    if predictor is not None:
-                        cut_idx = predictor.best_split_index(buf, min_keep)
-
-                    # 回退：_FUNC_WORDS 黑名单回溯
-                    if cut_idx is None:
-                        cut_idx = len(buf) - 1
-                        for i in range(len(buf) - 1, min_keep - 1, -1):
-                            w_text = str(buf[i].get("word", "")).strip().rstrip(".,!?;:").lower()
-                            if w_text and w_text not in _FUNC_WORDS:
-                                cut_idx = i
-                                break
-
-                    result.append(_make_seg(buf[: cut_idx + 1]))
-                    buf = buf[cut_idx + 1 :]
-
-            if buf:
-                result.append(_make_seg(buf))
-
-        # 最终清理：去除所有 word token 尾部的省略号（句内迟疑标记，对翻译无意义）
-        for seg in result:
             dirty = False
             for w in seg.get("words", []):
                 word = w.get("word", "")
@@ -496,7 +414,48 @@ class WhisperXEngine(BaseModel):
             if dirty:
                 seg["text"] = _join_words(seg["words"])
 
-        return result
+        # ── Phase 1: 按句末标点拆分 ──────────────────────────────────
+        split: list[dict] = []
+        for seg in segments:
+            words = list(seg.get("words") or [])
+            if not words:
+                split.append(seg)
+                continue
+
+            buf: list[dict] = []
+            for w in words:
+                buf.append(w)
+                if str(w.get("word", "")).rstrip()[-1:] in _TERMINAL:
+                    split.append(_make_seg(buf))
+                    buf = []
+            if buf:
+                split.append(_make_seg(buf))
+
+        # ── Phase 2: 语义断裂检测，合并为完整语义单元 ────────────────
+        if predictor is None:
+            return split
+
+        merged: list[dict] = []
+        for seg in split:
+            words = list(seg.get("words") or [])
+            if not words:
+                merged.append(seg)
+                continue
+
+            if merged:
+                prev = merged[-1]
+                prev_words = list(prev.get("words") or [])
+                if prev_words:
+                    combined = prev_words + words
+                    scores = predictor.score_boundaries(combined)
+                    junc = len(prev_words) - 1
+                    if junc < len(scores) and scores[junc] < _BAD_SCORE:
+                        merged[-1] = _make_seg(combined)
+                        continue
+
+            merged.append(seg)
+
+        return merged
 
     @staticmethod
     def _interpolate_missing_timestamps(

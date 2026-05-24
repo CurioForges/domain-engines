@@ -51,6 +51,7 @@ class TranslationEngine(LLMBaseEngine):
     def _build_system_prompt(
         target_language: str,
         context_guidance: str = "",
+        summary: str = "",
     ) -> str:
         lines = [
             f"# Translator for {target_language} Video Dubbing\n"
@@ -79,32 +80,30 @@ class TranslationEngine(LLMBaseEngine):
             "• Keep clauses breath-friendly — one thought per clause; split long sentences where natural.",
         ]
 
+        if summary and summary.strip():
+            lines.append(f"\n## Video Summary\n{summary.strip()}")
+
         if context_guidance and context_guidance.strip():
             lines.append(f"\n## Context Guidance\n{context_guidance.strip()}")
 
         return "\n".join(lines)
+
 
     def __init__(
         self,
         target_language: str = "简体中文",
         glossary: dict[str, str] | None = None,
         context_guidance: str = "",
+        summary: str = "",
         model=None,
     ):
-        """初始化翻译引擎。
-
-        Args:
-            target_language: 目标语言
-            glossary: 名词对照表，{原文术语: 译文术语}，注入系统提示词强制使用
-            context_guidance: 语境指导（可选），用于降低术语漂移和风格抖动
-            model: 模型名称（None=使用默认）
-        """
         super().__init__(model)
         self._target_language = str(target_language)
         self._glossary: dict[str, str] = dict(glossary) if glossary else {}
         self._system_prompt = self._build_system_prompt(
             target_language,
             context_guidance=context_guidance,
+            summary=summary,
         )
         self._context: list[tuple[str, str]] = []
 
