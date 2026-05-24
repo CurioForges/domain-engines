@@ -16,27 +16,14 @@ from .base import BaseModel
 from .llm_base_engine import LLMBaseEngine
 
 
-class _TtsNormalizerEngine(LLMBaseEngine):
-    """TTS 前置文本规范化：用 LLM 展开缩写、处理混合语言。"""
+_NORMALIZER_SYSTEM = (
+    "你是 TTS 文本前处理工具。"
+    "将输入文本中所有独立的全大写英文字母缩写展开为逐字母形式（字母间加一个空格），"
+    "例如 NBA→N B A，AI→A I，GPT→G P T，CNN→C N N。"
+    "其他内容原样保留，不做任何修改。"
+    "只输出处理后的文本，不要解释。"
+)
 
-    _THINK = False  # 规范化不需要推理模式，关闭节省延迟
-
-    _SYSTEM = (
-        "你是 TTS 文本前处理工具。"
-        "将输入文本中所有独立的全大写英文字母缩写展开为逐字母形式（字母间加一个空格），"
-        "例如 NBA→N B A，AI→A I，GPT→G P T，CNN→C N N。"
-        "其他内容原样保留，不做任何修改。"
-        "只输出处理后的文本，不要解释。"
-    )
-
-    def normalize(self, text: str) -> str:
-        result = self.infer(
-            [{"role": "system", "content": self._SYSTEM},
-             {"role": "user",   "content": text}],
-            temperature=0,
-            num_predict=1024,
-        )
-        return result.strip() if isinstance(result, str) else text
 
 class IndexTTSEngine(BaseModel):
     """IndexTTS 2.0 声纹克隆引擎 - 中文语音合成（Bilibili）。
@@ -67,6 +54,8 @@ class IndexTTSEngine(BaseModel):
         "num_beams": 3,
         "max_mel_tokens": 1200,   # 默认 600 (~6–8s)，长句触顶后模型易复读；扩至 ~20s
     }
+
+    _NORMALIZER_MODEL = "wen3.5:4b"
 
     # tn.processor 给每个 Normalizer 创建的 logger 名称，推理时产生大量 INFO 噪声
     _WETEXT_LOGGER_NAMES = ("wetext-zh_normalizer", "wetext-en_normalizer")
@@ -125,7 +114,7 @@ class IndexTTSEngine(BaseModel):
     def _load_impl(self, device_id: Optional[str] = None) -> None:
         import os
         import sys
-        from src.common.config import get_models_dir, get_section
+        from src.common.config import get_models_dir
 
         repo_root = str(self._REPO_DIR.absolute())
         if repo_root not in sys.path:
@@ -165,11 +154,6 @@ class IndexTTSEngine(BaseModel):
         self._model_source = str(cfg_path)
         self._model_cache_path = str(model_dir.resolve())
 
-        normalizer_model = get_section("tts").get("normalizer_model", "")
-        self._normalizer: _TtsNormalizerEngine | None = None
-        if normalizer_model:
-            self._normalizer = _TtsNormalizerEngine(model=normalizer_model)
-            self._normalizer.load()
 
     def _trim_trailing_silence(self, path: Path, top_db: float = 35.0) -> None:
         """Trim trailing silence from audio file in-place."""
@@ -308,8 +292,23 @@ class IndexTTSEngine(BaseModel):
     ) -> dict:
         if not isinstance(text, str) or not text.strip():
             raise ValueError("Text input cannot be empty")
-        if self._normalizer is not None:
-            text = self._normalizer.normalize(text)
+        if self._NORMALIZER_MODEL:
+            try:
+                with LLMBaseEngine(model=self._NORMALIZER_MODEL) as llm:
+                    llm._think_enabled = False
+                    result = llm.infer(
+                        [{"role": "system", "content": _NORMALIZER_SYSTEM},
+                         {"role": "user", "content": text}],
+                        temperature=0,
+                        num_predict=1024,
+                    )
+                    text = result.strip() if isinstance(result, str) else text
+            except Exception as _norm_exc:
+                logger.warning(
+                    "TTS 规范化失败，回退原文 err=%s", _norm_exc,
+                    layer="MODEL", component="IndexTTSEngine",
+                )
+                text = self._expand_acronyms(text)
         else:
             text = self._expand_acronyms(text)
 
@@ -420,9 +419,6 @@ class IndexTTSEngine(BaseModel):
         shutil.move(str(tmp), str(path))
 
     def _release_resources(self) -> None:
-        if hasattr(self, "_normalizer") and self._normalizer is not None:
-            self._normalizer._release_resources()
-            self._normalizer = None
         if self.model is not None:
             del self.model
         if torch.cuda.is_available():
