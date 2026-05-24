@@ -456,6 +456,7 @@ class FfmpegTool:
                 "-hwaccel", "cuda", "-hwaccel_output_format", "cuda",
                 "-i", str(inp),
                 "-c:v", "hevc_nvenc", "-preset", "p3", "-rc", "vbr", "-cq", "28",
+                "-g", "60", "-tag:v", "hvc1",
                 "-c:a", "copy", "-map_metadata", "0", str(output_path),
             ]
         )
@@ -673,7 +674,7 @@ class FfmpegTool:
         errors: list[BaseException | None] = [None, None]
         t_start = _time.perf_counter()
 
-        _codec = ["-c:v", "hevc_nvenc", "-preset", "p3", "-rc", "vbr", "-cq", "28"]
+        _codec = ["-c:v", "hevc_nvenc", "-preset", "p3", "-rc", "vbr", "-cq", "28", "-g", "60", "-tag:v", "hvc1"]
         # NVDEC 解码 → 帧留显存 → NVENC 编码，全程 GPU 直通，无 CPU 往返
         def _hwaccel(gpu_idx: int) -> list[str]:
             return ["-hwaccel", "cuda", "-hwaccel_device", str(gpu_idx), "-hwaccel_output_format", "cuda"]
