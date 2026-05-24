@@ -125,6 +125,7 @@ def _render_title_bar(
     title_path: Path = _ASSETS_DIR / "title-gold.png",
 ) -> None:
     """将文字框素材横向拉伸后合成到封面，直边紧贴封面边缘。"""
+    _SIDE_OFFSET = 25  # 标题框整体向内缩进，为左右两侧垂直装饰留出空间
     _H_PAD   = 18  # 横向：文字与封面垂直边的内边距（像素）
     _BODY_H  = 65  # bar 主体高度（总高 77px 减去底部凸起 12px）
     _SOLID_H = 50  # 文字渲染区高度（在 _BODY_H 内）
@@ -188,14 +189,14 @@ def _render_title_bar(
     tb = position["title"]
     ty1 = int(tb[1] * img_h)
     ty = ty1  # bar 顶边对齐包围盒顶边
-    tx = img_w - title_w if right_side else 0
+    tx = img_w - title_w - _SIDE_OFFSET if right_side else _SIDE_OFFSET
     cover.paste(bar, (tx, ty), bar)
 
     # ── 将文字图贴入封面，对齐到封面垂直边 ─────────────────────────────────────
     if text_img is not None:
         # 在 bar 主体高（65px，不含底部凸起）内等距居中
         text_y = ty + (_BODY_H - text_h) // 2
-        text_x = (img_w - _H_PAD - text_w) if right_side else _H_PAD
+        text_x = (img_w - _H_PAD - text_w - _SIDE_OFFSET) if right_side else (_H_PAD + _SIDE_OFFSET)
         cover.paste(text_img, (text_x, text_y), text_img)
 
 
@@ -252,12 +253,15 @@ class CoverEngine(LLMBaseEngine):
     """
 
     _MODEL_NAME = "gemma4:latest"
+    _TITLE_MODEL_NAME = "qwen3:8b"
     _THINK = False
 
     def _infer_impl(  # type: ignore[override]
         self,
         input_data: str | Path,
         output: str | Path | None = None,
+        video_title: str = "",
+        video_description: str = "",
     ) -> dict[str, Any]:
         """OCR 检测封面文字 → 翻译为中文标题 → LLM 选位置与配色 → 合成封面。
 
@@ -289,7 +293,7 @@ class CoverEngine(LLMBaseEngine):
         _fallback_out = Path(output) if output else img_path.with_stem(img_path.stem + "_cover")
 
         try:
-            return self._process_cover(img_path, output)
+            return self._process_cover(img_path, output, video_title, video_description)
         except Exception as exc:
             logger.warning(
                 "CoverEngine: 处理失败，回退原图 path=%s err=%s",
@@ -311,6 +315,8 @@ class CoverEngine(LLMBaseEngine):
         self,
         img_path: Path,
         output: str | Path | None,
+        video_title: str = "",
+        video_description: str = "",
     ) -> dict[str, Any]:
         with _PILImage.open(img_path) as _img:
             img_w, img_h = _img.size
@@ -372,19 +378,12 @@ class CoverEngine(LLMBaseEngine):
         img_b64 = base64.b64encode(img_path.read_bytes()).decode("ascii")
         max_title_chars = int((img_w * 2 / 3 - _TITLE_CAP_PX) / _TITLE_PX_PER_CHAR)
 
-        # ── 视觉检测：文字区域坐标 + 原始文字 ──────────────────────────────
+        # ── 阶段一：Vision 模型批量调用（文字检测 → 选位置 → 选配色）────────
         text_boxes, raw_text = self._detect_text(img_b64)
         logger.info("CoverEngine: 文字检测 boxes=%d raw=%s",
                     len(text_boxes), raw_text[:80],
                     layer="MODEL", component="CoverEngine")
 
-        # ── 文字翻译：中文，无标点，最多 max_title_chars 字 ────────────────
-        title = self._translate_condensed(raw_text, max_title_chars) if raw_text.strip() else ""
-        logger.info("CoverEngine: 中文标题 chars=%d/%d title=%s",
-                    len(title), max_title_chars, title,
-                    layer="MODEL", component="CoverEngine")
-
-        # ── LLM：选位置（传入精确文字区域坐标）─────────────────────────────
         pos_raw = self._call_vision(img_b64, self._build_position_prompt(positions, text_boxes))
         logger.info("CoverEngine: 位置响应 raw=%s", pos_raw[:120],
                     layer="MODEL", component="CoverEngine")
@@ -394,7 +393,6 @@ class CoverEngine(LLMBaseEngine):
                     position_id, selected_position["label"],
                     layer="MODEL", component="CoverEngine")
 
-        # ── LLM：选配色 ──────────────────────────────────────────────────────
         color_raw = self._call_vision(img_b64, self._build_color_prompt())
         logger.info("CoverEngine: 配色响应 raw=%s", color_raw[:120],
                     layer="MODEL", component="CoverEngine")
@@ -402,6 +400,33 @@ class CoverEngine(LLMBaseEngine):
         logger.info("CoverEngine: 选中配色 id=%d label=%s",
                     color_id, _COLORS[color_id]["label"],
                     layer="MODEL", component="CoverEngine")
+
+        # ── 阶段二：卸载 Vision 模型，切换到 qwen 生成标题 ──────────────────
+        try:
+            self.model.generate(model=self.model_name, prompt="", keep_alive=0)
+            logger.info("CoverEngine: 已卸载 vision 模型 model=%s", self.model_name,
+                        layer="MODEL", component="CoverEngine")
+        except Exception as _e:
+            logger.warning("CoverEngine: 卸载 vision 模型异常 err=%s", _e,
+                           layer="MODEL", component="CoverEngine")
+
+        title = ""
+        if raw_text.strip() or video_title.strip():
+            title = self._translate_condensed(
+                raw_text, max_title_chars, self._TITLE_MODEL_NAME,
+                video_title=video_title, video_description=video_description,
+            )
+        logger.info("CoverEngine: 中文标题 chars=%d/%d title=%s",
+                    len(title), max_title_chars, title,
+                    layer="MODEL", component="CoverEngine")
+
+        try:
+            self.model.generate(model=self._TITLE_MODEL_NAME, prompt="", keep_alive=0)
+            logger.info("CoverEngine: 已卸载 title 模型 model=%s", self._TITLE_MODEL_NAME,
+                        layer="MODEL", component="CoverEngine")
+        except Exception as _e:
+            logger.warning("CoverEngine: 卸载 title 模型异常 err=%s", _e,
+                           layer="MODEL", component="CoverEngine")
 
         template_id = color_id * len(_POSITION_DEFS) + position_id
         label = f"{_COLORS[color_id]['label']}·{selected_position['label']}"
@@ -571,29 +596,42 @@ class CoverEngine(LLMBaseEngine):
                 raw_text = line[len("TEXT:"):].strip()
         return text_boxes, raw_text
 
-    def _translate_condensed(self, raw_text: str, max_chars: int) -> str:
-        """将原始文字翻译为中文，无标点，不超过 max_chars 个汉字（空格不计入字数）。
-
-        允许改写/缩写以满足字数限制。
-        """
+    def _translate_condensed(
+        self,
+        raw_text: str,
+        max_chars: int,
+        model_name: str | None = None,
+        video_title: str = "",
+        video_description: str = "",
+    ) -> str:
+        """将原始文字翻译为中文，无标点，不超过 max_chars 个汉字（空格不计入字数）。"""
         min_chars = max(max_chars - 3, max_chars * 3 // 4)
         system_msg = (
             "You are a professional Chinese localization editor for short video thumbnails. "
-            "Translate the given text into a punchy Chinese thumbnail title. "
+            "Your task: write a punchy Chinese thumbnail title that accurately reflects the video topic. "
             "Rules: no punctuation marks of any kind; spaces between words are allowed; "
             f"You MUST output between {min_chars} and {max_chars} Chinese characters (spaces do not count). "
-            f"If a direct translation is shorter than {min_chars} characters, "
-            "add vivid descriptive words, expand the meaning, or rephrase to reach the minimum. "
+            f"If the result is shorter than {min_chars} characters, "
+            "add vivid descriptive words or expand the meaning to reach the minimum. "
             f"Hard limit: NEVER exceed {max_chars} characters. "
-            "Reply with ONLY the translated Chinese text, nothing else."
+            "Reply with ONLY the Chinese title, nothing else."
         )
+        user_parts: list[str] = []
+        if video_title.strip():
+            user_parts.append(f"Video title: {video_title.strip()}")
+        if video_description.strip():
+            desc = video_description.strip()[:400]
+            user_parts.append(f"Video description: {desc}")
+        if raw_text.strip():
+            user_parts.append(f"Thumbnail text (OCR): {raw_text.strip()}")
+        user_msg = "\n".join(user_parts) or raw_text
         messages = [
             {"role": "system", "content": system_msg},
-            {"role": "user", "content": raw_text},
+            {"role": "user", "content": user_msg},
         ]
         resp = self._ollama_chat_with_retry(
             self.model,
-            model=self.model_name,
+            model=model_name or self.model_name,
             messages=messages,
             options={"temperature": 0.3, "num_predict": max_chars * 4},
             think=False,
