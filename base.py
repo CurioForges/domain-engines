@@ -1,4 +1,5 @@
 import abc
+import gc
 import io
 import logging
 import os
@@ -614,6 +615,7 @@ class BaseModel(abc.ABC):
             self._release_resources()
             self._is_loaded = False
             self.model = None
+            gc.collect()
             try:
                 with open("/proc/sys/vm/drop_caches", "w") as _f:
                     _f.write("3")
