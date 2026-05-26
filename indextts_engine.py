@@ -55,7 +55,7 @@ class IndexTTSEngine(BaseModel):
         "max_mel_tokens": 1200,   # 默认 600 (~6–8s)，长句触顶后模型易复读；扩至 ~20s
     }
 
-    _NORMALIZER_MODEL = "wen3.5:4b"
+    _NORMALIZER_MODEL = "qwen3.5:4b"
 
     # tn.processor 给每个 Normalizer 创建的 logger 名称，推理时产生大量 INFO 噪声
     _WETEXT_LOGGER_NAMES = ("wetext-zh_normalizer", "wetext-en_normalizer")
@@ -292,25 +292,8 @@ class IndexTTSEngine(BaseModel):
     ) -> dict:
         if not isinstance(text, str) or not text.strip():
             raise ValueError("Text input cannot be empty")
-        if self._NORMALIZER_MODEL:
-            try:
-                with LLMBaseEngine(model=self._NORMALIZER_MODEL) as llm:
-                    llm._think_enabled = False
-                    result = llm.infer(
-                        [{"role": "system", "content": _NORMALIZER_SYSTEM},
-                         {"role": "user", "content": text}],
-                        temperature=0,
-                        num_predict=1024,
-                    )
-                    text = result.strip() if isinstance(result, str) else text
-            except Exception as _norm_exc:
-                logger.warning(
-                    "TTS 规范化失败，回退原文 err=%s", _norm_exc,
-                    layer="MODEL", component="IndexTTSEngine",
-                )
-                text = self._expand_acronyms(text)
-        else:
-            text = self._expand_acronyms(text)
+
+        text = self._expand_acronyms(text)
 
         ref_path = Path(reference_audio)
         if not ref_path.exists():
