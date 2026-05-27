@@ -193,7 +193,7 @@ class RifeEngine(BaseModel):
                 FfmpegTool.run([
                     "-i", str(local_in),
                     "-an",
-                    "-vf", f"setpts={local_pts}*PTS",
+                    "-vf", f"setpts={local_pts}*(PTS-STARTPTS)",
                     "-c:v", local_encoder, "-preset", "fast",
                     *self._encoder_quality_args(local_encoder),
                     str(local_out),
