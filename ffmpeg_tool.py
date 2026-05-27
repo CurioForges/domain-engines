@@ -674,7 +674,8 @@ class FfmpegTool:
         errors: list[BaseException | None] = [None, None]
         t_start = _time.perf_counter()
 
-        _codec = ["-c:v", "hevc_nvenc", "-preset", "p3", "-rc", "vbr", "-cq", "28", "-g", "60", "-tag:v", "hvc1"]
+        # -bf 0 禁用 B 帧，确保 DTS==PTS，避免 stream copy concat 后出现时间戳跳变
+        _codec = ["-c:v", "hevc_nvenc", "-preset", "p3", "-rc", "vbr", "-cq", "28", "-g", "60", "-bf", "0", "-tag:v", "hvc1"]
         # NVDEC 解码 → 帧留显存 → NVENC 编码，全程 GPU 直通，无 CPU 往返
         def _hwaccel(gpu_idx: int) -> list[str]:
             return ["-hwaccel", "cuda", "-hwaccel_device", str(gpu_idx), "-hwaccel_output_format", "cuda"]
