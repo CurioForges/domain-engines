@@ -11,6 +11,8 @@ from .rife_engine import RifeEngine
 from .speaker_engine import SpeakerEngine
 from .translation_engine import TranslationEngine
 from .whisperx_engine import WhisperXEngine
+from .whisper_engine import WhisperEngine
+from .whisper_context_engine import WhisperContextEngine
 
 __all__ = [
     "CoverEngine",
@@ -24,5 +26,7 @@ __all__ = [
     "RifeEngine",
     "SpeakerEngine",
     "TranslationEngine",
+    "WhisperContextEngine",
+    "WhisperEngine",
     "WhisperXEngine",
 ]

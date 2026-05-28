@@ -531,10 +531,14 @@ class WhisperXEngine(BaseModel):
         return scaled
 
     def _release_resources(self) -> None:
+        for entry in self._align_cache.values():
+            if entry is not None:
+                align_model, _ = entry
+                del align_model
+        self._align_cache.clear()
+
         if self.model is not None:
             del self.model
-
-        self._align_cache.clear()
 
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
