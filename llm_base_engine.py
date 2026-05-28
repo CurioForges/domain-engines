@@ -175,6 +175,42 @@ class LLMBaseEngine(BaseModel):
         for local_chunk in local_chunks:
             yield local_chunk.message.content or ""
 
+    def _unload_all_running(self, timeout: float = 30.0) -> None:
+        """卸载 Ollama 中所有正在运行的模型，轮询确认显存已释放。
+
+        用于在加载大模型（如 27b）前强制清空 VRAM，防止 OOM。
+        """
+        if self.model is None:
+            return
+        try:
+            running_models = [m.model for m in (self.model.ps().models or []) if m.model]
+        except Exception as exc:
+            logger.warning("_unload_all_running: ps() 失败 err=%s", exc,
+                           layer="ENGINE", component="LLMBaseEngine")
+            return
+
+        for model_name in running_models:
+            try:
+                self.model.generate(model=model_name, prompt="", keep_alive=0)
+                logger.info("_unload_all_running: 已发送卸载请求 model=%s", model_name,
+                            layer="ENGINE", component="LLMBaseEngine")
+            except Exception as exc:
+                logger.warning("_unload_all_running: 卸载请求失败 model=%s err=%s",
+                               model_name, exc, layer="ENGINE", component="LLMBaseEngine")
+
+        # 轮询直到所有模型从 running list 消失
+        _deadline = time.time() + timeout
+        while time.time() < _deadline:
+            try:
+                still_running = [m.model for m in (self.model.ps().models or []) if m.model]
+                if not still_running:
+                    break
+            except Exception:
+                break
+            time.sleep(0.5)
+
+        logger.info("_unload_all_running: 显存已清空", layer="ENGINE", component="LLMBaseEngine")
+
     def _release_resources(self) -> None:
         """释放资源：发送 keep_alive=0 请求让 Ollama 卸载模型，轮询确认显存已释放。
 

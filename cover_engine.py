@@ -253,7 +253,7 @@ class CoverEngine(LLMBaseEngine):
     """
 
     _MODEL_NAME = "gemma4:latest"
-    _TITLE_MODEL_NAME = "qwen3:8b"
+    _TITLE_MODEL_NAME = "qwen3.6:27b"
     _THINK = False
 
     def _infer_impl(  # type: ignore[override]
@@ -262,6 +262,7 @@ class CoverEngine(LLMBaseEngine):
         output: str | Path | None = None,
         video_title: str = "",
         video_description: str = "",
+        glossary: "dict[str, str] | None" = None,
     ) -> dict[str, Any]:
         """OCR 检测封面文字 → 翻译为中文标题 → LLM 选位置与配色 → 合成封面。
 
@@ -293,7 +294,7 @@ class CoverEngine(LLMBaseEngine):
         _fallback_out = Path(output) if output else img_path.with_stem(img_path.stem + "_cover")
 
         try:
-            return self._process_cover(img_path, output, video_title, video_description)
+            return self._process_cover(img_path, output, video_title, video_description, glossary)
         except Exception as exc:
             logger.warning(
                 "CoverEngine: 处理失败，回退原图 path=%s err=%s",
@@ -317,6 +318,7 @@ class CoverEngine(LLMBaseEngine):
         output: str | Path | None,
         video_title: str = "",
         video_description: str = "",
+        glossary: "dict[str, str] | None" = None,
     ) -> dict[str, Any]:
         with _PILImage.open(img_path) as _img:
             img_w, img_h = _img.size
@@ -401,20 +403,15 @@ class CoverEngine(LLMBaseEngine):
                     color_id, _COLORS[color_id]["label"],
                     layer="MODEL", component="CoverEngine")
 
-        # ── 阶段二：卸载 Vision 模型，切换到 qwen 生成标题 ──────────────────
-        try:
-            self.model.generate(model=self.model_name, prompt="", keep_alive=0)
-            logger.info("CoverEngine: 已卸载 vision 模型 model=%s", self.model_name,
-                        layer="MODEL", component="CoverEngine")
-        except Exception as _e:
-            logger.warning("CoverEngine: 卸载 vision 模型异常 err=%s", _e,
-                           layer="MODEL", component="CoverEngine")
+        # ── 阶段二：卸载所有 Ollama 模型，为 27b 标题模型腾出显存 ────────────
+        self._unload_all_running()
 
         title = ""
         if raw_text.strip() or video_title.strip():
             title = self._translate_condensed(
                 raw_text, max_title_chars, self._TITLE_MODEL_NAME,
                 video_title=video_title, video_description=video_description,
+                glossary=glossary,
             )
         logger.info("CoverEngine: 中文标题 chars=%d/%d title=%s",
                     len(title), max_title_chars, title,
@@ -603,9 +600,16 @@ class CoverEngine(LLMBaseEngine):
         model_name: str | None = None,
         video_title: str = "",
         video_description: str = "",
+        glossary: "dict[str, str] | None" = None,
     ) -> str:
         """将原始文字翻译为中文，无标点，不超过 max_chars 个汉字（空格不计入字数）。"""
         min_chars = max(max_chars - 3, max_chars * 3 // 4)
+        glossary_block = ""
+        if glossary:
+            pairs = "; ".join(f"{s} → {t}" for s, t in glossary.items())
+            glossary_block = (
+                f" Use the following term glossary for consistent translation: {pairs}."
+            )
         system_msg = (
             "You are a professional Chinese localization editor for short video thumbnails. "
             "Your task: write a punchy Chinese thumbnail title that accurately reflects the video topic. "
@@ -613,8 +617,9 @@ class CoverEngine(LLMBaseEngine):
             f"You MUST output between {min_chars} and {max_chars} Chinese characters (spaces do not count). "
             f"If the result is shorter than {min_chars} characters, "
             "add vivid descriptive words or expand the meaning to reach the minimum. "
-            f"Hard limit: NEVER exceed {max_chars} characters. "
-            "Reply with ONLY the Chinese title, nothing else."
+            f"Hard limit: NEVER exceed {max_chars} characters."
+            + glossary_block +
+            " Reply with ONLY the Chinese title, nothing else."
         )
         user_parts: list[str] = []
         if video_title.strip():
