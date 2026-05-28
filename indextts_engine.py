@@ -16,15 +16,6 @@ from .base import BaseModel
 from .llm_base_engine import LLMBaseEngine
 
 
-_NORMALIZER_SYSTEM = (
-    "你是 TTS 文本前处理工具。"
-    "将输入文本中所有独立的全大写英文字母缩写展开为逐字母形式（字母间加一个空格），"
-    "例如 NBA→N B A，AI→A I，GPT→G P T，CNN→C N N。"
-    "其他内容原样保留，不做任何修改。"
-    "只输出处理后的文本，不要解释。"
-)
-
-
 class IndexTTSEngine(BaseModel):
     """IndexTTS 2.0 声纹克隆引擎 - 中文语音合成（Bilibili）。
 

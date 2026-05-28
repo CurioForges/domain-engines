@@ -176,24 +176,39 @@ class LLMBaseEngine(BaseModel):
             yield local_chunk.message.content or ""
 
     def _release_resources(self) -> None:
-        """释放资源：发送 keep_alive=0 请求让 Ollama 服务端卸载模型显存。"""
+        """释放资源：发送 keep_alive=0 请求让 Ollama 卸载模型，轮询确认显存已释放。
+
+        generate(keep_alive=0) 只在 response 发出后异步卸载，Python 这边不等它完成。
+        用 ps() 轮询，确保后续 GPU 引擎（TTS 等）加载时显存真正可用。
+        """
         local_model = self.model_name
         if not local_model or self.model is None:
             return
 
         try:
             self.model.generate(model=local_model, prompt="", keep_alive=0)
-            logger.info(
-                "已卸载 Ollama 运行模型 model=%s",
-                local_model,
-                layer="ENGINE",
-                component="LLMBaseEngine",
-            )
         except Exception as exc:
             logger.warning(
                 "卸载 Ollama 运行模型异常 model=%s err=%s",
-                local_model,
-                exc,
-                layer="ENGINE",
-                component="LLMBaseEngine",
+                local_model, exc,
+                layer="ENGINE", component="LLMBaseEngine",
             )
+            return
+
+        # 轮询直到模型从 Ollama running list 消失（最多等 30s）
+        _deadline = time.time() + 30
+        while time.time() < _deadline:
+            try:
+                running = {m.model for m in (self.model.ps().models or []) if m.model}
+                # Ollama model 名称可能带 digest 后缀，做前缀匹配
+                if not any(r.startswith(local_model.split(":")[0]) for r in running):
+                    break
+            except Exception:
+                break
+            time.sleep(0.5)
+
+        logger.info(
+            "已卸载 Ollama 运行模型 model=%s",
+            local_model,
+            layer="ENGINE", component="LLMBaseEngine",
+        )

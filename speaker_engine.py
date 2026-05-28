@@ -100,22 +100,9 @@ class SpeakerEngine(BaseModel):
         min_speakers: Optional[int] = None,
         max_speakers: Optional[int] = None,
     ) -> dict:
-        """执行说话人分离推理。
+        from src.common.vad import get_speech_timestamps, speech_ratio
+        from src.common import logger as _log
 
-        按基类规则，必须保持无状态：
-        - 禁止修改 self.xxx 属性
-        - 仅使用局部变量存储中间结果
-        - 通过参数接收输入，通过 return 返回结果
-
-        Args:
-            input_data: 音频文件路径（str 或 Path）
-            num_speakers: 已知说话人数（可选）
-            min_speakers: 最少说话人数（可选）
-            max_speakers: 最多说话人数（可选）
-
-        Returns:
-            dict，包含 segments 列表，每项包含 start, end, speaker
-        """
         local_audio_path = Path(input_data)
         if not local_audio_path.exists():
             raise FileNotFoundError(f"Audio file not found: {local_audio_path}")
@@ -138,12 +125,34 @@ class SpeakerEngine(BaseModel):
                 "speaker": speaker,
             })
 
-        # 将短于阈值的 ghost segment 合并到时间上最近的主说话人段
         local_segments = self._merge_short_segments(local_segments)
+
+        # VAD 过滤：剔除语音占比 < 30% 的段（Demucs 分离不干净残留的背景乐/噪声）
+        vad_intervals = get_speech_timestamps(local_audio_path)
+        if vad_intervals:
+            filtered = [
+                s for s in local_segments
+                if speech_ratio(float(s["start"]), float(s["end"]), vad_intervals) >= 0.30
+            ]
+            if filtered:
+                removed = len(local_segments) - len(filtered)
+                if removed:
+                    _log.info(
+                        "VAD 过滤 %d/%d 非人声 diar 段",
+                        removed, len(local_segments),
+                        layer="ENGINE", component="SpeakerEngine",
+                    )
+                local_segments = filtered
+            else:
+                _log.warning(
+                    "VAD 过滤后无剩余段，保留原始 diar",
+                    layer="ENGINE", component="SpeakerEngine",
+                )
 
         return {
             "segments": local_segments,
             "num_speakers": len(set(s["speaker"] for s in local_segments)),
+            "vad_intervals": vad_intervals,
         }
 
     def _merge_short_segments(self, segments: list[dict]) -> list[dict]:
