@@ -568,12 +568,25 @@ class RifeEngine(BaseModel):
                 _ph = (((_h - 1) // 32) + 1) * 32
                 _pw = (((_w - 1) // 32) + 1) * 32
         _warmup_shape = (1, 6, _ph, _pw)
+        import torch._dynamo as _dynamo
         _seen: set[str] = set()
         for slot in self._worker_slots:
+            # 编译前检查：若已累积的帧编译数接近 cache_size_limit，先清空再编译，
+            # 避免不同 Engine 实例或多分辨率积累打满缓存触发告警；未满则保留已有编译图。
+            _limit = _dynamo.config.cache_size_limit
+            _current = _dynamo.utils.counters["frames"].get("ok", 0)
+            if _current >= max(1, _limit - 2):
+                logger.debug(
+                    "Dynamo cache 接近上限 (%d/%d)，清理后重编译",
+                    _current, _limit,
+                    layer="MODEL", component="RifeEngine",
+                )
+                _dynamo.reset()
             m = self._model_cls()
             m.load_state_dict(self._model_state_cpu)
             m.to(slot.device).half().eval()
-            m = torch.compile(m, mode="default")
+            # dynamic=True: 符号形状追踪，不同分辨率共用同一编译版本，减少 cache 占用
+            m = torch.compile(m, mode="default", dynamic=True)
             _dummy = torch.zeros(*_warmup_shape, device=slot.device, dtype=torch.float16)
             with torch.inference_mode():
                 m(_dummy, self._SCALE_LIST)
