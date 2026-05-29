@@ -456,8 +456,12 @@ class FfmpegTool:
                 "-hwaccel", "cuda", "-hwaccel_output_format", "cuda",
                 "-i", str(inp),
                 "-c:v", "hevc_nvenc", "-preset", "p3", "-rc", "vbr", "-cq", "28",
-                "-g", "60", "-tag:v", "hvc1",
-                "-c:a", "copy", "-map_metadata", "0", str(output_path),
+                # -bf 0: 禁用 B 帧，消除负 DTS → edit list，与双卡路径行为一致；
+                # +faststart: moov atom 前置，避免上传平台转码服务丢弃片头。
+                "-g", "60", "-bf", "0", "-tag:v", "hvc1",
+                "-c:a", "copy", "-map_metadata", "0",
+                "-movflags", "+faststart",
+                str(output_path),
             ]
         )
 
@@ -728,7 +732,10 @@ class FfmpegTool:
         try:
             FfmpegTool.run([
                 "-f", "concat", "-safe", "0", "-i", str(concat_txt.resolve()),
-                "-c:v", "copy", "-c:a", "copy", str(output_path.resolve()),
+                "-c:v", "copy", "-c:a", "copy",
+                # moov atom 前置，确保平台转码服务读文件头时能定位到完整时间轴
+                "-movflags", "+faststart",
+                str(output_path.resolve()),
             ], show_progress=False)
         finally:
             concat_txt.unlink(missing_ok=True)
