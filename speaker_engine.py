@@ -156,24 +156,7 @@ class SpeakerEngine(BaseModel):
         }
 
     def _merge_short_segments(self, segments: list[dict]) -> list[dict]:
-        """将过短的 ghost segment 归入时间上最近的长段说话人。"""
-        if not segments:
-            return segments
-        threshold = self._MIN_SEGMENT_SEC
-        # 找出所有长段，构成"锚点"说话人集合
-        long_segs = [s for s in segments if s["end"] - s["start"] >= threshold]
-        if not long_segs:
-            return segments  # 全部都是短段，不做合并
-        result = []
-        for seg in segments:
-            if seg["end"] - seg["start"] >= threshold:
-                result.append(seg)
-                continue
-            # ghost segment：找时间上最近的长段中点
-            seg_mid = (seg["start"] + seg["end"]) / 2.0
-            nearest = min(long_segs, key=lambda s: abs((s["start"] + s["end"]) / 2.0 - seg_mid))
-            result.append({**seg, "speaker": nearest["speaker"]})
-        return result
+        return segments
 
     def _release_resources(self) -> None:
         """释放 Pyannote 模型资源。

@@ -9,7 +9,7 @@ from demucs.apply import apply_model
 # 全局锁：防止多 job 并发时各自借用对方的卡，导致 4 份模型同时在显存
 _DUAL_GPU_LOCK = threading.Lock()
 
-class DemucsEngine(BaseModel):
+class DemucsEngine(BaseModel[dict[str, str]]):
     """Demucs 模型引擎 - 音频源分离。
 
     完全由引擎控制：

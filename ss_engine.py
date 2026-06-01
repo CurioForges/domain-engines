@@ -1,0 +1,104 @@
+"""语音分离引擎（Speech Separation）。
+
+使用 ClearerVoice-Studio 的 MossFormer2_SS_16K 模型将混合人声盲分离为 2 条独立音轨。
+模型训练于 WSJ0-2mix，固定输出 2 轨，不依赖任何说话人参考音频。
+
+分离结果不携带说话人身份信息，调用方需通过 Pyannote diarization 段落做能量匹配
+来确定哪条轨道对应哪个说话人（见 S02 的 _assign_speakers）。
+
+首次运行时模型权重自动从 HuggingFace 下载（约 400MB）。
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Optional
+
+import torch
+
+from src.common import logger
+from .base import BaseModel
+
+
+class SpeechSeparationEngine(BaseModel):
+    """MossFormer2_SS_16K 语音分离引擎，固定输出 2 条说话人音轨。"""
+
+    _MODEL_NAME  = "MossFormer2_SS_16K"
+    _SAMPLE_RATE = 16000
+
+    def __init__(self, device_id: Optional[int] = None) -> None:
+        super().__init__()
+        self.model_name = self._MODEL_NAME
+        if device_id is not None:
+            self.device = f"cuda:{device_id}" if device_id >= 0 else "cpu"
+
+    # ── 加载 ──────────────────────────────────────────────────────────────────
+
+    def _load_impl(self, device_id: Optional[str] = None) -> None:
+        from clearvoice import ClearVoice  # type: ignore
+
+        self.model = ClearVoice(
+            task="speech_separation",
+            model_names=[self._MODEL_NAME],
+        )
+        self._model_source     = f"clearvoice/{self._MODEL_NAME}"
+        self._model_cache_path = str(Path("checkpoints/hf_cache").resolve())
+
+    # ── 推理 ──────────────────────────────────────────────────────────────────
+
+    def _infer_impl(
+        self,
+        mixture: Path,
+        output_dir: Path,
+        **_kwargs,
+    ) -> dict:
+        """将混合人声分离为 2 条独立音轨。
+
+        Args:
+            mixture:    混合人声 wav 路径
+            output_dir: 输出目录根（clearvoice 实际写入 output_dir/MossFormer2_SS_16K/）
+
+        Returns:
+            {"tracks": [Path, Path], "sample_rate": int}
+        """
+        mixture    = Path(mixture)
+        output_dir = Path(output_dir)
+        output_dir.mkdir(parents=True, exist_ok=True)
+
+        if not mixture.exists():
+            raise FileNotFoundError(f"SS: 混合音频不存在 {mixture}")
+
+        self._infer_progress_hint = "MossFormer2 分离"
+        # online_write=True：让 clearvoice 自己写文件，避免 soundfile 格式识别问题
+        # 输出路径：output_dir/MossFormer2_SS_16K/{stem}_s1.wav, {stem}_s2.wav
+        self.model(
+            input_path=str(mixture),
+            online_write=True,
+            output_path=str(output_dir),
+        )
+
+        sub_dir = output_dir / self._MODEL_NAME
+        stem = mixture.stem
+        track_paths: list[Path] = []
+        for spk_idx in range(1, 3):   # clearvoice 命名：_s1, _s2
+            p = sub_dir / f"{stem}_s{spk_idx}.wav"
+            if not p.exists():
+                raise FileNotFoundError(f"SS: 分离输出不存在 {p}")
+            track_paths.append(p)
+            logger.info(
+                "SS 轨道 s%d: %s", spk_idx, p.name,
+                layer="ENGINE", component="SpeechSeparationEngine",
+            )
+
+        return {"tracks": track_paths, "sample_rate": self._SAMPLE_RATE}
+
+    # ── 上下文 ────────────────────────────────────────────────────────────────
+
+    def _get_inference_context(self):
+        return torch.no_grad()
+
+    def _release_resources(self) -> None:
+        if self.model is not None:
+            del self.model
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()

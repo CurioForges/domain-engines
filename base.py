@@ -12,7 +12,9 @@ from contextlib import nullcontext
 from enum import Enum
 from functools import wraps
 from pathlib import Path
-from typing import Any, Callable, Iterator, Optional, Self
+from typing import Any, Callable, Generic, Iterator, Optional, Self, TypeVar
+
+_R = TypeVar("_R")
 
 from src.common import logger
 from src.common.logger import finalize_console_refresh_line
@@ -43,7 +45,7 @@ class _ThreadLocalStdout(io.RawIOBase):
     def __init__(self, real_stdout: Any) -> None:
         self._real = real_stdout
 
-    def write(self, data: str) -> int:
+    def write(self, data: str | bytes) -> int:  # type: ignore[override]
         if isinstance(data, str):
             for _pat in _GLOBAL_SUPPRESS_SUBSTRINGS:
                 if _pat in data:
@@ -124,7 +126,10 @@ class DeviceType(Enum):
         return self.value
 
 
-def timed_infer_call(run_impl: Callable[..., Any]) -> Callable[..., Any]:
+_F = TypeVar("_F", bound=Callable[..., Any])
+
+
+def timed_infer_call(run_impl: _F) -> _F:
     """包装一次 infer：单行刷新已运行秒数（统一走 logger 刷新行机制）。"""
 
     @wraps(run_impl)
@@ -216,7 +221,7 @@ def timed_infer_call(run_impl: Callable[..., Any]) -> Callable[..., Any]:
             )
             finalize_console_refresh_line(slot=local_slot)
 
-    return wrapper
+    return wrapper  # type: ignore[return-value]
 
 
 def timed_load_call(run_impl: Callable[..., Any]) -> Callable[..., Any]:
@@ -339,7 +344,7 @@ def _summarize_infer_result(result: Any) -> str:
         return f"result_summary_error={exc}"
 
 
-class BaseModel(abc.ABC):
+class BaseModel(Generic[_R], abc.ABC):
     """所有模型的基类，定义统一接口、生命周期管理与并发调用方式。
     【子类实现规则】（必须严格遵守以保证并发安全）
     1. 加载期 (_load_impl)：
@@ -634,7 +639,7 @@ class BaseModel(abc.ABC):
         """
         return nullcontext()
     @timed_infer_call
-    def infer(self, *args, suppress_logs: bool = True, **kwargs) -> Any:
+    def infer(self, *args, suppress_logs: bool = True, **kwargs) -> _R:
         """统一推理入口。自动应用子类提供的推理上下文。"""
         if suppress_logs and _THREAD_LOCAL_STDOUT is not None:
             _ThreadLocalStdout.suppress()
@@ -652,7 +657,7 @@ class BaseModel(abc.ABC):
                 return self._infer_impl(*args, **kwargs)
     
     @abc.abstractmethod
-    def _infer_impl(self, *args, **kwargs) -> Any:
+    def _infer_impl(self, *args, **kwargs) -> _R:
         """具体的推理逻辑，子类必须实现。
         【强制】保持无状态，禁止修改 self 属性，仅使用局部变量。
         """
