@@ -173,6 +173,86 @@ class IndexTTSEngine(BaseModel):
 
         torchaudio.save(str(path), audio[:, :keep], sr)
 
+    def _trim_trailing_noise(
+        self,
+        path: Path,
+        zcr_thresh: float = 0.55,
+        jag_thresh: float = 1.10,
+        sil_rel: float = 0.06,
+        frame_ms: float = 20.0,
+        max_run_s: float = 0.40,
+    ) -> None:
+        """裁掉 BigVGAN 声码器在话尾概率性"幻觉"出的高频噪声爆发。
+
+        噪声爆发是「最后一段非静音 run」、前隔静音谷（语音→静音→噪声），
+        且该 run 是近 Nyquist 满幅锯齿。两个自校准/无量纲判据（与音量无关，泛化稳）：
+          - 过零率 ZCR：噪声 0.607-0.651，正常语音 ≤ 0.580（咝音再尖也 < 0.6）
+          - 锯齿度 jag = mean(|Δ|)/RMS：噪声 ≥ 1.25，正常语音 ≤ 0.88
+            （分子分母同步缩放→不依赖响度，安静的噪声尾也能抓到）
+        双门(ZCR>zcr_thresh 且 jag>jag_thresh)区分。在静音谷处切断：
+        零语音损失、零交叉无咔哒。无尾部噪声时直接返回。
+        """
+        import numpy as np
+
+        audio, sr = torchaudio.load(str(path))
+        mono = audio.float().mean(dim=0).numpy()
+        n = mono.shape[0]
+        fl = max(1, int(sr * frame_ms / 1000.0))
+        nf = n // fl
+        if nf < 3:
+            return
+
+        frames = mono[: nf * fl].reshape(nf, fl)
+        rms = np.sqrt((frames ** 2).mean(axis=1))
+
+        ref = float(rms.max())
+        if ref <= 0:
+            return
+        sil = max(0.012, ref * sil_rel)
+
+        silent = rms < sil
+        nonsil = np.where(~silent)[0]
+        if len(nonsil) == 0:
+            return
+        last = int(nonsil[-1])
+
+        # 末段非静音 run [r_start, last]，必须前隔静音谷
+        r_start = last
+        while r_start - 1 >= 0 and not silent[r_start - 1]:
+            r_start -= 1
+        if r_start == 0:
+            return
+
+        run = mono[r_start * fl : (last + 1) * fl]
+        if run.shape[0] < 4:
+            return
+        run_rms = float(np.sqrt((run ** 2).mean()))
+        if run_rms <= 0:
+            return
+        run_jag = float(np.abs(np.diff(run)).mean() / run_rms)   # 自校准锯齿度
+        run_zcr = float((np.abs(np.diff(np.sign(run))) > 0).mean())
+        run_dur = run.shape[0] / sr
+        # 双门 + 时长上限（噪声爆发短，正常尾词长则放过）
+        if run_zcr < zcr_thresh or run_jag < jag_thresh or run_dur > max_run_s:
+            return
+
+        keep = max(fl, min(r_start * fl, n))
+        if keep >= n:
+            return
+
+        out = audio[:, :keep].clone()
+        # 末 5ms 淡出，杜绝切口残留咔哒
+        fade = min(int(sr * 0.005), keep // 2)
+        if fade > 0:
+            ramp = torch.linspace(1.0, 0.0, fade, dtype=out.dtype)
+            out[:, -fade:] *= ramp
+
+        torchaudio.save(str(path), out, sr)
+        logger.info(
+            "TTS 段尾噪声裁剪：%.2fs → %.2fs（切于静音谷 %.2fs）",
+            n / sr, keep / sr, r_start * fl / sr, layer="ENGINE",
+        )
+
     @staticmethod
     def _detect_elongation(audio: "np.ndarray", sr: int) -> float:
         """检测音频中拉长音（TTS 模型卡住复现同一梅尔帧）的帧占比。
@@ -319,10 +399,9 @@ class IndexTTSEngine(BaseModel):
 
         self._infer_progress_hint = "修整静音"
         self._trim_trailing_silence(output_path)
+        self._trim_trailing_noise(output_path)
         self._infer_progress_hint = "语速校正"
         self._correct_speech_rate(output_path, text)
-        self._infer_progress_hint = "谐波增强"
-        self._apply_harmonic_exciter(output_path)
 
         audio_data, sr = sf.read(str(output_path))
         has_breath = len(audio_data) / sr >= 1.5
@@ -357,35 +436,6 @@ class IndexTTSEngine(BaseModel):
             "afade=t=in:st=0:d=0.008,afade=t=out:st=0.050:d=0.015[b];"
             "[b][1:a]concat=n=2:v=0:a=1[out]",
             "-map", "[out]", "-acodec", "pcm_s16le", str(tmp),
-        ], capture_output=True)
-        if r.returncode != 0:
-            tmp.unlink(missing_ok=True)
-            return
-        shutil.move(str(tmp), str(path))
-
-    @staticmethod
-    def _apply_harmonic_exciter(path: Path) -> None:
-        """为 TTS 音频添加高频谐波泛音，模拟模拟录音链路的轻微谐波失真。
-
-        freq/ceil 动态适配文件采样率：ceil 取奈奎斯特的 85%，确保 IIR 滤波器
-        工作点始终在奈奎斯特频率以下，避免滤波器失稳产生 NaN 传播。
-        """
-        import subprocess
-        import shutil
-
-        sr = sf.info(str(path)).samplerate
-        nyquist = sr // 2
-        ceil_hz = int(nyquist * 0.85)          # 奈奎斯特 85%，预留滤波器裕量
-        freq_hz = min(7000, int(ceil_hz * 0.80))  # 至少比 ceil 低 20%
-        tmp = path.with_suffix(".exciter.wav")
-        af = (
-            f"aexciter=level_in=1:level_out=1:amount=6:drive=8"
-            f":blend=0:freq={freq_hz}:ceil={ceil_hz}"
-        )
-        r = subprocess.run([
-            "ffmpeg", "-y", "-i", str(path),
-            "-af", af,
-            "-ar", str(sr), "-acodec", "pcm_s16le", str(tmp),
         ], capture_output=True)
         if r.returncode != 0:
             tmp.unlink(missing_ok=True)
