@@ -54,6 +54,28 @@ class FfmpegTools:
         return float(m.group(1)) if m else -30.0
 
     @staticmethod
+    def measure_loudness_lufs(path: Union[str, Path]) -> float:
+        """测量音频的 EBU R128 积分响度（LUFS，带静音门控）。失败/全静音时返回 -70.0。
+
+        用 loudnorm 的 print_format=json 单遍测量，比 RMS 更贴近人耳感知，
+        且自动门控掉静音段，适合人声轨（含大量停顿）与配音总线的对齐比较。
+        """
+        result = FfmpegTool.run(
+            ["-i", str(path), "-af", "loudnorm=print_format=json", "-f", "null", "-"],
+            show_progress=False,
+        )
+        merged = result["stdout"] + result["stderr"]
+        m = re.search(r'"input_i"\s*:\s*"?(-?[\d.]+|-?inf)"?', merged)
+        if not m:
+            return -70.0
+        val = m.group(1)
+        try:
+            f = float(val)
+        except ValueError:
+            return -70.0
+        return f if f > -70.0 else -70.0
+
+    @staticmethod
     def detect_silence(path: Union[str, Path]) -> list[tuple[float, float]]:
         """检测音频中的静音区间，返回 [(start, end), ...] 列表。
 
