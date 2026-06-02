@@ -83,6 +83,10 @@ class WhisperEngine(BaseModel):
                 "end":   round(float(seg["end"]),   3),
                 "text":  seg["text"].strip(),
                 "words": words,
+                # 置信度指标（供下游判定识别可信度，如次片段糊音过滤）
+                "avg_logprob":       float(seg.get("avg_logprob", 0.0)),
+                "no_speech_prob":    float(seg.get("no_speech_prob", 0.0)),
+                "compression_ratio": float(seg.get("compression_ratio", 0.0)),
             })
 
         logger.info(

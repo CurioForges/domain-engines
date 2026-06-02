@@ -8,6 +8,7 @@ from .ffmpeg_tool import FfmpegTool
 from .ffmpeg_tools import FfmpegTools
 from .glossary_engine import GlossaryEngine
 from .llm_general_engine import LLMGeneralEngine
+from .overlap_detection_engine import OverlapDetectionEngine
 from .rife_engine import RifeEngine
 from .speaker_engine import SpeakerEngine
 from .ss_engine import SpeechSeparationEngine
@@ -24,6 +25,7 @@ __all__ = [
     "FfmpegTools",
     "GlossaryEngine",
     "LLMGeneralEngine",
+    "OverlapDetectionEngine",
     "RifeEngine",
     "SpeakerEngine",
     "SpeechSeparationEngine",
