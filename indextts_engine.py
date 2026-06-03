@@ -13,7 +13,6 @@ import torchaudio
 from src.common import logger
 
 from .base import BaseModel
-from .llm_base_engine import LLMBaseEngine
 
 
 class IndexTTSEngine(BaseModel):
