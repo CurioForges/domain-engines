@@ -1,0 +1,410 @@
+"""高层媒体操作工具集。
+
+封装主管线中所有独立的 ffmpeg 操作，全部为静态方法，无实例状态。
+底层统一调用 FfmpegTool.run()；此类只负责命令构建和输出解析。
+
+与 FfmpegTool 的分工：
+  FfmpegTool  — 进程管理、GPU 选择、重试、进度刷新（低层）
+  FfmpegTools — 具名媒体操作，带语义参数和返回值（高层）
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import tempfile
+from pathlib import Path
+from typing import Union
+
+from src.engines.ffmpeg_tool import FfmpegTool
+
+
+class FfmpegTools:
+
+    _SILENCE_NOISE_DB: float = -25.0   # silencedetect 噪声门限
+    _SILENCE_MIN_DUR: float  = 1.5     # 最短静音时长（秒）
+
+    # ── 音频提取 ──────────────────────────────────────────────────────────
+
+    @staticmethod
+    def extract_audio(
+        video_path: Union[str, Path],
+        output_path: Union[str, Path],
+    ) -> dict:
+        """从视频中提取 PCM 音频（stereo 44100 Hz pcm_s16le）。"""
+        return FfmpegTool.run([
+            "-i", str(video_path),
+            "-vn", "-acodec", "pcm_s16le", "-ar", "44100", "-ac", "2",
+            str(output_path),
+        ])
+
+    # ── 音频分析 ──────────────────────────────────────────────────────────
+
+    @staticmethod
+    def measure_volume(path: Union[str, Path]) -> float:
+        """测量音频文件的平均 RMS 电平（dBFS）。失败时返回 -30.0。"""
+        result = FfmpegTool.run(
+            ["-i", str(path), "-af", "volumedetect", "-f", "null", "-"],
+            show_progress=False,
+        )
+        m = re.search(
+            r"mean_volume:\s*([-\d.]+)\s*dB",
+            result["stdout"] + result["stderr"],
+        )
+        return float(m.group(1)) if m else -30.0
+
+    @staticmethod
+    def measure_loudness_lufs(path: Union[str, Path]) -> float:
+        """测量音频的 EBU R128 积分响度（LUFS，带静音门控）。失败/全静音时返回 -70.0。
+
+        用 loudnorm 的 print_format=json 单遍测量，比 RMS 更贴近人耳感知，
+        且自动门控掉静音段，适合人声轨（含大量停顿）与配音总线的对齐比较。
+        """
+        result = FfmpegTool.run(
+            ["-i", str(path), "-af", "loudnorm=print_format=json", "-f", "null", "-"],
+            show_progress=False,
+        )
+        merged = result["stdout"] + result["stderr"]
+        m = re.search(r'"input_i"\s*:\s*"?(-?[\d.]+|-?inf)"?', merged)
+        if not m:
+            return -70.0
+        val = m.group(1)
+        try:
+            f = float(val)
+        except ValueError:
+            return -70.0
+        return f if f > -70.0 else -70.0
+
+    @staticmethod
+    def detect_silence(path: Union[str, Path]) -> list[tuple[float, float]]:
+        """检测音频中的静音区间，返回 [(start, end), ...] 列表。
+
+        若最后一段静音延伸到文件末尾（无对应 silence_end），
+        自动用文件总时长补全区间。
+        """
+        total_dur = FfmpegTool.get_duration(path, strict=True)
+        result = FfmpegTool.run(
+            [
+                "-i", str(path),
+                "-af", (
+                    f"silencedetect=noise={FfmpegTools._SILENCE_NOISE_DB:.0f}dB"
+                    f":d={FfmpegTools._SILENCE_MIN_DUR}"
+                ),
+                "-f", "null", "-",
+            ],
+            show_progress=False,
+        )
+        merged = result["stdout"] + result["stderr"]
+        starts = [float(m) for m in re.findall(r"silence_start:\s*([\d.eE+\-]+)", merged)]
+        ends   = [float(m) for m in re.findall(r"silence_end:\s*([\d.eE+\-]+)",   merged)]
+        silences = list(zip(starts, ends))
+        if len(starts) > len(ends):
+            silences.append((starts[-1], total_dur))
+        return silences
+
+    # ── 音频混合 ──────────────────────────────────────────────────────────
+
+    @staticmethod
+    def mix_stems(
+        stem_paths: list[Path],
+        output_path: Union[str, Path],
+    ) -> dict:
+        """将多个音频 stem（drums/bass/other）混合为单声道背景轨（pcm_s16le）。"""
+        inputs: list[str] = []
+        for p in stem_paths:
+            inputs += ["-i", str(p)]
+        n = len(stem_paths)
+        labels = "".join(f"[{i}:a]" for i in range(n))
+        return FfmpegTool.run([
+            *inputs,
+            "-filter_complex",
+            f"{labels}amix=inputs={n}:normalize=0[mix];"
+            "[mix]alimiter=level_in=1:level_out=1:limit=0.95:attack=5:release=50[out]",
+            "-map", "[out]",
+            "-acodec", "pcm_s16le",
+            str(output_path),
+        ])
+
+    @staticmethod
+    def mix_audio(
+        inputs: list[Path],
+        filter_complex: str,
+        output_path: Union[str, Path],
+    ) -> dict:
+        """按预构建的 filter_complex 混合多路音频（BGM + TTS）。
+
+        filter_complex 可能超过命令行长度上限，改用 -filter_complex_script 写临时文件传入。
+        """
+        input_args: list[str] = []
+        for p in inputs:
+            input_args += ["-i", str(p)]
+        fd, script_path = tempfile.mkstemp(suffix=".txt", prefix="gcp_fc_")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(filter_complex)
+            return FfmpegTool.run([
+                *input_args,
+                "-filter_complex_script", script_path,
+                "-map", "[out]",
+                "-acodec", "pcm_s16le",
+                str(output_path),
+            ])
+        finally:
+            try:
+                os.unlink(script_path)
+            except OSError:
+                pass
+
+    @staticmethod
+    def concat_audio_segments(
+        chunks: list[Path],
+        output_path: Union[str, Path],
+    ) -> dict:
+        """将多个音频片段拼接为一条完整音轨（pcm_s16le）。段间插入静音避免拼接缝突变。"""
+        inputs: list[str] = []
+        for c in chunks:
+            inputs += ["-i", str(c)]
+        n = len(chunks)
+        labels  = "".join(f"[{i}:a]" for i in range(n))
+        concat  = f"{labels}concat=n={n}:v=0:a=1[out]"
+        return FfmpegTool.run([
+            *inputs,
+            "-filter_complex", concat,
+            "-map", "[out]",
+            "-acodec", "pcm_s16le",
+            str(output_path),
+        ])
+
+    # ── 音频格式转换 ──────────────────────────────────────────────────────
+
+    @staticmethod
+    def convert_audio(
+        input_path: Union[str, Path],
+        output_path: Union[str, Path],
+    ) -> dict:
+        """将任意音频转为管线标准格式（pcm_s16le）。"""
+        return FfmpegTool.run([
+            "-i", str(input_path),
+            "-acodec", "pcm_s16le",
+            str(output_path),
+        ])
+
+    # ── 说话人参考片段 ─────────────────────────────────────────────────────
+
+    @staticmethod
+    def extract_audio_segment(
+        source: Union[str, Path],
+        output: Union[str, Path],
+        span: tuple[float, float],
+        *,
+        trim_silence: bool = False,
+        denoise: bool = False,
+    ) -> dict:
+        """从音频中截取 span=(start, end) 区间，可选静音裁剪和去噪（pcm_s16le 输出）。"""
+        start, end = span
+        af_parts: list[str] = []
+        if trim_silence:
+            af_parts.append("silenceremove=start_periods=1:start_threshold=-60dB")
+        if denoise:
+            af_parts.append("anlmdn=s=7:p=0.002:r=0.002:m=15")
+        cmd: list[str] = ["-i", str(source), "-ss", str(start), "-to", str(end)]
+        if af_parts:
+            cmd += ["-af", ",".join(af_parts)]
+        cmd += ["-acodec", "pcm_s16le", str(output)]
+        return FfmpegTool.run(cmd)
+
+    # ── 视频片段操作 ──────────────────────────────────────────────────────
+
+    @staticmethod
+    def extract_video_slice(
+        source: Union[str, Path],
+        output: Union[str, Path],
+        span: tuple[float, float],
+        *,
+        reencode: bool = False,
+    ) -> None:
+        """截取视频片段 span=(start, end)，仅视频流（无音轨）。
+
+        reencode=False: stream copy（快，保留原编码）
+        reencode=True:  h264_nvenc 重编码（用于需要帧精确对齐的场景）
+        """
+        output = Path(output)
+        output.parent.mkdir(parents=True, exist_ok=True)
+        start = max(0.0, span[0])
+        end   = max(start, span[1])
+        duration = end - start
+        if duration <= 0:
+            raise ValueError(f"extract_video_slice: 无效区间 start={start} end={end}")
+        if reencode:
+            FfmpegTool.run([
+                "-hwaccel", "cuda",
+                "-ss", str(start),
+                "-i", str(source),
+                "-t", str(duration),
+                "-an",
+                "-vf", "setpts=PTS-STARTPTS",
+                "-c:v", "h264_nvenc", "-preset", "fast", "-rc", "vbr", "-cq", "18",
+                str(output),
+            ])
+        else:
+            FfmpegTool.run([
+                "-ss", str(start),
+                "-i", str(source),
+                "-t", str(duration),
+                "-an", "-c:v", "copy",
+                str(output),
+            ])
+
+    @staticmethod
+    def extract_video_speed_segment(
+        source: Union[str, Path],
+        output: Union[str, Path],
+        span: tuple[float, float],
+        speed: float,
+    ) -> dict:
+        """截取视频片段并精确调速（setpts 变换 + h264_nvenc 重编码，无音轨）。
+
+        speed > 1: 加速（输出变短）；speed < 1: 减速（输出变长）。
+        输出时长 = (orig_end - orig_start) / speed。
+        """
+        output = Path(output)
+        output.parent.mkdir(parents=True, exist_ok=True)
+        start = max(0.0, span[0])
+        end   = max(start, span[1])
+        duration = end - start
+        if duration <= 0:
+            raise ValueError(f"extract_video_speed_segment: 无效区间 start={start} end={end}")
+        pts_factor = f"{1.0 / speed:.8f}"
+        return FfmpegTool.run([
+            "-hwaccel", "cuda",
+            "-ss", str(start),
+            "-i", str(source),
+            "-t", str(duration),
+            "-an",
+            "-vf", f"setpts={pts_factor}*(PTS-STARTPTS)",
+            "-c:v", "h264_nvenc", "-preset", "fast", "-rc", "vbr", "-cq", "18",
+            str(output),
+        ])
+
+    @staticmethod
+    def concat_videos(
+        concat_list_path: Union[str, Path],
+        output_path: Union[str, Path],
+    ) -> dict:
+        """通过 concat demuxer 无损拼接视频片段列表（stream copy）。"""
+        return FfmpegTool.run([
+            "-fflags", "+genpts",
+            "-f", "concat", "-safe", "0",
+            "-i", str(concat_list_path),
+            "-c:v", "copy",
+            str(output_path),
+        ])
+
+    @staticmethod
+    def mux_video_audio(
+        video_path: Union[str, Path],
+        audio_path: Union[str, Path],
+        output_path: Union[str, Path],
+    ) -> dict:
+        """将视频轨与音频轨合流（视频 stream copy，音频编码为 AAC 192k）。
+
+        音频末尾用 apad 补静音至视频时长，避免 -shortest 截掉片尾。
+        """
+        return FfmpegTool.run([
+            "-i", str(video_path),
+            "-i", str(audio_path),
+            "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
+            "-map", "0:v:0", "-map", "1:a:0",
+            "-af", "apad",
+            "-shortest",
+            "-movflags", "+faststart",
+            str(output_path),
+        ])
+
+    @staticmethod
+    def stream_copy(
+        input_path: Union[str, Path],
+        output_path: Union[str, Path],
+    ) -> dict:
+        """直通复制，不重新编码（用于容器重封装或快速复制）。"""
+        return FfmpegTool.run([
+            "-y", "-i", str(input_path),
+            "-c", "copy",
+            str(output_path),
+        ])
+
+    # ── TTS 时长对齐 ─────────────────────────────────────────────────────
+
+    @staticmethod
+    def fit_audio_duration(
+        input_path: Union[str, Path],
+        output_path: Union[str, Path],
+        target_duration: float,
+    ) -> dict:
+        """将音频精确拉伸/压缩至目标时长（采样点级精确）。
+
+        使用 rubberband 做高质量变速（保音高、保瞬态），适合人声和音乐。
+        变速后追加 apad + atrim 将输出钳制到精确的 target_samples 个采样点。
+        """
+        import soundfile as sf
+
+        info = sf.info(str(input_path))
+        src_samples: int    = info.frames
+        sr: int             = info.samplerate
+        target_samples: int = round(target_duration * sr)
+
+        if target_samples <= 0:
+            raise ValueError(f"fit_audio_duration: target_duration={target_duration} 无效")
+        if src_samples <= 0:
+            raise ValueError(f"fit_audio_duration: 输入文件为空 {input_path}")
+
+        ratio = src_samples / target_samples
+        # rubberband tempo 范围 [0.01, 100]，超出则说明输入/目标时长比例极端，提前报错
+        if not (0.01 <= ratio <= 100.0):
+            raise ValueError(
+                f"fit_audio_duration: tempo={ratio:.6f} 超出 rubberband 范围 "
+                f"src={src_samples} target={target_samples} input={input_path}"
+            )
+        af = (
+            f"rubberband=tempo={ratio:.8f}:pitch=1.0"
+            f":transients=crisp:detector=compound:phase=independent"
+            f":window=standard:channels=apart"
+            f",apad=whole_len={target_samples}"
+            f",atrim=end_sample={target_samples}"
+        )
+
+        return FfmpegTool.run([
+            "-i", str(input_path),
+            "-af", af,
+            "-acodec", "pcm_s16le",
+            str(output_path),
+        ])
+
+    # ── 图像/封面 ──────────────────────────────────────────────────────────
+
+    @staticmethod
+    def convert_image(
+        input_path: Union[str, Path],
+        output_path: Union[str, Path],
+    ) -> dict:
+        """将任意格式图片（webp/avif 等）转为标准 JPEG。"""
+        return FfmpegTool.run([
+            "-y", "-i", str(input_path),
+            "-frames:v", "1", "-q:v", "2",
+            str(output_path),
+        ])
+
+    @staticmethod
+    def screenshot(
+        video_path: Union[str, Path],
+        output_path: Union[str, Path],
+        *,
+        seek: float = 0.0,
+    ) -> dict:
+        """从视频中截取单帧图像（JPEG，quality=2）。"""
+        return FfmpegTool.run([
+            "-ss", f"{seek:.3f}",
+            "-i", str(video_path),
+            "-frames:v", "1", "-q:v", "2",
+            str(output_path),
+        ])
