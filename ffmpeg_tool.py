@@ -432,6 +432,7 @@ class FfmpegTool:
     def compress(
         input_path: Union[str, Path],
         output_path: Union[str, Path],
+        gpu_id: Optional[int] = None,
     ) -> dict:
         """GPU 重压缩：NVDEC 解码 → hevc_nvenc 编码，全程显存直通，无 CPU 回退。
 
@@ -440,6 +441,8 @@ class FfmpegTool:
         Args:
             input_path:  源视频路径
             output_path: 压缩输出路径
+            gpu_id:      固定到指定 GPU 单卡编码（不切分）。None 时：多卡自动对半双卡并行，
+                         单卡走默认 GPU。两版视频并发压缩时各占一卡，传入 0/1 避免争抢。
         """
         inp = Path(input_path)
         if not inp.exists():
@@ -448,17 +451,20 @@ class FfmpegTool:
         if not FfmpegTool()._check_gpu_available():
             raise RuntimeError("hevc_nvenc 不可用，无法执行 GPU 压缩")
 
-        # NVDEC 解码 → 帧留显存 → hevc_nvenc 编码，全程 GPU 直通
-        if FfmpegTool._get_nvenc_gpu_count() >= 2:
+        # 未指定 GPU 且有多卡 → 对半切分双卡并行（单文件最快）
+        if gpu_id is None and FfmpegTool._get_nvenc_gpu_count() >= 2:
             return FfmpegTool._compress_dual_gpu(inp, Path(output_path))
+
+        # 单卡编码：gpu_id 指定则固定到该卡，否则默认 0
+        idx = gpu_id if gpu_id is not None else 0
         return FfmpegTool.run(
             [
-                "-hwaccel", "cuda", "-hwaccel_output_format", "cuda",
+                "-hwaccel", "cuda", "-hwaccel_device", str(idx), "-hwaccel_output_format", "cuda",
                 "-i", str(inp),
                 "-c:v", "hevc_nvenc", "-preset", "p3", "-rc", "vbr", "-cq", "28",
                 # -bf 0: 禁用 B 帧，消除负 DTS → edit list，与双卡路径行为一致；
                 # +faststart: moov atom 前置，避免上传平台转码服务丢弃片头。
-                "-g", "60", "-bf", "0", "-tag:v", "hvc1",
+                "-g", "60", "-bf", "0", "-tag:v", "hvc1", "-gpu", str(idx),
                 "-c:a", "copy", "-map_metadata", "0",
                 "-movflags", "+faststart",
                 str(output_path),
