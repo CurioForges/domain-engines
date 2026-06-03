@@ -10,6 +10,7 @@ from .glossary_engine import GlossaryEngine
 from .llm_general_engine import LLMGeneralEngine
 from .overlap_detection_engine import OverlapDetectionEngine
 from .rife_engine import RifeEngine
+from .speaker_embedding_engine import SpeakerEmbeddingEngine
 from .speaker_engine import SpeakerEngine
 from .ss_engine import SpeechSeparationEngine
 from .translation_engine import TranslationEngine
@@ -27,6 +28,7 @@ __all__ = [
     "LLMGeneralEngine",
     "OverlapDetectionEngine",
     "RifeEngine",
+    "SpeakerEmbeddingEngine",
     "SpeakerEngine",
     "SpeechSeparationEngine",
     "TranslationEngine",
