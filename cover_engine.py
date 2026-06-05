@@ -9,9 +9,38 @@ from typing import Any
 
 import numpy as np
 from PIL import Image as _PILImage, ImageDraw as _PILDraw, ImageFont as _PILFont
+from PIL import ImageFilter as _PILFilter
 
 from .llm_base_engine import LLMBaseEngine
 from src.common import logger
+
+
+def compose_vertical(src_path: Any, out_path: Any, target_w: int, target_h: int) -> Path:
+    """留白合成：把（已含标题的）16:9 封面居中放到竖版画布，背景用同图模糊压暗填充。
+
+    用于抖音/快手(9:16)、小红书(3:4) 等竖版平台——横版内容不丢画面、不裁掉重点。
+    """
+    img = _PILImage.open(str(src_path)).convert("RGB")
+    sw, sh = img.size
+    # 背景：cover-fill 到目标尺寸 → 高斯模糊 → 压暗
+    s = max(target_w / sw, target_h / sh)
+    bw, bh = max(1, int(sw * s)), max(1, int(sh * s))
+    bg = img.resize((bw, bh), _PILImage.LANCZOS)
+    left, top = (bw - target_w) // 2, (bh - target_h) // 2
+    bg = bg.crop((left, top, left + target_w, top + target_h))
+    bg = bg.filter(_PILFilter.GaussianBlur(40))
+    bg = _PILImage.eval(bg, lambda p: int(p * 0.55))
+    # 前景：等比缩放后居中（优先适配宽度，过高则改适配高度）
+    s2 = target_w / sw
+    fw, fh = target_w, max(1, int(sh * s2))
+    if fh > target_h:
+        s2 = target_h / sh
+        fw, fh = max(1, int(sw * s2)), target_h
+    fg = img.resize((fw, fh), _PILImage.LANCZOS)
+    bg.paste(fg, ((target_w - fw) // 2, (target_h - fh) // 2))
+    Path(out_path).parent.mkdir(parents=True, exist_ok=True)
+    bg.save(str(out_path), "JPEG", quality=90)
+    return Path(out_path)
 
 
 # ── 位置原始定义（徽章只定义 x 区间和 y 起点，高度由图片比例动态计算）────────────
