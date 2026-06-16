@@ -1,4 +1,15 @@
-"""CoverEngine：选出最优封面布局并将素材合成到封面图片上。"""
+"""CoverEngine：一次性产出全平台所需的多比例封面。
+
+输出固定 4 个比例(高度统一 720px),并集覆盖全部发布平台的最佳封面:
+- 16:9 (1280×720) — B站
+- 4:3  (960×720)  — B站 / 小红书 / 快手 / 抖音
+- 1:1  (720×720)  — 小红书 / 快手
+- 3:4  (540×720)  — 小红书 / 视频号 / 快手 / 抖音
+
+每个比例都在**它自己的画布**上独立识别位置并叠标题/徽章 —— 杜绝"在 16:9 上识别、
+结果套到裁剪后的窄图"那类错位(历史 bug)。窄比例用**智能裁剪**(按主体对齐裁切窗口,
+保主体、无黑边),而非死板居中或留白。
+"""
 
 from __future__ import annotations
 
@@ -7,60 +18,33 @@ import re
 from pathlib import Path
 from typing import Any
 
-import numpy as np
 from PIL import Image as _PILImage, ImageDraw as _PILDraw, ImageFont as _PILFont
-from PIL import ImageFilter as _PILFilter
 
 from .llm_base_engine import LLMBaseEngine
 from src.common import logger
 
 
-def compose_vertical(src_path: Any, out_path: Any, target_w: int, target_h: int) -> Path:
-    """留白合成：把（已含标题的）16:9 封面居中放到竖版画布，背景用同图模糊压暗填充。
+# ── 输出比例(高度统一 720)──────────────────────────────────────────────────
+_REF_H = 720
+# (key, ratio, 文件名后缀)；16:9 为主输出(无后缀),其余加后缀
+_RATIOS: list[tuple[str, float, str]] = [
+    ("16:9", 16 / 9, ""),
+    ("4:3", 4 / 3, "_4_3"),
+    ("1:1", 1.0, "_1_1"),
+    ("3:4", 3 / 4, "_3_4"),
+]
 
-    用于抖音/快手(9:16)、小红书(3:4) 等竖版平台——横版内容不丢画面、不裁掉重点。
-    """
-    img = _PILImage.open(str(src_path)).convert("RGB")
-    sw, sh = img.size
-    # 背景：cover-fill 到目标尺寸 → 高斯模糊 → 压暗
-    s = max(target_w / sw, target_h / sh)
-    bw, bh = max(1, int(sw * s)), max(1, int(sh * s))
-    bg = img.resize((bw, bh), _PILImage.LANCZOS)
-    left, top = (bw - target_w) // 2, (bh - target_h) // 2
-    bg = bg.crop((left, top, left + target_w, top + target_h))
-    bg = bg.filter(_PILFilter.GaussianBlur(40))
-    bg = _PILImage.eval(bg, lambda p: int(p * 0.55))
-    # 前景：等比缩放后居中（优先适配宽度，过高则改适配高度）
-    s2 = target_w / sw
-    fw, fh = target_w, max(1, int(sh * s2))
-    if fh > target_h:
-        s2 = target_h / sh
-        fw, fh = max(1, int(sw * s2)), target_h
-    fg = img.resize((fw, fh), _PILImage.LANCZOS)
-    bg.paste(fg, ((target_w - fw) // 2, (target_h - fh) // 2))
-    Path(out_path).parent.mkdir(parents=True, exist_ok=True)
-    bg.save(str(out_path), "JPEG", quality=90)
-    return Path(out_path)
+# ── 叠层位置定义(标题框 + 徽章；归一化坐标，左上原点)────────────────────────
+# 左侧位置徽章在右上角；右侧位置徽章在左上角。徽章按原始像素、不缩放。
+_BADGE_MARGIN = 0.04   # 徽章与图片边缘的间距(以图片高度为基准)
 
-
-# ── 位置原始定义（徽章只定义 x 区间和 y 起点，高度由图片比例动态计算）────────────
-# 坐标系：左上角为原点，归一化到 0.0–1.0。
-# 左侧位置：徽章在右上角；右侧位置：徽章在左上角。
-# 徽章宽度固定为图片宽度的 12%，高度 = 宽度 × (W/H)，使其在任意比例下视觉正方形。
-
-_BADGE_MARGIN = 0.04   # 徽章与图片边缘的间距，以图片高度为基准
-
-_RATIO_16_9 = 16 / 9   # ≈1.778
-_RATIO_4_3  = 4 / 3    # ≈1.333
-_RATIO_TOLERANCE = 0.05  # 比例判断容差
-
+# 徽章只放四角(去掉左中/右中两个居中位:徽章浮在边中间不好看,且会与中部内容打架)。
+# title_edge:标题条平直端距画面侧边的**固定像素**内缩(各比例一致、各角可单独调,不影响缩放)。
 _POSITION_DEFS: list[dict[str, Any]] = [
-    {"id": 0, "label": "左上", "title": [0.02, 0.08, 0.54, 0.28], "badge_side": "tr", "badge_vert": "top"},
-    {"id": 1, "label": "左中", "title": [0.02, 0.30, 0.54, 0.52], "badge_side": "tr", "badge_vert": "mid"},
-    {"id": 2, "label": "左下", "title": [0.02, 0.55, 0.62, 0.74], "badge_side": "tr", "badge_vert": "bot"},
-    {"id": 3, "label": "右上", "title": [0.46, 0.08, 0.98, 0.28], "badge_side": "tl", "badge_vert": "top"},
-    {"id": 4, "label": "右中", "title": [0.46, 0.30, 0.98, 0.52], "badge_side": "tl", "badge_vert": "mid"},
-    {"id": 5, "label": "右下", "title": [0.38, 0.55, 0.98, 0.74], "badge_side": "tl", "badge_vert": "bot"},
+    {"id": 0, "label": "左上", "title": [0.02, 0.08, 0.54, 0.28], "badge_side": "tr", "badge_vert": "top", "title_edge": 8},
+    {"id": 1, "label": "左下", "title": [0.02, 0.55, 0.62, 0.74], "badge_side": "tr", "badge_vert": "bot", "title_edge": 8},
+    {"id": 2, "label": "右上", "title": [0.46, 0.08, 0.98, 0.28], "badge_side": "tl", "badge_vert": "top", "title_edge": 8},
+    {"id": 3, "label": "右下", "title": [0.38, 0.55, 0.98, 0.74], "badge_side": "tl", "badge_vert": "bot", "title_edge": 8},
 ]
 
 _COLORS: list[dict[str, Any]] = [
@@ -92,11 +76,25 @@ _CORNERS = [
 ]
 
 
-def _resolve_positions(aspect_ratio: float, img_w: int, img_h: int) -> list[dict[str, Any]]:
-    # margin 以图片高度为基准，宽高方向像素相等（高度在不同比例下不变）
+# ── 几何工具 ────────────────────────────────────────────────────────────────
+def _clamp(v: float, lo: float, hi: float) -> float:
+    return max(lo, min(hi, v))
+
+
+def _box_overlap(a: list[float], b: list[float]) -> float:
+    """两个归一化框的交集面积(都在 0–1 坐标系)。"""
+    ix1, iy1 = max(a[0], b[0]), max(a[1], b[1])
+    ix2, iy2 = min(a[2], b[2]), min(a[3], b[3])
+    if ix2 <= ix1 or iy2 <= iy1:
+        return 0.0
+    return (ix2 - ix1) * (iy2 - iy1)
+
+
+def _resolve_positions(img_w: int, img_h: int) -> list[dict[str, Any]]:
+    """把位置定义里的徽章锚点解析为该画布尺寸下的实际归一化框。"""
     margin_px = _BADGE_MARGIN * img_h
-    bw = _BADGE_W_PX / img_w  # 归一化宽（原始像素，不缩放）
-    bh = _BADGE_H_PX / img_h  # 归一化高（原始像素，不缩放）
+    bw = _BADGE_W_PX / img_w   # 归一化宽（原始像素，不缩放）
+    bh = _BADGE_H_PX / img_h   # 归一化高
     xm = round(margin_px / img_w, 4)
     ym = round(margin_px / img_h, 4)
 
@@ -115,33 +113,71 @@ def _resolve_positions(aspect_ratio: float, img_w: int, img_h: int) -> list[dict
         x1, x2 = badge_x[p["badge_side"]]
         y1 = badge_y1[p["badge_vert"]]
         positions.append({
-            "id": p["id"],
-            "label": p["label"],
-            "title": p["title"],
+            "id": p["id"], "label": p["label"], "title": p["title"],
+            "badge_side": p["badge_side"], "title_edge": p["title_edge"],
             "badge": [x1, y1, x2, round(y1 + bh, 4)],
         })
     return positions
 
 
-def _build_templates(aspect_ratio: float) -> list[dict[str, Any]]:
-    # 以固定高度 720 为基准推算宽度，与运行时保持一致（高度不变，宽度随比例变化）
-    ref_h = 720
-    ref_w = int(ref_h * aspect_ratio)
-    positions = _resolve_positions(aspect_ratio, ref_w, ref_h)
-    templates = []
-    for c in _COLORS:
-        for p in positions:
-            templates.append({
-                "id": c["id"] * len(_POSITION_DEFS) + p["id"],
-                "label": f"{c['label']}·{p['label']}",
-                "color_id": c["id"],
-                "position_id": p["id"],
-                "boxes": [p["title"], p["badge"], *_CORNERS],
-            })
-    return templates
+def _fit_to_ratio(
+    src: _PILImage.Image, ratio: float, focus: tuple[float, float],
+) -> tuple[_PILImage.Image, "Any", int, int]:
+    """智能裁剪到目标比例(高度 720):cover 缩放填满 + 按主体对齐裁切窗口,无黑边。
+
+    返回 (画布, 坐标变换 tf, 画布宽, 画布高)。tf 把「源图归一化坐标」映射到「画布归一化坐标」,
+    用于把源图上识别到的文字/主体框重映射到该裁剪画布上。
+    """
+    src_w, src_h = src.size
+    target_h = _REF_H
+    target_w = max(1, round(target_h * ratio))
+    scale = max(target_w / src_w, target_h / src_h)   # cover：两个方向都铺满
+    sw, sh = max(target_w, round(src_w * scale)), max(target_h, round(src_h * scale))
+    scaled = src.resize((sw, sh), _PILImage.LANCZOS)
+
+    fx, fy = focus
+    crop_x = int(_clamp(fx * sw - target_w / 2, 0, sw - target_w))
+    crop_y = int(_clamp(fy * sh - target_h / 2, 0, sh - target_h))
+    canvas = scaled.crop((crop_x, crop_y, crop_x + target_w, crop_y + target_h))
+
+    def tf(nx: float, ny: float) -> tuple[float, float]:
+        return ((nx * sw - crop_x) / target_w, (ny * sh - crop_y) / target_h)
+
+    return canvas, tf, target_w, target_h
 
 
-DEFAULT_TEMPLATES: list[dict[str, Any]] = _build_templates(16 / 9)
+def _remap_box(box: list[float], tf: "Any") -> list[float] | None:
+    """把源图归一化框经 tf 映射到画布并裁到 0–1;映射后无面积返回 None。"""
+    x1, y1 = tf(box[0], box[1])
+    x2, y2 = tf(box[2], box[3])
+    nx1, nx2 = _clamp(min(x1, x2), 0.0, 1.0), _clamp(max(x1, x2), 0.0, 1.0)
+    ny1, ny2 = _clamp(min(y1, y2), 0.0, 1.0), _clamp(max(y1, y2), 0.0, 1.0)
+    if nx2 <= nx1 or ny2 <= ny1:
+        return None
+    return [nx1, ny1, nx2, ny2]
+
+
+def _choose_position(
+    positions: list[dict[str, Any]],
+    text_boxes: list[list[float]],
+    subject: list[float] | None,
+) -> int:
+    """纯几何选位:叠层(标题+徽章)与文字框重叠惩罚最重、与主体次之,取总分最低者。
+
+    返回**列表下标**(与具体 id 解耦,增删位置都不会越界)。取代旧的"让视觉模型回整数"。
+    """
+    _W_TEXT, _W_SUBJ = 3.0, 1.0
+    best_idx, best_score = 0, float("inf")
+    for i, p in enumerate(positions):
+        score = 0.0
+        for ov in (p["title"], p["badge"]):
+            for tb in text_boxes:
+                score += _W_TEXT * _box_overlap(ov, tb)
+            if subject:
+                score += _W_SUBJ * _box_overlap(ov, subject)
+        if score < best_score:
+            best_score, best_idx = score, i
+    return best_idx
 
 
 def _render_title_bar(
@@ -151,15 +187,15 @@ def _render_title_bar(
     img_w: int,
     img_h: int,
     right_side: bool,
-    title_path: Path = _ASSETS_DIR / "title-gold.png",
+    title_path: Path,
 ) -> None:
-    """将文字框素材横向拉伸后合成到封面，直边紧贴封面边缘。"""
-    _SIDE_OFFSET = 25  # 标题框整体向内缩进，为左右两侧垂直装饰留出空间
-    _H_PAD   = 18  # 横向：文字与封面垂直边的内边距（像素）
-    _BODY_H  = 65  # bar 主体高度（总高 77px 减去底部凸起 12px）
-    _SOLID_H = 50  # 文字渲染区高度（在 _BODY_H 内）
+    """把(帽+文字)标题条合成到封面;若超出画布宽度则整体等比缩小(适配窄比例封面)。"""
+    if not title_text:
+        return
+    _H_PAD = 18         # 文字与标题条端部的内边距
+    _BODY_H = 65        # bar 主体高度(总高减底部凸起)
+    _SOLID_H = 50       # 文字渲染区高度
 
-    # ── 加载字体 ────────────────────────────────────────────────────────────────
     try:
         font = _PILFont.truetype(str(_TITLE_FONT_PATH), size=_TITLE_FONT_SIZE)
         try:
@@ -169,68 +205,59 @@ def _render_title_bar(
     except Exception:
         font = _PILFont.load_default()
 
-    # ── 打开标题框素材，确定可用文字高度 ────────────────────────────────────────
     src = _PILImage.open(title_path).convert("RGBA")
     src_w, src_h = src.size
-    max_text_h = _SOLID_H  # 文字渲染区高度
 
-    # ── 将文字渲染为 RGBA 图片，按比例缩小（不放大）────────────────────────────
-    text_img: _PILImage.Image | None = None
-    text_w = text_h = 0
-    if title_text:
-        _probe = _PILDraw.Draw(_PILImage.new("RGBA", (1, 1)))
-        bbox = _probe.textbbox((0, 0), title_text, font=font)
-        raw_w = bbox[2] - bbox[0]
-        raw_h = bbox[3] - bbox[1]
+    # 文字渲染为透明图,按高度缩到 _SOLID_H(只缩不放)
+    _probe = _PILDraw.Draw(_PILImage.new("RGBA", (1, 1)))
+    bbox = _probe.textbbox((0, 0), title_text, font=font)
+    raw_w, raw_h = bbox[2] - bbox[0], bbox[3] - bbox[1]
+    text_img = _PILImage.new("RGBA", (max(1, raw_w), max(1, raw_h)), (0, 0, 0, 0))
+    _PILDraw.Draw(text_img).text((-bbox[0], -bbox[1]), title_text,
+                                 fill=(255, 255, 255, 255), font=font)
+    if raw_h > _SOLID_H:
+        scale = _SOLID_H / raw_h
+        text_img = text_img.resize((max(1, int(raw_w * scale)), _SOLID_H), _PILImage.LANCZOS)
+    text_w, text_h = text_img.size
 
-        # 渲染到精确尺寸的透明图（offset 修正 descent）
-        text_img = _PILImage.new("RGBA", (raw_w, raw_h), (0, 0, 0, 0))
-        _PILDraw.Draw(text_img).text((-bbox[0], -bbox[1]), title_text,
-                                     fill=(255, 255, 255, 255), font=font)
+    # 标题条整宽:帽排版宽(1/3)+ 文字 + 内边距
+    title_w = _TITLE_CAP_PX // 3 + text_w + _H_PAD * 2
 
-        # 只缩小，不放大：若文字高超出可用高度则等比缩放
-        if raw_h > max_text_h:
-            scale = max_text_h / raw_h
-            text_img = text_img.resize(
-                (max(1, int(raw_w * scale)), max_text_h),
-                _PILImage.LANCZOS,  # pyright: ignore[reportAttributeAccessIssue]
-            )
-        text_w, text_h = text_img.size
-
-    # ── 标题框宽度：文字排版用 1/3 帽宽计算，帽素材渲染仍用完整 220px ─────────────
-    _cap_layout = _TITLE_CAP_PX // 3   # 仅用于宽度/位置计算，让 bar 更紧凑
-    title_w = _cap_layout + text_w + _H_PAD * 2
-
-    # ── 横向拉伸标题框素材（帽仍以原始 220px 渲染，允许与 body 叠压）────────────
+    # 组合层(帽 + body + 文字),文字在合成后再贴入 → 翻转时文字不被镜像
     bar = _PILImage.new("RGBA", (title_w, src_h), (0, 0, 0, 0))
     cap = src.crop((0, 0, _TITLE_CAP_PX, src_h))
-    bar.paste(cap, (0, 0), cap)   # 220px 帽贴入 bar，超出 bar 右边界的部分被裁掉
+    bar.paste(cap, (0, 0), cap)
     body_dst_w = title_w - _TITLE_CAP_PX
     if body_dst_w > 0:
-        body_src = src.crop((_TITLE_CAP_PX, 0, src_w, src_h))
-        body = body_src.resize((body_dst_w, src_h), _PILImage.LANCZOS)  # pyright: ignore[reportAttributeAccessIssue]
+        body = src.crop((_TITLE_CAP_PX, 0, src_w, src_h)).resize((body_dst_w, src_h), _PILImage.LANCZOS)
         bar.paste(body, (_TITLE_CAP_PX, 0), body)
-
     if not right_side:
-        bar = bar.transpose(_PILImage.FLIP_LEFT_RIGHT)  # pyright: ignore[reportAttributeAccessIssue]
+        bar = bar.transpose(_PILImage.FLIP_LEFT_RIGHT)
 
-    # ── 粘贴标题框，垂直居中于 title 包围盒 ────────────────────────────────────
+    # 文字贴入组合层(右侧位置文字靠右,左侧靠左)
+    local_text_x = (title_w - _H_PAD - text_w) if right_side else _H_PAD
+    local_text_y = (_BODY_H - text_h) // 2
+    bar.paste(text_img, (int(local_text_x), int(local_text_y)), text_img)
+
+    # 超出「该位置预留的标题区宽度」则整体等比缩小:位置定义里的 title 框已避开角上徽章,
+    # 按它的宽度收口,窄比例(如 3:4)下标题不会顶到/压住徽章(帽+文字一起缩,保比例)。
     tb = position["title"]
-    ty1 = int(tb[1] * img_h)
-    ty = ty1  # bar 顶边对齐包围盒顶边
-    tx = img_w - title_w - _SIDE_OFFSET if right_side else _SIDE_OFFSET
-    cover.paste(bar, (tx, ty), bar)
+    avail_w = max(40, int((tb[2] - tb[0]) * img_w))
+    if title_w > avail_w:
+        s = avail_w / title_w
+        bar = bar.resize((max(1, int(title_w * s)), max(1, int(src_h * s))), _PILImage.LANCZOS)
 
-    # ── 将文字图贴入封面，对齐到封面垂直边 ─────────────────────────────────────
-    if text_img is not None:
-        # 在 bar 主体高（65px，不含底部凸起）内等距居中
-        text_y = ty + (_BODY_H - text_h) // 2
-        text_x = (img_w - _H_PAD - text_w - _SIDE_OFFSET) if right_side else (_H_PAD + _SIDE_OFFSET)
-        cover.paste(text_img, (text_x, text_y), text_img)
+    bw, _bh = bar.size
+    ty = int(tb[1] * img_h)   # bar 顶边对齐 title 框顶边
+    # 水平摆放:固定像素内缩(各比例一致),距离由该角自己的 title_edge 决定 —— 与缩放(avail_w)无关。
+    # 想让某个角更贴边/更进,只调 _POSITION_DEFS 里那个角的 title_edge,互不影响、也不动缩放。
+    edge = int(position.get("title_edge", 0))
+    tx = (img_w - bw - edge) if right_side else edge
+    cover.paste(bar, (int(tx), ty), bar)
 
 
 def _nine_slice(src: _PILImage.Image, target_w: int, target_h: int) -> _PILImage.Image:
-    """九宫格拉伸：四角保持原始像素，四边单轴拉伸，中心保持透明。"""
+    """九宫格拉伸:四角保持原始像素,四边单轴拉伸,中心透明。"""
     src_w, src_h = src.size
     cw, ch = _FRAME_CORNER_W, _FRAME_CORNER_H
     result = _PILImage.new("RGBA", (target_w, target_h), (0, 0, 0, 0))
@@ -240,49 +267,35 @@ def _nine_slice(src: _PILImage.Image, target_w: int, target_h: int) -> _PILImage
             return
         region = src.crop(box)
         if region.size != (dw, dh):
-            region = region.resize((dw, dh), _PILImage.LANCZOS)  # pyright: ignore[reportAttributeAccessIssue]
+            region = region.resize((dw, dh), _PILImage.LANCZOS)
         result.paste(region, (dx, dy), region)
 
-    mid_w = target_w - 2 * cw
-    mid_h = target_h - 2 * ch
-
-    # 四角（不缩放）
-    _paste((0,          0,          cw,       ch      ), 0,              0,              cw,    ch)
-    _paste((src_w - cw, 0,          src_w,    ch      ), target_w - cw,  0,              cw,    ch)
-    _paste((0,          src_h - ch, cw,       src_h   ), 0,              target_h - ch,  cw,    ch)
-    _paste((src_w - cw, src_h - ch, src_w,    src_h   ), target_w - cw,  target_h - ch,  cw,    ch)
-
-    # 四边（单轴拉伸）
-    _paste((cw,       0,          src_w - cw, ch      ), cw, 0,             mid_w, ch)    # 顶
-    _paste((cw,       src_h - ch, src_w - cw, src_h   ), cw, target_h - ch, mid_w, ch)    # 底
-    _paste((0,        ch,         cw,         src_h-ch), 0,  ch,            cw,    mid_h)  # 左
-    _paste((src_w-cw, ch,         src_w,      src_h-ch), target_w-cw, ch,   cw,    mid_h)  # 右
-
+    mid_w, mid_h = target_w - 2 * cw, target_h - 2 * ch
+    _paste((0, 0, cw, ch), 0, 0, cw, ch)
+    _paste((src_w - cw, 0, src_w, ch), target_w - cw, 0, cw, ch)
+    _paste((0, src_h - ch, cw, src_h), 0, target_h - ch, cw, ch)
+    _paste((src_w - cw, src_h - ch, src_w, src_h), target_w - cw, target_h - ch, cw, ch)
+    _paste((cw, 0, src_w - cw, ch), cw, 0, mid_w, ch)
+    _paste((cw, src_h - ch, src_w - cw, src_h), cw, target_h - ch, mid_w, ch)
+    _paste((0, ch, cw, src_h - ch), 0, ch, cw, mid_h)
+    _paste((src_w - cw, ch, src_w, src_h - ch), target_w - cw, ch, cw, mid_h)
     return result
 
 
 class CoverEngine(LLMBaseEngine):
-    """封面引擎：LLM 选出最优配色与位置，PIL 将素材合成到封面图上。
+    """封面引擎:视觉识别(文字/主体/配色)+ PIL 合成,一次产出 4 个比例封面。
 
-    LLM 调用（各一次）：
-    - 位置选择（0–5）：选遮挡重要内容最少的区域。
-    - 颜色选择（0–2）：选与图片色调对比最佳的配色。
-
-    合成步骤：
-    1. 将帧叠加图（frame）alpha 合成到封面上（全尺寸 RGBA PNG）。
-    2. 将徽章图（badge）缩放到比例正确的区域后粘贴。
-
-    用法示例::
+    用法::
 
         with CoverEngine() as eng:
             result = eng.infer(input_data="cover.jpg", output="cover_final.jpg")
-            # result["output"]      → Path（合成结果）
-            # result["template_id"] → int
-            # result["position"]    → dict（位置信息，含 title/badge 归一化坐标）
+            # result["outputs"]  → {"16:9":Path, "4:3":Path, "1:1":Path, "3:4":Path}
+            # result["output"]   → Path(16:9 主输出)
+            # result["title"]    → str(中文标题)
     """
 
-    _MODEL_NAME = "gemma4:latest"
-    _TITLE_MODEL_NAME = "qwen3.6:27b"
+    _MODEL_NAME = "gemma4:latest"        # 视觉任务(文字框/主体框/配色)
+    _TEXT_MODEL_NAME = "qwen3.6:27b"     # 所有非视觉任务(标题翻译等)统一用此模型
     _THINK = False
 
     def _infer_impl(  # type: ignore[override]
@@ -293,334 +306,163 @@ class CoverEngine(LLMBaseEngine):
         video_description: str = "",
         glossary: "dict[str, str] | None" = None,
     ) -> dict[str, Any]:
-        """OCR 检测封面文字 → 翻译为中文标题 → LLM 选位置与配色 → 合成封面。
+        """识别一次(文字/主体/配色/标题)→ 对 4 个比例各自智能裁剪 + 选位 + 叠层。
 
-        输入比例决定输出数量：
-        - 16:9 横版：输出 16:9 和 4:3 两张封面图
-        - 竖版（ratio < 1.0）：仅在左下角贴徽章，不做其他处理
-        - 其他比例：输出一张封面图
-
-        Args:
-            input_data: 封面底图路径（jpg / png / webp）。
-            output:     主输出路径；为 None 时在底图同目录生成 *_cover.jpg。
-                        16:9 时 4:3 副输出自动在主输出路径上追加 _4_3 后缀。
-
-        Returns:
-            dict 包含：
-            - ``outputs``     所有输出图片 Path 列表
-            - ``output``      主输出图片 Path（outputs[0]）
-            - ``template_id`` 选中的模板 ID（int，竖版为 None）
-            - ``color_id``    配色 ID（0 金 / 1 蓝 / 2 红，竖版为 None）
-            - ``position``    位置 dict（含 label、title、badge 归一化坐标，竖版为 None）
-            - ``title``       填入文字框的中文标题（str，竖版为空字符串）
+        失败回退:把原图复制为各比例输出(不带叠层),绝不中断管线。
         """
         import shutil
 
         img_path = Path(input_data)
         if not img_path.exists():
             raise FileNotFoundError(f"封面图不存在: {img_path}")
-
-        _fallback_out = Path(output) if output else img_path.with_stem(img_path.stem + "_cover")
+        primary = Path(output) if output else img_path.with_stem(img_path.stem + "_cover")
 
         try:
-            return self._process_cover(img_path, output, video_title, video_description, glossary)
+            return self._process_cover(img_path, primary, video_title, video_description, glossary)
         except Exception as exc:
-            logger.warning(
-                "CoverEngine: 处理失败，回退原图 path=%s err=%s",
-                img_path.name, exc,
-                layer="MODEL", component="CoverEngine",
-            )
-            if img_path.resolve() != _fallback_out.resolve():
-                shutil.copy2(img_path, _fallback_out)
-            return {
-                "outputs": [_fallback_out],
-                "output": _fallback_out,
-                "template_id": None,
-                "color_id": None,
-                "position": None,
-                "title": "",
-            }
+            logger.warning("CoverEngine: 处理失败,回退原图 path=%s err=%s",
+                           img_path.name, exc, layer="MODEL", component="CoverEngine")
+            outputs: dict[str, Any] = {}
+            for key, _ratio, suffix in _RATIOS:
+                out = primary if suffix == "" else primary.with_stem(primary.stem + suffix)
+                if img_path.resolve() != out.resolve():
+                    shutil.copy2(img_path, out)
+                outputs[key] = out
+            return {"outputs": outputs, "output": outputs["16:9"],
+                    "color_id": None, "position": None, "title": ""}
 
     def _process_cover(
         self,
         img_path: Path,
-        output: str | Path | None,
-        video_title: str = "",
-        video_description: str = "",
-        glossary: "dict[str, str] | None" = None,
+        primary: Path,
+        video_title: str,
+        video_description: str,
+        glossary: "dict[str, str] | None",
     ) -> dict[str, Any]:
-        with _PILImage.open(img_path) as _img:
-            img_w, img_h = _img.size
-        aspect_ratio = img_w / img_h
-
-        logger.info(
-            "CoverEngine: 分析封面 path=%s size=%dx%d ratio=%.3f",
-            img_path.name, img_w, img_h, aspect_ratio,
-            layer="MODEL", component="CoverEngine",
-        )
-
-        # ── 竖版：仅贴徽章 ────────────────────────────────────────────────────
-        if aspect_ratio < 1.0 - _RATIO_TOLERANCE:
-            out_path = self._render_badge_only(img_path, _BADGE_PATH, output)
-            logger.info("CoverEngine: 竖版封面，仅添加徽标 output=%s", out_path.name,
-                        layer="MODEL", component="CoverEngine")
-            return {
-                "outputs": [out_path],
-                "output": out_path,
-                "template_id": None,
-                "color_id": None,
-                "position": None,
-                "title": "",
-            }
-
-        # ── pillarbox：宽版图片中包含竖版内容（如黑/灰边框的竖版视频截图）────────
-        # 仅对明显宽于 4:3 的图片检测，4:3 及更窄比例直接走模板渲染
-        content_x1 = (
-            self._detect_pillarbox(img_path, img_w, img_h)
-            if aspect_ratio > _RATIO_4_3 + _RATIO_TOLERANCE
-            else None
-        )
-        if content_x1 is not None:
-            margin_px = int(_BADGE_MARGIN * img_h)
-            cover = _PILImage.open(img_path).convert("RGBA")
-            badge = _PILImage.open(_BADGE_PATH).convert("RGBA")
-            bx = content_x1 + margin_px
-            by = img_h - badge.height - margin_px
-            cover.paste(badge, (bx, by), badge)
-            out_path = Path(output) if output else img_path.with_stem(img_path.stem + "_cover")
-            cover.convert("RGB").save(out_path, quality=95)
-            logger.info(
-                "CoverEngine: pillarbox 检测，内容区 x1=%d 徽章位置=(%d,%d) output=%s",
-                content_x1, bx, by, out_path.name,
-                layer="MODEL", component="CoverEngine",
-            )
-            return {
-                "outputs": [out_path],
-                "output": out_path,
-                "template_id": None,
-                "color_id": None,
-                "position": None,
-                "title": "",
-            }
-
-        is_16_9 = abs(aspect_ratio - _RATIO_16_9) < _RATIO_TOLERANCE
-        positions = _resolve_positions(aspect_ratio, img_w, img_h)
+        src = _PILImage.open(img_path).convert("RGB")
+        img_w, img_h = src.size
+        logger.info("CoverEngine: 分析封面 path=%s size=%dx%d", img_path.name, img_w, img_h,
+                    layer="MODEL", component="CoverEngine")
 
         img_b64 = base64.b64encode(img_path.read_bytes()).decode("ascii")
-        max_title_chars = int((img_w * 2 / 3 - _TITLE_CAP_PX) / _TITLE_PX_PER_CHAR)
 
-        # ── 阶段一：Vision 模型批量调用（文字检测 → 选位置 → 选配色）────────
-        text_boxes, raw_text = self._detect_text(img_b64)
-        logger.info("CoverEngine: 文字检测 boxes=%d raw=%s",
-                    len(text_boxes), raw_text[:80],
-                    layer="MODEL", component="CoverEngine")
-
-        pos_raw = self._call_vision(img_b64, self._build_position_prompt(positions, text_boxes))
-        logger.info("CoverEngine: 位置响应 raw=%s", pos_raw[:120],
-                    layer="MODEL", component="CoverEngine")
-        position_id = self._parse_id(pos_raw, positions)
-        selected_position = positions[position_id]
-        logger.info("CoverEngine: 选中位置 id=%d label=%s",
-                    position_id, selected_position["label"],
+        # ── 阶段一:视觉识别(文字框 + 主体框 + 配色),均在源图上做一次 ──────────
+        text_boxes, raw_text, subject = self._detect(img_b64)
+        focus = (((subject[0] + subject[2]) / 2, (subject[1] + subject[3]) / 2)
+                 if subject else (0.5, 0.5))
+        logger.info("CoverEngine: 识别 文字框=%d 主体=%s raw=%s",
+                    len(text_boxes), bool(subject), raw_text[:60],
                     layer="MODEL", component="CoverEngine")
 
-        color_raw = self._call_vision(img_b64, self._build_color_prompt())
-        logger.info("CoverEngine: 配色响应 raw=%s", color_raw[:120],
-                    layer="MODEL", component="CoverEngine")
-        color_id = self._parse_id(color_raw, _COLORS)
-        logger.info("CoverEngine: 选中配色 id=%d label=%s",
-                    color_id, _COLORS[color_id]["label"],
+        color_id = self._parse_id(self._call_vision(img_b64, self._build_color_prompt()), _COLORS)
+        logger.info("CoverEngine: 配色 id=%d label=%s", color_id, _COLORS[color_id]["label"],
                     layer="MODEL", component="CoverEngine")
 
-        # ── 阶段二：卸载所有 Ollama 模型，为 27b 标题模型腾出显存 ────────────
+        # ── 阶段二:卸载视觉模型 → 跑标题翻译(非视觉,用 27b;按 16:9 宽度定字数,窄图渲染自适应缩小)──
+        # 切到 27b 前先轮询确认视觉模型显存已释放,避免两模型同驻 OOM。
         self._unload_all_running()
-
         title = ""
         if raw_text.strip() or video_title.strip():
+            max_chars = max(4, int((1280 * 2 / 3 - _TITLE_CAP_PX) / _TITLE_PX_PER_CHAR))
             title = self._translate_condensed(
-                raw_text, max_title_chars, self._TITLE_MODEL_NAME,
-                video_title=video_title, video_description=video_description,
-                glossary=glossary,
+                raw_text, max_chars, self._TEXT_MODEL_NAME,
+                video_title=video_title, video_description=video_description, glossary=glossary,
             )
-        logger.info("CoverEngine: 中文标题 chars=%d/%d title=%s",
-                    len(title), max_title_chars, title,
-                    layer="MODEL", component="CoverEngine")
-
-        try:
-            self.model.generate(model=self._TITLE_MODEL_NAME, prompt="", keep_alive=0)
-            logger.info("CoverEngine: 已卸载 title 模型 model=%s", self._TITLE_MODEL_NAME,
-                        layer="MODEL", component="CoverEngine")
-        except Exception as _e:
-            logger.warning("CoverEngine: 卸载 title 模型异常 err=%s", _e,
-                           layer="MODEL", component="CoverEngine")
-
-        template_id = color_id * len(_POSITION_DEFS) + position_id
-        label = f"{_COLORS[color_id]['label']}·{selected_position['label']}"
-        logger.info("CoverEngine: 最终模板 id=%d label=%s", template_id, label,
-                    layer="MODEL", component="CoverEngine")
+        logger.info("CoverEngine: 中文标题 title=%s", title, layer="MODEL", component="CoverEngine")
+        # 标题模型(27b)用完轮询确认显存回收 —— _release_resources 只卸载默认视觉模型,
+        # 不会卸 27b;不在此收回则它会滞留显存,拖累后续管线 GPU 步骤。
+        self._unload_all_running()
 
         frame_path = _ASSETS_DIR / _COLORS[color_id]["frame"]
         title_path = _ASSETS_DIR / _COLORS[color_id]["title"]
-        right_side = position_id >= 3
 
-        # ── 主输出（原始比例）────────────────────────────────────────────────
-        primary_out = Path(output) if output else img_path.with_stem(img_path.stem + "_cover")
-        out_primary = self._render(
-            img_path, _BADGE_PATH, frame_path, title_path,
-            selected_position, img_w, img_h, title, right_side, primary_out,
-        )
-        logger.info("CoverEngine: 合成完成(主) output=%s", out_primary.name,
-                    layer="MODEL", component="CoverEngine")
-
-        outputs = [out_primary]
-
-        # ── 16:9 额外输出 4:3 裁剪版 ─────────────────────────────────────────
-        if is_16_9:
-            crop_w = int(img_h * _RATIO_4_3)
-            cx1 = (img_w - crop_w) // 2
-            crop_box = (cx1, 0, cx1 + crop_w, img_h)
-            positions_4_3 = _resolve_positions(_RATIO_4_3, crop_w, img_h)
-            pos_4_3 = positions_4_3[min(position_id, len(positions_4_3) - 1)]
-            sec_out = primary_out.with_stem(primary_out.stem + "_4_3")
-            out_4_3 = self._render(
-                img_path, _BADGE_PATH, frame_path, title_path,
-                pos_4_3, crop_w, img_h, title, right_side, sec_out, crop=crop_box,
-            )
-            logger.info("CoverEngine: 合成完成(4:3) output=%s", out_4_3.name,
+        # ── 阶段三:逐比例智能裁剪 + 本画布选位 + 叠层 ────────────────────────────
+        outputs: dict[str, Any] = {}
+        for key, ratio, suffix in _RATIOS:
+            canvas, tf, cw, ch = _fit_to_ratio(src, ratio, focus)
+            positions = _resolve_positions(cw, ch)
+            tb_canvas = [b for b in (_remap_box(t, tf) for t in text_boxes) if b]
+            subj_canvas = _remap_box(subject, tf) if subject else None
+            pos = positions[_choose_position(positions, tb_canvas, subj_canvas)]
+            out = primary if suffix == "" else primary.with_stem(primary.stem + suffix)
+            # badge_side=tl(徽章在左)→ 标题在右;tr → 标题在左
+            self._render(canvas, pos, frame_path, title_path, title,
+                         right_side=pos["badge_side"] == "tl", output=out)
+            outputs[key] = out
+            logger.info("CoverEngine: %s %dx%d 选位=%s → %s",
+                        key, cw, ch, pos["label"], out.name,
                         layer="MODEL", component="CoverEngine")
-            outputs.append(out_4_3)
 
-        return {
-            "outputs": outputs,
-            "output": outputs[0],
-            "template_id": template_id,
-            "color_id": color_id,
-            "position": selected_position,
-            "title": title,
-        }
+        return {"outputs": outputs, "output": outputs["16:9"],
+                "color_id": color_id, "title": title}
 
     @staticmethod
     def _render(
-        img_path: Path,
-        badge_path: Path,
+        canvas: _PILImage.Image,
+        position: dict[str, Any],
         frame_path: Path,
         title_path: Path,
-        position: dict[str, Any],
-        img_w: int,
-        img_h: int,
         title: str,
         right_side: bool,
-        output: str | Path | None,
-        crop: tuple[int, int, int, int] | None = None,
+        output: Path,
     ) -> Path:
-        cover = _PILImage.open(img_path).convert("RGBA")
-        if crop:
-            cover = cover.crop(crop)
-
-        # 文字框在帧叠加层之下
+        cover = canvas.convert("RGBA")
+        img_w, img_h = cover.size
         if title:
             _render_title_bar(cover, title, position, img_w, img_h, right_side, title_path)
-
-        frame_src = _PILImage.open(frame_path).convert("RGBA")
-        frame = _nine_slice(frame_src, img_w, img_h)
+        frame = _nine_slice(_PILImage.open(frame_path).convert("RGBA"), img_w, img_h)
         cover = _PILImage.alpha_composite(cover, frame)
-
         bx = position["badge"]
-        bx1 = int(bx[0] * img_w)
-        by1 = int(bx[1] * img_h)
-        badge = _PILImage.open(badge_path).convert("RGBA")  # 原始像素，不缩放
-        cover.paste(badge, (bx1, by1), badge)
+        badge = _PILImage.open(_BADGE_PATH).convert("RGBA")   # 原始像素,不缩放
+        cover.paste(badge, (int(bx[0] * img_w), int(bx[1] * img_h)), badge)
+        output.parent.mkdir(parents=True, exist_ok=True)
+        cover.convert("RGB").save(output, "JPEG", quality=95)
+        return output
 
-        out_path = Path(output) if output else img_path.with_stem(img_path.stem + "_cover")
-        cover.convert("RGB").save(out_path, quality=95)
-        return out_path
-
-    @staticmethod
-    def _render_badge_only(img_path: Path, badge_path: Path, output: str | Path | None) -> Path:
-        """竖版封面：仅在左下角贴徽章，不添加标题框和帧叠加层。"""
-        cover = _PILImage.open(img_path).convert("RGBA")
-        img_w, img_h = cover.size
-        margin_px = int(_BADGE_MARGIN * img_h)
-        badge = _PILImage.open(badge_path).convert("RGBA")
-        bx = margin_px
-        by = img_h - margin_px - badge.height
-        cover.paste(badge, (bx, by), badge)
-        out_path = Path(output) if output else img_path.with_stem(img_path.stem + "_cover")
-        cover.convert("RGB").save(out_path, quality=95)
-        return out_path
-
-    @staticmethod
-    def _detect_pillarbox(img_path: Path, img_w: int, img_h: int) -> int | None:
-        """pillarbox 检测：返回内容区左边界 content_x1，无 pillarbox 时返回 None。
-
-        扫描方式：逐列计算灰度标准差，从两侧向内找第一个 std > 1.5 的列（内容边界）。
-        满足以下两个条件时判定为 pillarbox：
-          1. 左侧存在纯色边栏（content_x1 > 0）
-          2. 内容区宽度 < 图片高度（内容为竖版比例）
-        """
-        with _PILImage.open(img_path) as _img:
-            gray = np.array(_img.convert("L"), dtype=np.float32)
-        col_std = np.std(gray, axis=0)
-
-        content_x1 = 0
-        for x in range(img_w // 3):
-            if col_std[x] > 1.5:
-                content_x1 = x
-                break
-
-        content_x2 = img_w
-        for x in range(img_w - 1, img_w - (img_w // 3), -1):
-            if col_std[x] > 1.5:
-                content_x2 = x + 1
-                break
-
-        content_w = content_x2 - content_x1
-        if content_x1 > 0 and content_w < img_h:
-            return content_x1
-        return None
-
+    # ── 视觉识别 ────────────────────────────────────────────────────────────
     def _call_vision(self, img_b64: str, prompt: str) -> str:
         resp = self.model.generate(
-            model=self.model_name,
-            prompt=prompt,
-            images=[img_b64],
-            options={"temperature": 0.0},
-            stream=False,
+            model=self.model_name, prompt=prompt, images=[img_b64],
+            options={"temperature": 0.0}, stream=False,
         )
         return str(getattr(resp, "response", "") or "").strip()
 
-    def _detect_text(self, img_b64: str) -> tuple[list[list[float]], str]:
-        """视觉检测：返回图中所有文字的归一化坐标 + 原始文字内容（不翻译）。
-
-        Returns:
-            (text_boxes, raw_text)
-            text_boxes: [[x1,y1,x2,y2], ...]  归一化 0.0–1.0
-            raw_text:   图中检测到的原始文字（原语言）
-        """
+    def _detect(self, img_b64: str) -> tuple[list[list[float]], str, list[float] | None]:
+        """一次视觉调用拿:全部文字框 + 原始文字 + 主体框(归一化 0–1,左上原点)。"""
         prompt = (
-            "Look at this image. Find ALL visible text blocks (titles, logos, labels, anything).\n"
-            "For each block output its bounding box as [x1,y1,x2,y2] normalized 0.0-1.0 (origin top-left).\n"
-            "Reply ONLY in this format:\n"
+            "Look at this image.\n"
+            "1) Find ALL visible text blocks (titles, logos, labels).\n"
+            "2) Find the MAIN SUBJECT (face / person / focal object) bounding box.\n"
+            "Coordinates are [x1,y1,x2,y2] normalized 0.0-1.0, origin top-left.\n"
+            "Reply EXACTLY in this format:\n"
             "BOXES: [x1,y1,x2,y2] [x1,y1,x2,y2] ...\n"
+            "SUBJECT: [x1,y1,x2,y2]\n"
             "TEXT: all text verbatim"
         )
         raw = self._call_vision(img_b64, prompt)
+        box_re = re.compile(r"\[\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)\s*\]")
+
+        def _parse_boxes(s: str) -> list[list[float]]:
+            out = []
+            for m in box_re.finditer(s):
+                b = [float(m.group(i)) for i in range(1, 5)]
+                if all(0.0 <= v <= 1.0 for v in b) and b[2] > b[0] and b[3] > b[1]:
+                    out.append(b)
+            return out
+
         text_boxes: list[list[float]] = []
+        subject: list[float] | None = None
         raw_text = ""
         for line in raw.splitlines():
             line = line.strip()
             if line.startswith("BOXES:"):
-                content = line[len("BOXES:"):].strip()
-                for m in re.finditer(
-                    r"\[\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)\s*\]",
-                    content,
-                ):
-                    box = [float(m.group(i)) for i in range(1, 5)]
-                    if all(0.0 <= v <= 1.0 for v in box):
-                        text_boxes.append(box)
+                text_boxes = _parse_boxes(line[len("BOXES:"):])
+            elif line.startswith("SUBJECT:"):
+                sb = _parse_boxes(line[len("SUBJECT:"):])
+                subject = sb[0] if sb else None
             elif line.startswith("TEXT:"):
                 raw_text = line[len("TEXT:"):].strip()
-        return text_boxes, raw_text
+        return text_boxes, raw_text, subject
 
     def _translate_condensed(
         self,
@@ -631,14 +473,12 @@ class CoverEngine(LLMBaseEngine):
         video_description: str = "",
         glossary: "dict[str, str] | None" = None,
     ) -> str:
-        """将原始文字翻译为中文，无标点，不超过 max_chars 个汉字（空格不计入字数）。"""
+        """把原始文字翻成中文标题,无标点,不超过 max_chars 个汉字(空格不计)。"""
         min_chars = max(max_chars - 3, max_chars * 3 // 4)
         glossary_block = ""
         if glossary:
             pairs = "; ".join(f"{s} → {t}" for s, t in glossary.items())
-            glossary_block = (
-                f" Use the following term glossary for consistent translation: {pairs}."
-            )
+            glossary_block = f" Use the following term glossary for consistent translation: {pairs}."
         system_msg = (
             "You are a professional Chinese localization editor for short video thumbnails. "
             "Your task: write a punchy Chinese thumbnail title that accurately reflects the video topic. "
@@ -654,28 +494,21 @@ class CoverEngine(LLMBaseEngine):
         if video_title.strip():
             user_parts.append(f"Video title: {video_title.strip()}")
         if video_description.strip():
-            desc = video_description.strip()[:400]
-            user_parts.append(f"Video description: {desc}")
+            user_parts.append(f"Video description: {video_description.strip()[:400]}")
         if raw_text.strip():
             user_parts.append(f"Thumbnail text (OCR): {raw_text.strip()}")
-        user_msg = "\n".join(user_parts) or raw_text
         messages = [
             {"role": "system", "content": system_msg},
-            {"role": "user", "content": user_msg},
+            {"role": "user", "content": "\n".join(user_parts) or raw_text},
         ]
         resp = self._ollama_chat_with_retry(
-            self.model,
-            model=model_name or self.model_name,
-            messages=messages,
-            options={"temperature": 0.3, "num_predict": max_chars * 4},
-            think=False,
+            self.model, model=model_name or self.model_name, messages=messages,
+            options={"temperature": 0.3, "num_predict": max_chars * 4}, think=False,
         )
         result = (resp.message.content or "").strip()
-        # 安全截断：若模型仍超出字数限制
         non_space = [ch for ch in result if ch != " "]
-        if len(non_space) > max_chars:
-            kept: list[str] = []
-            count = 0
+        if len(non_space) > max_chars:   # 安全截断
+            kept, count = [], 0
             for ch in result:
                 if ch == " ":
                     kept.append(ch)
@@ -686,42 +519,6 @@ class CoverEngine(LLMBaseEngine):
                     break
             result = "".join(kept).strip()
         return result
-
-    @staticmethod
-    def _build_position_prompt(
-        positions: list[dict[str, Any]],
-        text_boxes: list[list[float]] | None = None,
-    ) -> str:
-        lines = []
-        for p in positions:
-            t, b = p["title"], p["badge"]
-            lines.append(
-                f"  {p['id']} ({p['label']}): "
-                f"title=[{t[0]:.2f},{t[1]:.2f}→{t[2]:.2f},{t[3]:.2f}]  "
-                f"badge=[{b[0]:.2f},{b[1]:.2f}→{b[2]:.2f},{b[3]:.2f}]"
-            )
-
-        text_section = ""
-        if text_boxes:
-            boxes_str = "  ".join(
-                f"[{b[0]:.2f},{b[1]:.2f}→{b[2]:.2f},{b[3]:.2f}]" for b in text_boxes
-            )
-            text_section = f"Existing text regions (OCR, must not be covered):\n  {boxes_str}\n\n"
-
-        return (
-            "You are selecting the best position for a video thumbnail overlay.\n"
-            "Each option defines where title text and a small badge will be placed. "
-            "Coordinates are normalized (0.0–1.0), origin at top-left. Format: [x1,y1→x2,y2].\n\n"
-            "Positions:\n" + "\n".join(lines) + "\n\n"
-            + text_section
-            + "Evaluate each position using these two rules IN ORDER:\n"
-            "  1. AVOID EXISTING TEXT (highest priority): the overlay boxes must not overlap "
-            "the OCR text regions listed above.\n"
-            "  2. AVOID SUBJECT (secondary): avoid covering the main visual subject "
-            "(faces, characters, focal objects).\n"
-            "Select the position whose boxes best satisfy both rules, prioritising rule 1.\n"
-            "Reply with ONLY a single integer — the position ID (0–5). No explanation."
-        )
 
     @staticmethod
     def _build_color_prompt() -> str:
@@ -740,12 +537,8 @@ class CoverEngine(LLMBaseEngine):
     def _parse_id(raw: str, options: list[dict[str, Any]]) -> int:
         valid_ids = {int(o["id"]) for o in options}
         for m in re.finditer(r"\b(\d+)\b", raw):
-            candidate = int(m.group(1))
-            if candidate in valid_ids:
-                return candidate
-        logger.warning(
-            "CoverEngine: 无法从响应解析合法 id，回退到首个选项 raw=%s",
-            raw[:120],
-            layer="MODEL", component="CoverEngine",
-        )
+            if (c := int(m.group(1))) in valid_ids:
+                return c
+        logger.warning("CoverEngine: 无法解析合法 id,回退首项 raw=%s", raw[:120],
+                       layer="MODEL", component="CoverEngine")
         return int(options[0]["id"])
