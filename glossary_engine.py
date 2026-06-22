@@ -41,6 +41,14 @@ class GlossaryEngine(LLMBaseEngine):
         "top_p": 0.9,
         "num_ctx": 131072,
     }
+    # 术语提取/翻译不设条数上限(求全),但输出 token 必须给足 —— 否则 ollama 默认输出预算
+    # 偏小会把较长的词条列表/译文列表悄悄截断,"去上限"形同虚设。8192 行短文本足够覆盖
+    # 数百条术语;模型遇 EOS 自然停,设大无副作用。
+    _LIST_OUTPUT_TOKENS = 8192
+    # Pass 1 领域检测样本:跨全文均匀取若干段拼成(而非只截开头)。开场常是问候/赞助口播,
+    # 不含领域专名;头/中/尾均匀采样能稳定命中分散在正片里的专名,提高领域识别准确率。
+    _DETECT_SAMPLE_CHARS = 900     # 样本总规模(字符)
+    _DETECT_SAMPLE_WINDOWS = 3     # 均匀取这么多段(头/中/尾)
 
     _DEFAULT_KB_DIR = Path("data/knowledge")
     _KB_WRITE_LOCK: threading.Lock = threading.Lock()
@@ -158,6 +166,21 @@ class GlossaryEngine(LLMBaseEngine):
     # ── 内部工具 ───────────────────────────────────────────────────────────
 
     @staticmethod
+    def _sample_excerpt(text: str, total_chars: int, windows: int) -> str:
+        """跨全文均匀采样拼成检测样本:头/中/尾各取一段,避免只看开场套话漏掉领域专名。
+
+        短文本(≤ total_chars)直接整体返回。否则取 windows 个等距窗口(含首含尾),
+        每段 total_chars/windows 字符,用 ' … ' 连接。
+        """
+        text = text.strip()
+        if windows <= 1 or len(text) <= total_chars:
+            return text[:total_chars]
+        win = max(1, total_chars // windows)
+        span = len(text) - win
+        parts = [text[round(i * span / (windows - 1)):][:win] for i in range(windows)]
+        return " … ".join(p.strip() for p in parts if p.strip())
+
+    @staticmethod
     def _normalize_slug(raw: str) -> str:
         """将任意文本规范化为合法文件名 slug。"""
         slug = raw.lower().strip()
@@ -181,7 +204,9 @@ class GlossaryEngine(LLMBaseEngine):
         Returns:
             (domain_slug | None, description | None)
         """
-        excerpt = asr_text[:600]
+        excerpt = self._sample_excerpt(
+            asr_text, self._DETECT_SAMPLE_CHARS, self._DETECT_SAMPLE_WINDOWS
+        )
 
         if self._kb_descs:
             domain_list = "\n".join(
@@ -272,7 +297,8 @@ class GlossaryEngine(LLMBaseEngine):
     ) -> list[str]:
         """Pass 2：从 ASR 文本中提取需要一致翻译的原文词条。
 
-        只输出词条列表，不翻译。每行一个词条，最多 40 个。
+        只输出词条列表，不翻译。每行一个词条，**不设条数上限**——求全：精度由
+        领域过滤约束保证，召回不再被截断(专名密集的视频可超百条)。
         domain_context 来自 Pass 1 的领域描述，限定提取范围。
         """
         user_lines: list[str] = []
@@ -299,7 +325,8 @@ class GlossaryEngine(LLMBaseEngine):
         user_lines += [
             "",
             "Output ONLY the original terms, one per line. No translations. No bullets. No numbers.",
-            "Maximum 40 terms.",
+            "Be EXHAUSTIVE — list EVERY distinct qualifying term; do NOT stop early and do NOT cap the count.",
+            "Quality bar: include a term ONLY if it genuinely meets the criteria above; list each distinct term exactly once.",
             "",
             f"Full transcript:\n{asr_text}",
         ]
@@ -316,13 +343,19 @@ class GlossaryEngine(LLMBaseEngine):
             {"role": "user", "content": "\n".join(user_lines)},
         ]
 
-        raw: str = super()._infer_impl(messages)  # type: ignore
+        raw: str = super()._infer_impl(messages, num_predict=self._LIST_OUTPUT_TOKENS)  # type: ignore
         terms: list[str] = []
+        seen: set[str] = set()
         for line in raw.strip().splitlines():
             term = line.strip().strip("-•*1234567890. \t")
-            if term and len(term) <= 80:
-                terms.append(term)
-        return terms[:40]
+            if not term or len(term) > 80:
+                continue
+            key = term.lower()          # 大小写不敏感去重(无上限后重复项更需剔除)
+            if key in seen:
+                continue
+            seen.add(key)
+            terms.append(term)
+        return terms
 
     # ── Pass 3：KB 查询 + LLM 翻译 ───────────────────────────────────────
 
@@ -390,7 +423,7 @@ class GlossaryEngine(LLMBaseEngine):
             {"role": "user", "content": "\n".join(user_lines)},
         ]
 
-        raw: str = super()._infer_impl(messages)  # type: ignore
+        raw: str = super()._infer_impl(messages, num_predict=self._LIST_OUTPUT_TOKENS)  # type: ignore
         for line in raw.strip().splitlines():
             stripped = line.strip()
             if "::" not in stripped:

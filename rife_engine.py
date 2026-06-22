@@ -188,12 +188,16 @@ class RifeEngine(BaseModel):
                 )
                 local_method = "rife_interpolate"
             else:
-                # 加速：纯 ffmpeg setpts，完全不读帧到内存
+                # 加速：ffmpeg setpts 压时间戳 + fps 滤镜重采样到源帧率，完全不读帧到内存。
+                # 关键：setpts 只改 PTS、不丢帧，纯 setpts 输出是变帧率(帧数不变、PTS 压缩)；
+                # 后续 concat -c:v copy +genpts 会把这些多余帧按 CFR 重排，使该段实际播放变慢、
+                # 视频逐段落后音频(长视频后半段累计差数秒)。叠加 fps={源帧率} 强制丢帧到 CFR 网格，
+                # 帧数=target_count，与减速/原速段帧率一致，concat 才精确。
                 local_pts = round(1.0 / local_ratio, 6)
                 FfmpegTool.run([
                     "-i", str(local_in),
                     "-an",
-                    "-vf", f"setpts={local_pts}*(PTS-STARTPTS)",
+                    "-vf", f"setpts={local_pts}*(PTS-STARTPTS),fps={local_fps_str}",
                     "-c:v", local_encoder, "-preset", "fast",
                     *self._encoder_quality_args(local_encoder),
                     str(local_out),
