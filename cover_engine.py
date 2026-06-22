@@ -297,6 +297,7 @@ class CoverEngine(LLMBaseEngine):
     _MODEL_NAME = "gemma4:latest"        # 视觉任务(文字框/主体框/配色)
     _TEXT_MODEL_NAME = "qwen3.6:27b"     # 所有非视觉任务(标题翻译等)统一用此模型
     _THINK = False
+    _TITLE_MAX_ATTEMPTS = 3              # 标题超长时带反馈重写的最大尝试次数(1 次生成 + 2 次压缩)
 
     def _infer_impl(  # type: ignore[override]
         self,
@@ -473,7 +474,11 @@ class CoverEngine(LLMBaseEngine):
         video_description: str = "",
         glossary: "dict[str, str] | None" = None,
     ) -> str:
-        """把原始文字翻成中文标题,无标点,不超过 max_chars 个汉字(空格不计)。"""
+        """把原始素材改写成**完整通顺**的中文标题,无标点,目标 max_chars 汉字内(空格不计)。
+
+        超长时不硬截断(那会拦腰砍成残句),而是反馈给模型重写压缩;重试仍超长则返回
+        最短的完整候选(渲染层会等比缩小适配窄图)。绝不输出残句。
+        """
         min_chars = max(max_chars - 3, max_chars * 3 // 4)
         glossary_block = ""
         if glossary:
@@ -501,24 +506,37 @@ class CoverEngine(LLMBaseEngine):
             {"role": "system", "content": system_msg},
             {"role": "user", "content": "\n".join(user_parts) or raw_text},
         ]
-        resp = self._ollama_chat_with_retry(
-            self.model, model=model_name or self.model_name, messages=messages,
-            options={"temperature": 0.3, "num_predict": max_chars * 4}, think=False,
-        )
-        result = (resp.message.content or "").strip()
-        non_space = [ch for ch in result if ch != " "]
-        if len(non_space) > max_chars:   # 安全截断
-            kept, count = [], 0
-            for ch in result:
-                if ch == " ":
-                    kept.append(ch)
-                elif count < max_chars:
-                    kept.append(ch)
-                    count += 1
-                else:
-                    break
-            result = "".join(kept).strip()
-        return result
+
+        def _n(s: str) -> int:   # 汉字数(空格不计)
+            return sum(1 for ch in s if ch != " ")
+
+        # 超长不再硬截断(会拦腰砍断成残句),改为把超长结果反馈给模型重写成更短的完整句。
+        # 全程留存"最短的完整候选"兜底:重试仍超长时返回它(完整 > 合规),渲染层会等比缩小适配。
+        best = ""
+        for attempt in range(self._TITLE_MAX_ATTEMPTS):
+            resp = self._ollama_chat_with_retry(
+                self.model, model=model_name or self.model_name, messages=messages,
+                options={"temperature": 0.3 if attempt == 0 else 0.5,
+                         "num_predict": max_chars * 4}, think=False,
+            )
+            cand = (resp.message.content or "").strip()
+            if not cand:
+                continue
+            n = _n(cand)
+            if not best or n < _n(best):   # 保留最短的完整候选
+                best = cand
+            if n <= max_chars:
+                return cand
+            # 反馈超长事实,要求重写为完整短句(不许截断),进入下一轮
+            messages = messages + [
+                {"role": "assistant", "content": cand},
+                {"role": "user", "content": (
+                    f"The title \"{cand}\" has {n} Chinese characters, exceeding the {max_chars}-char limit. "
+                    f"Rewrite it as a COMPLETE, fluent title within {max_chars} characters — "
+                    "do NOT truncate; use shorter words or rephrase. Reply with ONLY the title."
+                )},
+            ]
+        return best
 
     @staticmethod
     def _build_color_prompt() -> str:
