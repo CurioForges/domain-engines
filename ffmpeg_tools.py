@@ -226,7 +226,7 @@ class FfmpegTools:
         """截取视频片段 span=(start, end)，仅视频流（无音轨）。
 
         reencode=False: stream copy（快，保留原编码）
-        reencode=True:  h264_nvenc 重编码（用于需要帧精确对齐的场景）
+        reencode=True:  h264_nvenc 重编码 + 严格 CFR（用于需要帧精确对齐的场景）
         """
         output = Path(output)
         output.parent.mkdir(parents=True, exist_ok=True)
@@ -236,13 +236,22 @@ class FfmpegTools:
         if duration <= 0:
             raise ValueError(f"extract_video_slice: 无效区间 start={start} end={end}")
         if reencode:
+            # 严格 CFR:仅 setpts 的 nvenc 输出**非严格 CFR**——会出现"幽灵包"(nb_frames 比实际
+            # 解码帧多 1、但时长只算解码帧)。concat 是 copy 拼包,幽灵包**同号累加**,上百段后
+            # 合并视频整体偏短、画面领先配音数秒(单段不可见,数百段才显)。叠加 fps 重采样到源
+            # 帧率 + -fps_mode cfr,令每段 帧数=时长×fps 精确一致,拼接零累计漂移。
+            rate = str(FfmpegTool.probe_video_stream(source).get("r_frame_rate") or "").strip()
+            vf = "setpts=PTS-STARTPTS"
+            if "/" in rate and rate.split("/")[0] not in ("", "0"):
+                vf += f",fps={rate}"
             FfmpegTool.run([
                 "-hwaccel", "cuda",
                 "-ss", str(start),
                 "-i", str(source),
                 "-t", str(duration),
                 "-an",
-                "-vf", "setpts=PTS-STARTPTS",
+                "-vf", vf,
+                "-fps_mode", "cfr",
                 "-c:v", "h264_nvenc", "-preset", "fast", "-rc", "vbr", "-cq", "18",
                 str(output),
             ])
