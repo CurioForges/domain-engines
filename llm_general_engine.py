@@ -28,6 +28,7 @@ class LLMGeneralEngine(LLMBaseEngine):
         history: Optional[list[dict]] = None,
         stream: bool = False,
         num_predict: Optional[int] = None,
+        images: Optional[list[str]] = None,
     ) -> str | Iterator[str]:
         """执行通用 LLM 推理。
 
@@ -37,6 +38,8 @@ class LLMGeneralEngine(LLMBaseEngine):
             history: 对话历史（可选）格式：[{"role": "user/assistant", "content": "..."}]
             stream: 是否流式输出
             num_predict: 最大输出 token 数（可选，含 thinking token）
+            images: 图片列表（base64 字符串或本地路径），传入则走视觉推理 ——
+                    需配合视觉模型使用，如 ``LLMGeneralEngine(model="gemma4:latest")``。
 
         Returns:
             - stream=False：完整回复（str）
@@ -50,6 +53,9 @@ class LLMGeneralEngine(LLMBaseEngine):
         if history:
             local_messages.extend(history)
 
-        local_messages.append({"role": "user", "content": prompt})
+        user_msg: dict = {"role": "user", "content": prompt}
+        if images:
+            user_msg["images"] = images   # ollama chat 按消息携带图片,视觉模型据此读图
+        local_messages.append(user_msg)
 
         return super()._infer_impl(local_messages, stream=stream, num_predict=num_predict)

@@ -621,6 +621,15 @@ class BaseModel(Generic[_R], abc.ABC):
             self._is_loaded = False
             self.model = None
             gc.collect()
+            # 统一兜底:释放后归还 GPU 缓存 —— 即使子类 _release_resources 漏调 empty_cache
+            # (或未重写),也能在任务完成时把显存还给驱动。局部 import:base 不强依赖 torch
+            # (API/ollama 类引擎无 torch 环境),缺失或无 CUDA 则静默跳过。
+            try:
+                import torch
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+            except Exception:
+                pass
             try:
                 with open("/proc/sys/vm/drop_caches", "w") as _f:
                     _f.write("3")
