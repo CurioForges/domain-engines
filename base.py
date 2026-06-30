@@ -220,6 +220,14 @@ def timed_infer_call(run_impl: _F) -> _F:
                 console_refresh_slot=local_slot,
             )
             finalize_console_refresh_line(slot=local_slot)
+            # 每次推理后回收无用缓存(中间张量/缓冲/CUDA 碎片/glibc 堆),避免「一次载入连续推理
+            # 几百次」时累积。此时 _infer_impl 的局部中间产物已出栈,返回值 local_result 仍被持有不受影响。
+            # 引擎可设类属性 _RECLAIM_AFTER_INFER=False 关闭(对超高频小推理省开销)。
+            if getattr(self, "_RECLAIM_AFTER_INFER", True):
+                try:
+                    self._reclaim_memory()
+                except Exception:  # noqa: BLE001
+                    pass
 
     return wrapper  # type: ignore[return-value]
 
@@ -384,6 +392,33 @@ class BaseModel(Generic[_R], abc.ABC):
         torch_cache_root.mkdir(parents=True, exist_ok=True)
         os.environ.setdefault("TORCH_HOME", str(torch_cache_root.resolve()))
 
+        # PaddleX(PaddleOCR 3.x 后端)官方模型缓存：落到 checkpoints/paddlex/official_models
+        paddlex_cache_root = Path("checkpoints") / "paddlex"
+        paddlex_cache_root.mkdir(parents=True, exist_ok=True)
+        os.environ.setdefault("PADDLE_PDX_CACHE_HOME", str(paddlex_cache_root.resolve()))
+
+    @staticmethod
+    def _reclaim_memory() -> None:
+        """回收无用缓存:Python 垃圾 + CUDA 缓存块 + glibc 堆,统一还给驱动/内核。
+
+        **每次推理后**与**卸载时**都调用:避免「一次载入、连续推理几百次」(如 TTS 逐句配音)时,
+        推理中间数据(张量/解码缓冲/CUDA 碎片/glibc 堆)在循环内一路累积到该引擎退出才释放。
+        局部 import:base 不强依赖 torch(API/ollama 类引擎无 torch),缺失或无 CUDA 则静默跳过。
+        """
+        import gc
+        gc.collect()
+        try:
+            import torch
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            import ctypes
+            ctypes.CDLL("libc.so.6").malloc_trim(0)
+        except Exception:  # noqa: BLE001
+            pass
+
     def __init__(self):
         self.model = None
         # 默认使用自动选卡；在真正加载前（__enter__）再解析为具体设备。
@@ -535,6 +570,7 @@ class BaseModel(Generic[_R], abc.ABC):
     @timed_load_call
     def load(self, device_id: Optional[str] = None) -> None:
         """加载模型资源（含与 infer 一致的 stderr 计时行）。"""
+        BaseModel._ensure_model_cache_env()   # 直调 load()（不走 with）也保证模型缓存指向 checkpoints/hf_cache
         self._load_impl(device_id)
 
     @abc.abstractmethod
@@ -620,22 +656,11 @@ class BaseModel(Generic[_R], abc.ABC):
             self._release_resources()
             self._is_loaded = False
             self.model = None
-            gc.collect()
-            # 统一兜底:释放后归还 GPU 缓存 —— 即使子类 _release_resources 漏调 empty_cache
-            # (或未重写),也能在任务完成时把显存还给驱动。局部 import:base 不强依赖 torch
-            # (API/ollama 类引擎无 torch 环境),缺失或无 CUDA 则静默跳过。
-            try:
-                import torch
-                if torch.cuda.is_available():
-                    torch.cuda.empty_cache()
-            except Exception:
-                pass
-            try:
-                with open("/proc/sys/vm/drop_caches", "w") as _f:
-                    _f.write("3")
-            except OSError:
-                pass
-            
+            # 统一回收:gc + 归还 GPU 缓存 + malloc_trim 把 glibc 堆还给内核。
+            # (即使子类 _release_resources 漏调 empty_cache 也兜底;glibc 默认把 free 内存留在
+            #  arena 复用致 RSS 只升不降,7×24 多模型轮转下会累积,malloc_trim 强制收缩。)
+            self._reclaim_memory()
+
     def _release_resources(self) -> None:
         """子类重写此方法执行具体的清理操作。
         示例：del self.model; torch.cuda.empty_cache()

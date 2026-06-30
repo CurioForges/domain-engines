@@ -1,7 +1,14 @@
-"""PaddleOCR 文字检测引擎。
+"""PaddleOCR 文字检测+识别引擎(PaddleOCR 3.x / PP-OCRv6 统一多语种)。
 
 职责：检测图片中的文字区域，返回 bounding box、识别文本与置信度。
-主要用于封面图文字区域定位，供后续 inpaint + 文字替换流程使用。
+主要用于封面图文字提取与乱码校验。
+
+PP-OCRv6 是统一多语种识别模型（简中/繁中/英文/日文/拼音等一个模型），**无需按 lang 分模型**，
+中英混排一次读出。模型由 PaddleX 自动下载到 checkpoints/paddlex/official_models
+（见 BaseModel._ensure_model_cache_env 设的 PADDLE_PDX_CACHE_HOME）。
+
+本机 oneDNN(mkldnn) 在新 PIR 执行器上有 `ConvertPirAttribute2RuntimeAttribute` 未实现 bug
+（onednn_instruction.cc），故 **强制 enable_mkldnn=False** 关掉 oneDNN 绕过（CPU 推理，略慢，输出一致）。
 """
 from __future__ import annotations
 
@@ -10,11 +17,10 @@ from typing import Optional, Union
 
 from .base import BaseModel
 from src.common import logger
-from src.common.config import get_models_dir
 
 
 class PaddleOCREngine(BaseModel):
-    """PaddleOCR 文字检测 + 识别引擎。
+    """PaddleOCR 3.x 文字检测 + 识别引擎(PP-OCRv6 统一多语种)。
 
     用法：
         with PaddleOCREngine() as engine:
@@ -27,41 +33,37 @@ class PaddleOCREngine(BaseModel):
     regions 按面积从大到小排序，方便直接取 [0] 拿最大文字块。
     """
 
-    _MODEL_NAME = "paddleocr-v3"
-    # PaddleOCR 是 CPU 推理为主，不占 GPU，device 标记为 cpu
+    _MODEL_NAME = "paddleocr-v6"
+    # PaddleOCR 默认 CPU 推理，不占 GPU
     _LOAD_PROGRESS_REFRESH_SEC: float = 0.0
     _INFER_PROGRESS_REFRESH_SEC: float = 0.0
 
-    def __init__(
-        self,
-        lang: str = "en",
-        use_gpu: bool = False,
-    ) -> None:
+    def __init__(self, use_gpu: bool = False) -> None:
         """
         Args:
-            lang:    识别语言，封面英文标题用 "en"，中英混排用 "ch"。
-            use_gpu: 是否使用 GPU 加速（通常 CPU 已足够快）。
+            use_gpu: 是否用 GPU 推理（CPU 通常已足够快；oneDNN 仅 CPU 路径，GPU 不受 bug 影响）。
         """
         super().__init__()
         self.model_name = self._MODEL_NAME
-        self._lang = lang
         self._use_gpu = use_gpu
-        self.device = "cpu" if not use_gpu else "auto"
+        self.device = "gpu" if use_gpu else "cpu"
 
     def _load_impl(self, device_id: Optional[str] = None) -> None:
         from paddleocr import PaddleOCR  # type: ignore[import]
 
-        paddle_dir = get_models_dir() / "paddleocr"
+        # 跳过 PaddleX 的模型源连通性探测（国内环境直连探测慢）
+        import os
+        os.environ.setdefault("PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK", "True")
+
         self.model = PaddleOCR(
-            use_angle_cls=True,   # 支持旋转文字检测
-            lang=self._lang,
-            use_gpu=self._use_gpu,
-            det_model_dir=str(paddle_dir / "det" / self._lang),
-            rec_model_dir=str(paddle_dir / "rec" / self._lang),
-            cls_model_dir=str(paddle_dir / "cls"),
+            device=self.device,
+            enable_mkldnn=False,            # 关 oneDNN，绕过本机 PIR onednn_instruction 未实现 bug
+            use_doc_orientation_classify=False,  # 封面无需整图方向矫正
+            use_doc_unwarping=False,             # 封面无需去扭曲
+            use_textline_orientation=True,       # 仍支持旋转文字行
         )
-        self._model_source = f"paddleocr/{self._lang}"
-        self._model_cache_path = str(paddle_dir.resolve())
+        self._model_source = "paddleocr/PP-OCRv6"
+        self._model_cache_path = os.environ.get("PADDLE_PDX_CACHE_HOME", "checkpoints/paddlex")
 
     def _infer_impl(  # type: ignore[override]
         self,
@@ -90,23 +92,30 @@ class PaddleOCREngine(BaseModel):
         if not src.exists():
             raise FileNotFoundError(f"图片不存在: {src}")
 
-        raw = self.model.ocr(str(src), cls=True)
+        results = self.model.predict(str(src))
 
         regions: list[dict] = []
-        # PaddleOCR 返回 list[list[list]]，最外层是页（单图只有一页）
-        for page in (raw or []):
-            for item in (page or []):
-                points, (text, confidence) = item
-                # 轴对齐外接矩形
-                xs = [p[0] for p in points]
-                ys = [p[1] for p in points]
-                x1, y1, x2, y2 = min(xs), min(ys), max(xs), max(ys)
+        # 3.x:predict 返回 list（单图一个结果），每个含 rec_texts / rec_scores / rec_polys（四边形）
+        for res in (results or []):
+            data = res if isinstance(res, dict) else getattr(res, "json", {}).get("res", {})
+            texts = data.get("rec_texts", []) or []
+            scores = data.get("rec_scores", []) or []
+            polys = data.get("rec_polys", data.get("dt_polys", [])) or []
+            for i, text in enumerate(texts):
+                pts = polys[i] if i < len(polys) else []
+                points = [[float(p[0]), float(p[1])] for p in pts]
+                if points:
+                    xs = [p[0] for p in points]
+                    ys = [p[1] for p in points]
+                    x1, y1, x2, y2 = min(xs), min(ys), max(xs), max(ys)
+                else:
+                    x1 = y1 = x2 = y2 = 0.0
                 area = (x2 - x1) * (y2 - y1)
                 regions.append({
                     "text":       str(text),
-                    "confidence": float(confidence),
+                    "confidence": float(scores[i]) if i < len(scores) else 0.0,
                     "bbox":       {"x1": x1, "y1": y1, "x2": x2, "y2": y2},
-                    "points":     [[float(x), float(y)] for x, y in points],
+                    "points":     points,
                     "area":       float(area),
                 })
 
