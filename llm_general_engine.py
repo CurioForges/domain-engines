@@ -39,7 +39,8 @@ class LLMGeneralEngine(LLMBaseEngine):
             stream: 是否流式输出
             num_predict: 最大输出 token 数（可选，含 thinking token）
             images: 图片列表（base64 字符串或本地路径），传入则走视觉推理 ——
-                    需配合视觉模型使用，如 ``LLMGeneralEngine(model="gemma4:latest")``。
+                    需配合视觉模型使用，如 ``LLMGeneralEngine(model="gemma4:12b")``
+                    （注意:gemma4:latest 在 ollama 下视觉损坏,会答"请提供图片",勿用）。
 
         Returns:
             - stream=False：完整回复（str）
