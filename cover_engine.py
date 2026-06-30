@@ -164,11 +164,19 @@ class CoverEngine:
     # ── ④' OCR 校验:文本近重复(叠印)+ 主标题正确性(错字),共用一次 OCR ──────────
     @staticmethod
     def _ocr_lines(ocr: Any, image_path: Path) -> list[str]:
-        """OCR 抠出图中文字行(conf≥0.5、≥3字),供近重复与主标题校验共用(一张图只 OCR 一次)。异常返回空。"""
+        """OCR 抠出图中文字行(conf≥0.5、≥3字),**按阅读顺序(从上到下、从左到右)** 返回,
+        供近重复(顺序无关)与主标题校验(顺序相关)共用。一张图只 OCR 一次,异常返回空。
+
+        注意必须重排:引擎默认按【面积】排序,会把大标题的后半行排到前半行之前,导致主标题
+        被拆成两行时拼接顺序错乱、错字校验误判;按 y(量化分行)+ x 重排为阅读顺序即可消除。
+        **不按长度过滤**:主标题可能被排版拆出 2 字短行(如「木盒」),滤掉会让覆盖率虚低误判;
+        短碎片对主标题拼接无害,叠印判断里再单独滤短(见 _is_dup)。
+        """
         try:
-            regions = ocr.infer(Path(image_path)).get("regions", [])
-            return [str(r["text"]) for r in regions
-                    if r.get("confidence", 0) >= 0.5 and len(str(r["text"])) >= 3]
+            regions = [r for r in ocr.infer(Path(image_path)).get("regions", [])
+                       if r.get("confidence", 0) >= 0.5 and str(r.get("text", "")).strip()]
+            regions.sort(key=lambda r: (round(r["bbox"]["y1"] / 24), r["bbox"]["x1"]))
+            return [str(r["text"]) for r in regions]
         except Exception:  # noqa: BLE001
             return []
 
@@ -180,9 +188,10 @@ class CoverEngine:
         (如 "Blender建模水流程"≈"Blender建模流程"相似 0.96,而干净封面任意两行最高仅 ~0.25。)
         """
         import difflib
-        for i in range(len(texts)):
-            for j in range(i + 1, len(texts)):
-                if difflib.SequenceMatcher(None, texts[i], texts[j]).ratio() >= _DUP_SIM:
+        cand = [t for t in texts if len(t) >= 3]   # 短碎片(≤2字)不参与叠印判断,避免噪声误判
+        for i in range(len(cand)):
+            for j in range(i + 1, len(cand)):
+                if difflib.SequenceMatcher(None, cand[i], cand[j]).ratio() >= _DUP_SIM:
                     return True
         return False
 
@@ -192,6 +201,8 @@ class CoverEngine:
 
         干净渲染的错字 OCR 会如实读对(读穿只发生在糊烂像素上),故此处对错字可靠;
         只校主标题(最大最完整,避开副标题漏字的误报)。OCR 没读到任何文字时不判(默认合格,交给视觉段)。
+        texts 已按阅读顺序排列(见 _ocr_lines):主标题被排版拆成多行时,拼接顺序仍与标题一致,
+        有序 LCS 不会因拆行而误判——只有真·错字/缺字才会拉低覆盖率。
         """
         import difflib
         main = (main or "").strip()
