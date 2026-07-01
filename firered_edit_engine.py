@@ -5,7 +5,7 @@ Qwen-Image-Edit-2511 基座(vae/text_encoder,与 FireRed 自带件 sha256 逐字
 **Q4_K_M GGUF** transformer + **Lightning** LoRA(仅8步加速,省显存)。
 
 双卡(2×16G):transformer(GGUF,~13G)→ cuda:1;text_encoder(8bit)+ vae → cuda:0;跨卡 forward 桥接。
-推理:cfg=4 + 负面提示 + Lightning 8 步(8步cfg4 实测无乱码、~163s/比例);**必须给明确译文**(通用"改成中文"会乱码,见 docs/cover-localization.md)。
+推理:cfg=2 + 负面提示 + Lightning 8 步(~163s/比例);**必须给明确译文**(通用"改成中文"会乱码,见 docs/cover-localization.md)。
 
 权重需预先经镜像下到 checkpoints/hf_cache/firered/(直连 HF 大文件会卡,用 hf-mirror.com + wget -c)。
 依赖:diffusers(QwenImageEditPlusPipeline + GGUF)+ gguf + bitsandbytes + peft;需 2 张 ≥16G CUDA 卡。
@@ -32,8 +32,8 @@ class FireRedEditEngine(BaseModel):
 
     _DIT_DEVICE = "cuda:1"        # transformer(GGUF)
     _TE_DEVICE = "cuda:0"         # text_encoder(8bit)+ vae
-    _STEPS = 8                    # Lightning 8 步(配 cfg=4 高引导,文字干净;~163s/比例)
-    _CFG = 4.0                    # 高引导 + 负面:文字遵循最强、乱码最少
+    _STEPS = 8                    # Lightning 8 步(配 cfg=2,文字干净;~163s/比例)
+    _CFG = 2.0                    # 中等引导 + 负面:生产实测 cfg=2 更稳(cfg=4 偏硬),配 8 步 Lightning
     _NEG = ("乱码, 错别字, 多余文字, 文字模糊, 模糊, 低质量, "
             "文字与背景同色, 文字融入背景看不清, 文字对比过低, "
             "主体大幅变色, 主体偏色, 主体颜色改变")   # 允许风格化,但禁止主体大幅变色 / 文字低对比
@@ -158,7 +158,7 @@ class FireRedEditEngine(BaseModel):
         """按 instruction 编辑一张图 → {"image": PIL[, "output": 路径]}。
 
         input_data:图片路径或 PIL.Image;instruction:明确编辑指令(必填);size:输出尺寸;
-        steps/cfg:覆盖默认(默认 8 步、cfg=4,cfg>1 时启用负面提示);seed:随机种(乱码重试时换种)。
+        steps/cfg:覆盖默认(默认 8 步、cfg=2,cfg>1 时启用负面提示);seed:随机种(乱码重试时换种)。
         每次调用都用全新 generator(同 seed 即确定),各次推理相互独立、无状态残留。
         """
         import torch

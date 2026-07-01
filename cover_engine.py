@@ -7,7 +7,7 @@
 
 为何不逐字直译(见 docs/cover-localization.md):逐字直译出的孤立短词(如"建模""角色")FireRed 会渲糊
 ("建建");由 27b 综合生成连贯的主/副/辅标题,再让 FireRed 自由排版,文字更稳、版面更像真封面。
-图像部分全程 FireRed 8 步 + cfg=4(高引导,文字少乱码)。
+图像部分全程 FireRed 8 步 + cfg=2(生产实测更稳,文字少乱码)。
 
 依赖:PaddleOCREngine + LLMGeneralEngine(ollama 27b)+ FireRedEditEngine(双卡 GGUF)。
 """
