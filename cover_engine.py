@@ -213,6 +213,27 @@ class CoverEngine:
         lcs = sum(b.size for b in sm.get_matching_blocks())
         return (lcs / len(main)) >= _TITLE_MIN
 
+    # 基准安全阈值:用其像素数作为「最大安全像素预算」,避免大画幅触发注意力 O(n²) OOM
+    _BASE_SAFE_SIZE: tuple[int, int] = (1280, 720)   # → 预算 921600 像素
+
+    @staticmethod
+    def _img_size(size: tuple[int, int]) -> tuple[int, int]:
+        """把目标尺寸缩成「预算内最大安全尺寸」:保持宽高比,总像素 ≤ 基准预算(1280×720=921600),
+        宽高均向下取 8 的倍数(扩散模型/VAE 下采样要求)。让各画幅拿到相近且不 OOM 的分辨率。
+
+        等比缩放到预算(输入小于预算会放大、大于会缩小,取预算内最大),再把宽高各向下取到 8 的倍数
+        (只减不增 → 保证 ≤ 预算)。传入非法尺寸返回最小合法 (8, 8)。
+        """
+        import math
+        w0, h0 = size
+        if w0 <= 0 or h0 <= 0:
+            return (8, 8)
+        max_pixels = CoverEngine._BASE_SAFE_SIZE[0] * CoverEngine._BASE_SAFE_SIZE[1]
+        scale = math.sqrt(max_pixels / (w0 * h0))
+        w = max(8, int(w0 * scale) // 8 * 8)
+        h = max(8, int(h0 * scale) // 8 * 8)
+        return (w, h)
+
     # ── 推理入口(图必需;context 可选)─────────────────────────────────────────
     def infer(self, input_data: str | Path, output: str | Path | None = None,
               context: str = "", **_ignored: Any) -> dict[str, Any]:
@@ -249,7 +270,12 @@ class CoverEngine:
             with FireRedEditEngine() as fr:
                 for key, ((w, h), suffix) in pending.items():
                     instr = self._instruction(title, _RATIO_LABELS[key])
-                    cover = fr.infer(input_data=str(raw), instruction=instr, size=(w, h), seed=seed)["image"]
+                    # 在「预算内最大安全尺寸」上生成(同比例、更高分辨率、防 O(n²) OOM),再缩回目标画幅
+                    gen_size = self._img_size((w, h))
+                    cover = fr.infer(input_data=str(raw), instruction=instr, size=gen_size, seed=seed)["image"]
+                    if cover.size != (w, h):
+                        from PIL import Image
+                        cover = cover.resize((w, h), Image.Resampling.LANCZOS)
                     out_path = primary.with_stem(primary.stem + suffix) if suffix else primary
                     cover.save(out_path, "JPEG", quality=95)
                     outputs[key] = out_path
