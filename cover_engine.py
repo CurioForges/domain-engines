@@ -122,7 +122,9 @@ class CoverEngine:
         style = title.get("style") or ""
         style_line = (f"整体视觉风格基调统一为:{style}(仅作背景与配色的整体基调,保持画面简洁);"
                       if style else "")
-        return (f"移除画面中所有原有文字;将画面重构为{ratio_label}画幅;"
+        return (f"移除画面中所有原有文字;将画面重构为{ratio_label}画幅——"
+                "**重新排布构图而非裁切**:所有文字与画面主体必须完整落在画幅内、与画布边缘保留明显安全边距,"
+                "不得把原构图直接裁切塞入、不得让文字贴边或被画面边缘切断;"
                 f"{style_line}"
                 f"为这张封面设计中文标题排版——{clause};"
                 "主标题超大最醒目、主次层次分明,版面**干净克制、留白充足**;"
@@ -161,11 +163,11 @@ class CoverEngine:
         except Exception:  # noqa: BLE001
             return True
 
-    # ── ④' OCR 校验:文本近重复(叠印)+ 主标题正确性(错字),共用一次 OCR ──────────
+    # ── ④' OCR 校验:近重复(叠印)+ 主标题(错字)+ 贴边(裁切),共用一次 OCR ────────
     @staticmethod
-    def _ocr_lines(ocr: Any, image_path: Path) -> list[str]:
-        """OCR 抠出图中文字行(conf≥0.5、≥3字),**按阅读顺序(从上到下、从左到右)** 返回,
-        供近重复(顺序无关)与主标题校验(顺序相关)共用。一张图只 OCR 一次,异常返回空。
+    def _ocr_regions(ocr: Any, image_path: Path) -> list[dict]:
+        """OCR 一次抠出文字区域(conf≥0.5、非空),**按阅读顺序(从上到下、从左到右)** 返回,
+        供近重复(文本)、主标题校验(文本,顺序相关)与贴边裁切(bbox)三项共用。异常返回空。
 
         注意必须重排:引擎默认按【面积】排序,会把大标题的后半行排到前半行之前,导致主标题
         被拆成两行时拼接顺序错乱、错字校验误判;按 y(量化分行)+ x 重排为阅读顺序即可消除。
@@ -176,9 +178,26 @@ class CoverEngine:
             regions = [r for r in ocr.infer(Path(image_path)).get("regions", [])
                        if r.get("confidence", 0) >= 0.5 and str(r.get("text", "")).strip()]
             regions.sort(key=lambda r: (round(r["bbox"]["y1"] / 24), r["bbox"]["x1"]))
-            return [str(r["text"]) for r in regions]
+            return regions
         except Exception:  # noqa: BLE001
             return []
+
+    @staticmethod
+    def _edge_cut(regions: list[dict], size: tuple[int, int], margin: int = 4) -> bool:
+        """任一文字框(≥2字)贴到画布边缘(±margin px)→ 判定内容被裁切(BAD)。
+
+        FireRed 是编辑模型,倾向保留原像素布局:目标画幅比原图窄时,偶尔不按指令重构、
+        而是把宽构图直接塞进窄画布,两侧文字被切在边上(bbox x1=0 / x2=W)。切了半个的字
+        OCR 仍能认出、视觉模型也觉得干净,主标题/视觉两段都拦不住;贴边是裁切的几何铁证。
+        """
+        w, h = size
+        for r in regions:
+            if len(str(r.get("text", "")).strip()) < 2:
+                continue
+            b = r["bbox"]
+            if b["x1"] <= margin or b["x2"] >= w - margin or b["y1"] <= margin or b["y2"] >= h - margin:
+                return True
+        return False
 
     @staticmethod
     def _is_dup(texts: list[str]) -> bool:
@@ -279,24 +298,27 @@ class CoverEngine:
                     out_path = primary.with_stem(primary.stem + suffix) if suffix else primary
                     cover.save(out_path, "JPEG", quality=95)
                     outputs[key] = out_path
-            # 段一:OCR 一次,同时查「文本近重复(叠印)」+「主标题正确性(错字)」(CPU)
-            dup_bad, title_bad = set(), set()
+            # 段一:OCR 一次,同时查「近重复(叠印)」+「主标题(错字)」+「贴边(裁切)」(CPU)
+            dup_bad, title_bad, cut_bad = set(), set(), set()
             with PaddleOCREngine() as ocr:
-                for key in pending:
-                    lines = self._ocr_lines(ocr, outputs[key])
+                for key, ((w, h), _) in pending.items():
+                    regions = self._ocr_regions(ocr, outputs[key])
+                    lines = [str(r["text"]) for r in regions]
                     if self._is_dup(lines):
                         dup_bad.add(key)
                     if not self._title_ok(lines, title["main"]):
                         title_bad.add(key)
+                    if self._edge_cut(regions, (w, h)):
+                        cut_bad.add(key)
             # 段二:视觉模型诊断糊烂/残缺/低对比等渲染乱码(GPU)
             vis_bad: set = set()
             with LLMGeneralEngine(model=_VISION) as vlm:
                 vis_bad = {key for key in pending if not self._check(vlm, outputs[key], title)}
-            bad = dup_bad | title_bad | vis_bad   # 并集 = 需要重试的图片
+            bad = dup_bad | title_bad | cut_bad | vis_bad   # 并集 = 需要重试的图片
             if bad:
                 last = attempt >= len(_SEEDS) - 1
-                logger.info("CoverEngine: 乱码校验未过 %s(seed=%d 视觉=%s 重复=%s 错字=%s)%s", sorted(bad),
-                            seed, sorted(vis_bad), sorted(dup_bad), sorted(title_bad),
+                logger.info("CoverEngine: 乱码校验未过 %s(seed=%d 视觉=%s 重复=%s 错字=%s 裁切=%s)%s", sorted(bad),
+                            seed, sorted(vis_bad), sorted(dup_bad), sorted(title_bad), sorted(cut_bad),
                             "(已达上限,保留当前)" if last else "→ 重试",
                             layer="MODEL", component="CoverEngine")
             pending = {key: pending[key] for key in bad}
