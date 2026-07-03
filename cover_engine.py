@@ -35,6 +35,10 @@ _VISION = "gemma4:12b"    # 乱码校验用的视觉模型
 _SEEDS = (0, 1, 2)        # 生成 + 乱码重试用的种子序列(最多 3 次尝试)
 _DUP_SIM = 0.6            # OCR 文本近重复阈值:任意两行字符相似度≥此值→判定叠印乱码
 _TITLE_MIN = 0.9         # 主标题字符覆盖率下限:OCR 读出的主标题覆盖率<此值→判定主标题有错字/缺字
+# 四维质量评分权重(按重要性排序、归一化和=1):每维通过得满权重,总分>_Q_PASS 才通过。
+# 阈值 0.8:错字(0.6)/裁切(0.7)/重复(0.8)任一独败即重试;仅视觉(0.9,权重最低、易误报)独败宽容放行
+_Q_WEIGHTS = {"错字": 0.4, "裁切": 0.3, "重复": 0.2, "视觉": 0.1}
+_Q_PASS = 0.8
 
 
 class CoverEngine:
@@ -215,22 +219,22 @@ class CoverEngine:
         return False
 
     @staticmethod
-    def _title_ok(texts: list[str], main: str) -> bool:
-        """主标题字符覆盖率≥_TITLE_MIN 为合格;低于则主标题渲出错字/缺字(BAD)。
+    def _title_cov(texts: list[str], main: str) -> float:
+        """主标题字符覆盖率(0~1):≥_TITLE_MIN 视为「错字」维度合格。
 
         干净渲染的错字 OCR 会如实读对(读穿只发生在糊烂像素上),故此处对错字可靠;
-        只校主标题(最大最完整,避开副标题漏字的误报)。OCR 没读到任何文字时不判(默认合格,交给视觉段)。
-        texts 已按阅读顺序排列(见 _ocr_lines):主标题被排版拆成多行时,拼接顺序仍与标题一致,
+        只校主标题(最大最完整,避开副标题漏字的误报)。OCR 没读到任何文字时不判(返回 1,交给视觉段)。
+        texts 已按阅读顺序排列(见 _ocr_regions):主标题被排版拆成多行时,拼接顺序仍与标题一致,
         有序 LCS 不会因拆行而误判——只有真·错字/缺字才会拉低覆盖率。
         """
         import difflib
         main = (main or "").strip()
         if len(main) < 2 or not texts:
-            return True
+            return 1.0
         full = "".join(texts)
         sm = difflib.SequenceMatcher(None, main, full)
         lcs = sum(b.size for b in sm.get_matching_blocks())
-        return (lcs / len(main)) >= _TITLE_MIN
+        return lcs / len(main)
 
     # 基准安全阈值:用其像素数作为「最大安全像素预算」,避免大画幅触发注意力 O(n²) OOM
     _BASE_SAFE_SIZE: tuple[int, int] = (1280, 720)   # → 预算 921600 像素
@@ -278,8 +282,8 @@ class CoverEngine:
                     title["main"], title["sub"], title["aux"], title["style"],
                     layer="MODEL", component="CoverEngine")
 
-        # ③ 生成 + ④ 三段式乱码校验重试(并集,任一判 BAD 即换种重试):
-        #    OCR 近重复→叠印;OCR 主标题覆盖率→错字;视觉模型→糊烂/残缺/低对比。
+        # ③ 生成 + ④ 四维加权质量评分重试(错字0.4/裁切0.3/重复0.2/视觉0.1,总分>0.8 通过):
+        #    OCR 主标题覆盖率→错字;文字框贴边→裁切;近重复行→叠印;视觉模型→糊烂/残缺/低对比。
         #    逐 seed 升级;FireRed/OCR/视觉模型分时加载省显存;各次推理用全新 generator 相互独立)
         outputs: dict[str, Any] = {}
         pending = {key: (wh, suffix) for key, wh, suffix in _RATIOS}   # 待生成/重试的比例
@@ -298,29 +302,34 @@ class CoverEngine:
                     out_path = primary.with_stem(primary.stem + suffix) if suffix else primary
                     cover.save(out_path, "JPEG", quality=95)
                     outputs[key] = out_path
-            # 段一:OCR 一次,同时查「近重复(叠印)」+「主标题(错字)」+「贴边(裁切)」(CPU)
-            dup_bad, title_bad, cut_bad = set(), set(), set()
+            # 四维质量评分:段一 OCR 一次测「错字/裁切/重复」(CPU),段二视觉模型测「视觉」(GPU);
+            # 每维通过得满权重(错字0.4>裁切0.3>重复0.2>视觉0.1),总分>_Q_PASS 通过,否则换 seed 重试
+            dims: dict[str, dict[str, bool]] = {}
             with PaddleOCREngine() as ocr:
                 for key, ((w, h), _) in pending.items():
                     regions = self._ocr_regions(ocr, outputs[key])
                     lines = [str(r["text"]) for r in regions]
-                    if self._is_dup(lines):
-                        dup_bad.add(key)
-                    if not self._title_ok(lines, title["main"]):
-                        title_bad.add(key)
-                    if self._edge_cut(regions, (w, h)):
-                        cut_bad.add(key)
-            # 段二:视觉模型诊断糊烂/残缺/低对比等渲染乱码(GPU)
-            vis_bad: set = set()
+                    dims[key] = {
+                        "错字": self._title_cov(lines, title["main"]) >= _TITLE_MIN,
+                        "裁切": not self._edge_cut(regions, (w, h)),
+                        "重复": not self._is_dup(lines),
+                    }
             with LLMGeneralEngine(model=_VISION) as vlm:
-                vis_bad = {key for key in pending if not self._check(vlm, outputs[key], title)}
-            bad = dup_bad | title_bad | cut_bad | vis_bad   # 并集 = 需要重试的图片
-            if bad:
-                last = attempt >= len(_SEEDS) - 1
-                logger.info("CoverEngine: 乱码校验未过 %s(seed=%d 视觉=%s 重复=%s 错字=%s 裁切=%s)%s", sorted(bad),
-                            seed, sorted(vis_bad), sorted(dup_bad), sorted(title_bad), sorted(cut_bad),
-                            "(已达上限,保留当前)" if last else "→ 重试",
-                            layer="MODEL", component="CoverEngine")
+                for key in pending:
+                    dims[key]["视觉"] = self._check(vlm, outputs[key], title)
+            bad: set = set()
+            last = attempt >= len(_SEEDS) - 1
+            for key, d in dims.items():
+                score = sum(_Q_WEIGHTS[k] for k, ok in d.items() if ok)
+                detail = " ".join(f"{k}{'✓' if ok else '✗'}" for k, ok in d.items())
+                if score > _Q_PASS:
+                    logger.info("CoverEngine: 质量评分 %s=%.2f 通过(seed=%d %s)", key, score, seed,
+                                detail, layer="MODEL", component="CoverEngine")
+                else:
+                    bad.add(key)
+                    logger.info("CoverEngine: 质量评分 %s=%.2f 未过(seed=%d %s)%s", key, score, seed,
+                                detail, "(已达上限,保留当前)" if last else "→ 重试",
+                                layer="MODEL", component="CoverEngine")
             pending = {key: pending[key] for key in bad}
 
         zh_title = " ".join(t for t in (title["main"], title["sub"]) if t).strip()
