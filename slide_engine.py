@@ -1,8 +1,9 @@
 """SlideEngine:简报版面片段引擎——传入文本内容,自动排版成 1080p 版面卡并输出视频片段。
 
-职责单一:结构化文本 → 版面卡(HTML 设计系统 + Playwright 截图)→ 带轻运动的无声视频片段
-(ffmpeg zoompan;音频由管线合成 TTS 后再混)。供 news_digest 等管线逐条产出片段,
-片段间转场由装配步骤(ffmpeg xfade)负责——本引擎只做"一段文本 → 一个片段"这一件事。
+职责单一:结构化文本 → 版面卡(HTML 设计系统 + Playwright 截图)→ 无声视频片段。
+画面整体静止,仅品牌区一组声波条在固定位置循环(逐帧步进截取 1 个周期 + stream_loop 铺满时长);
+音频由管线合成 TTS 后再混。片段间转场由装配步骤(ffmpeg xfade)负责——
+本引擎只做"一段文本 → 一个片段"这一件事。
 
 自动排版规则(设计基因锁在模板 CSS 里,内容只决定用哪种版式):
   - 卡型:``kind`` 显式指定,缺省按 index 推断(第 1 条 → headline 头条卡,其余 → item 条目卡);
@@ -33,6 +34,7 @@ from src.common import logger
 
 _W, _H = 1920, 1080
 _FPS = 30
+_LOOP_SEC = 1.2   # 唯一动效(声波条)的循环周期;画面其余部分完全静止
 
 # 主题色:头条卡橙、条目卡青(卡型库扩展时在此登记)
 _ACCENT = {"headline": "#fb923c", "item": "#38bdf8"}
@@ -54,6 +56,14 @@ _TEMPLATE = """<!doctype html><html><head><meta charset="utf-8"><style>
   .brand { font-size:30px; font-weight:800; letter-spacing:.35em; color:#7dd3fc; white-space:nowrap; }
   .rule { flex:1; height:1px; background:linear-gradient(90deg,rgba(125,211,252,.5),transparent); }
   .date { font-size:26px; color:#94a3b8; letter-spacing:.12em; white-space:nowrap; }
+  /* 唯一的动效元素:品牌区旁的三根声波条,固定位置循环(周期 1.2s,画面其余部分完全静止) */
+  .beat { display:flex; align-items:flex-end; gap:5px; height:26px; margin-left:6px; }
+  .beat i { width:6px; border-radius:3px; background:#38bdf8; height:100%; transform-origin:bottom;
+    animation:beat 1.2s ease-in-out infinite; }
+  .beat i:nth-child(1) { animation-delay:0s; }
+  .beat i:nth-child(2) { animation-delay:-.4s; }
+  .beat i:nth-child(3) { animation-delay:-.8s; }
+  @keyframes beat { 0%,100% { transform:scaleY(.30); opacity:.65; } 50% { transform:scaleY(1); opacity:1; } }
   .tag { display:inline-flex; align-items:center; gap:14px; margin:64px 0 0 96px; position:relative;
     font-size:30px; font-weight:700; color:#0b1220; background:__ACCENT__; padding:10px 28px; border-radius:10px; }
   .cols { display:flex; gap:56px; padding:0 96px; position:relative; flex:1; min-height:0; }
@@ -77,7 +87,7 @@ _TEMPLATE = """<!doctype html><html><head><meta charset="utf-8"><style>
   .idx b { color:#e2e8f0; font-size:44px; }
 </style></head><body>
 <div class="card"><div class="grid"></div>
-  <div class="top"><div class="brand">__BRAND__</div><div class="rule"></div><div class="date">__DATE__</div></div>
+  <div class="top"><div class="brand">__BRAND__</div><div class="beat"><i></i><i></i><i></i></div><div class="rule"></div><div class="date">__DATE__</div></div>
   __TAG__
   <div class="cols">
     <div class="txt">
@@ -159,26 +169,42 @@ class SlideEngine:
         html_path = out_path.with_suffix(".card.html")
         html_path.write_text(self._layout(dict(input_data)), encoding="utf-8")
 
+        # 画面整体静止,唯一动效是固定位置的声波条(CSS 动画,周期 _LOOP_SEC)。
+        # 做法:用 Web Animations API 把动画钟摆到每一帧的时刻逐帧截图——确定性、循环首尾
+        # 帧精确闭合(第 N 帧回绕即第 0 帧);再把这 1 个循环周期用 -stream_loop 铺满片段时长。
+        # 只需截 ~36 帧,与片段长短无关(不用实时录屏)。
+        dur = max(1.0, float(duration))
+        cycle_frames = int(round(_LOOP_SEC * _FPS))
+        frames_dir = out_path.with_suffix(".frames")
+        frames_dir.mkdir(parents=True, exist_ok=True)
         with sync_playwright() as p:
             browser = p.chromium.launch()
             page = browser.new_page(viewport={"width": _W, "height": _H})
             page.goto(html_path.resolve().as_uri())
             page.wait_for_timeout(300)   # 等字体/渐变稳定
-            page.screenshot(path=str(card_png))
+            page.evaluate("document.getAnimations({subtree:true}).forEach(a => a.pause())")
+            for i in range(cycle_frames):
+                ms = (i / _FPS) * 1000.0
+                page.evaluate(
+                    "t => document.getAnimations({subtree:true}).forEach(a => { a.currentTime = t })", ms)
+                page.screenshot(path=str(frames_dir / f"f{i:03d}.png"))
             browser.close()
+        import shutil
+        shutil.copy(frames_dir / "f000.png", card_png)   # 第 0 帧兼作卡片静帧
 
-        # 卡内轻运动:缓慢推近(1.00→1.06),上采样一档再 zoompan 避免抖动。
-        # 注意:输入必须是单帧图(不加 -loop),zoompan 的 d 独自决定总帧数——
-        # 若 -loop 供入多帧,zoompan 会对"每帧"各生成 d 帧,时长爆炸。
-        dur = max(1.0, float(duration))
-        frames = int(dur * _FPS)
-        vf = (f"scale={_W * 3 // 2}:{_H * 3 // 2},"
-              f"zoompan=z='1+0.06*on/{frames}':x='(iw-iw/zoom)/2':y='(ih-ih/zoom)/2'"
-              f":d={frames}:s={_W}x{_H}:fps={_FPS},format=yuv420p")
+        cycle_mp4 = out_path.with_suffix(".cycle.mp4")
         r = subprocess.run(
-            ["ffmpeg", "-y", "-loglevel", "error",
-             "-i", str(card_png), "-filter_complex", vf, "-r", str(_FPS), "-an", str(out_path)],
+            ["ffmpeg", "-y", "-loglevel", "error", "-framerate", str(_FPS),
+             "-i", str(frames_dir / "f%03d.png"), "-vf", "format=yuv420p", str(cycle_mp4)],
             capture_output=True)
+        if r.returncode == 0:
+            loops = max(0, -(-int(dur * _FPS) // cycle_frames) - 1)   # ceil(dur/cycle)-1 次追加循环
+            r = subprocess.run(
+                ["ffmpeg", "-y", "-loglevel", "error", "-stream_loop", str(loops),
+                 "-i", str(cycle_mp4), "-t", f"{dur:.3f}", "-r", str(_FPS), "-an", str(out_path)],
+                capture_output=True)
+        shutil.rmtree(frames_dir, ignore_errors=True)
+        cycle_mp4.unlink(missing_ok=True)
         if r.returncode != 0:
             raise RuntimeError(f"片段合成失败: {r.stderr.decode(errors='ignore')[-400:]}")
         html_path.unlink(missing_ok=True)
