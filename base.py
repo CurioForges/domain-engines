@@ -6,6 +6,7 @@ import os
 import sys
 import threading
 import time
+import uuid
 import warnings
 import contextlib
 from contextlib import nullcontext
@@ -149,6 +150,15 @@ def timed_infer_call(run_impl: _F) -> _F:
         local_t0 = time.perf_counter()
         local_stop = threading.Event()
         local_slot = f"infer_{id(self)}"  # 心跳线程与完成行共用同一 slot
+        # span:开始行/完成行的配对键(slot 会被同实例多次 infer 复用,须另发唯一值)。
+        # 开始行仅广播一次(入库+SSE);心跳只留终端;前端"进行中"卡自计时,收到同 span 完成行即覆盖。
+        local_span = uuid.uuid4().hex[:12]
+        logger.info(
+            "执行开始", layer="MODEL", component=_eng,
+            console_line_refresh=True, console_refresh_slot=local_slot,   # 终端:入刷新槽,立刻被心跳覆盖
+            console_refresh_final=True,                                    # 入库+推流(供前端起"进行中"卡)
+            extra={"span": local_span, "phase": "start", "kind": "infer"},
+        )
 
         def _progress_line() -> None:
             while True:
@@ -218,6 +228,8 @@ def timed_infer_call(run_impl: _F) -> _F:
                 component=_eng,
                 console_line_refresh=True,
                 console_refresh_slot=local_slot,
+                console_refresh_final=True,   # 收口行(带计时结果)落盘入库;心跳中间行仍仅终端
+                extra={"span": local_span, "phase": "end", "kind": "infer"},   # 前端按 span 覆盖"进行中"卡
             )
             finalize_console_refresh_line(slot=local_slot)
             # 每次推理后回收无用缓存(中间张量/缓冲/CUDA 碎片/glibc 堆),避免「一次载入连续推理
@@ -249,6 +261,13 @@ def timed_load_call(run_impl: Callable[..., Any]) -> Callable[..., Any]:
         local_t0 = time.perf_counter()
         local_stop = threading.Event()
         local_slot = f"load_{id(self)}"  # 心跳线程与完成行共用同一 slot
+        local_span = uuid.uuid4().hex[:12]   # 开始/完成行配对键(前端"载入中"卡自计时→完成覆盖)
+        logger.info(
+            "载入开始 设备=%s", local_device_label, layer="MODEL", component=_eng,
+            console_line_refresh=True, console_refresh_slot=local_slot,
+            console_refresh_final=True,
+            extra={"span": local_span, "phase": "start", "kind": "load"},
+        )
 
         def _progress_line() -> None:
             while True:
@@ -315,6 +334,8 @@ def timed_load_call(run_impl: Callable[..., Any]) -> Callable[..., Any]:
                 component=_eng,
                 console_line_refresh=True,
                 console_refresh_slot=local_slot,
+                console_refresh_final=True,   # 收口行(载入完成/失败+耗时)落盘入库
+                extra={"span": local_span, "phase": "end", "kind": "load"},
             )
             finalize_console_refresh_line(slot=local_slot)
 

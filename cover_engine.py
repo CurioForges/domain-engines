@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any
 
 from src.common import logger
+from src.engines.base import BaseModel
 
 # (key, (W, H)=封面输出尺寸, 文件名后缀)
 _RATIOS: list[tuple[str, tuple[int, int], str]] = [
@@ -41,14 +42,18 @@ _Q_WEIGHTS = {"错字": 0.4, "裁切": 0.3, "重复": 0.2, "视觉": 0.1}
 _Q_PASS = 0.8
 
 
-class CoverEngine:
-    """封面引擎:一张原始封面 → 提取文案 + 27b 生成主/副/辅标题 + FireRed 擦原文自由排版 → 4 比例。"""
+class CoverEngine(BaseModel):
+    """封面引擎:一张原始封面 → 提取文案 + 27b 生成主/副/辅标题 + FireRed 擦原文自由排版 → 4 比例。
 
-    def __enter__(self) -> "CoverEngine":
-        return self
+    继承 BaseModel:统一生命周期日志 + 心跳(OCR+LLM+扩散重生成,分钟级重活)。
+    自身无权重(推理内部按需起 PaddleOCR/LLM/FireRed 子引擎),_load_impl 仅置标记。
+    """
 
-    def __exit__(self, *exc) -> bool:
-        return False
+    _RECLAIM_AFTER_INFER = False   # 子引擎各自 with 生命周期内已回收
+
+    def _load_impl(self, device_id: str | None = None) -> None:
+        self.model = "cover"
+        self._model_source = "composite(ocr+llm+firered)"
 
     # ── ① 提取封面文案 ────────────────────────────────────────────────────────
     @staticmethod
@@ -258,8 +263,8 @@ class CoverEngine:
         return (w, h)
 
     # ── 推理入口(图必需;context 可选)─────────────────────────────────────────
-    def infer(self, input_data: str | Path, output: str | Path | None = None,
-              context: str = "", **_ignored: Any) -> dict[str, Any]:
+    def _infer_impl(self, input_data: str | Path, output: str | Path | None = None,
+                    context: str = "", **_ignored: Any) -> dict[str, Any]:
         """原始封面 → 4 比例本地化封面。返回 {"outputs": {ratio: Path}, "output": Path(16:9), "title": str}。
 
         input_data:必需的原始封面;context:可选视频简介+ASR(让标题贴合内容);**_ignored 吞历史多余参数。
