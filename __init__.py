@@ -1,6 +1,10 @@
 """GCP 模型层 — 统一模型接口与 VRAM 管理。"""
 
+from .bgm_engine import BgmEngine
 from .cover_engine import CoverEngine
+from .curator_engine import CuratorEngine
+from .director_engine import DirectorEngine
+from .news_collect_engine import NewsCollectEngine
 from .slide_engine import SlideEngine
 from .indextts_engine import IndexTTSEngine
 from .demucs_engine import DemucsEngine
@@ -18,7 +22,11 @@ from .translation_engine import TranslationEngine
 from .whisper_engine import WhisperEngine
 
 __all__ = [
+    "BgmEngine",
     "CoverEngine",
+    "CuratorEngine",
+    "DirectorEngine",
+    "NewsCollectEngine",
     "SlideEngine",
     "IndexTTSEngine",
     "DemucsEngine",

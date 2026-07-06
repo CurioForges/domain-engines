@@ -1,0 +1,460 @@
+"""NewsCollectEngine:资讯采集引擎(news_digest N01)——全品类"最热+最新",打破信息茧房。
+
+三腿采集(config.toml [news_digest],端点均经 2026-07-04 实测):
+  ① 热榜聚合(热度真值):百度热搜 / 头条热榜 / B站热门——自带全品类热度排名;
+  ② RSS 多品类常规源(结构化稳定);
+  ③ SearXNG 反查富化:对热度前 N 条用标题反查,补摘要/跨源验证/配图。
+
+流水:采集 → 合规粗滤(banned_keywords,宁严勿松;精判在选题层 LLM 合规门)→
+时效过滤 → 三层去重(本轮 URL / news_items 库内 / 跨源同题聚类,聚类计数即热度信号)→
+热度评分 → 落库 → 按热度倒序返回。
+
+热度分 = 热榜排名分(主,榜单位次越靠前越高)+ 跨源数×8 + 时效衰减(48h 线性)。
+
+条目 schema(对齐 DirectorEngine.items):
+  {title, summary, source, url, image, published_at, channel, heat, hot_rank, cluster_size}
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import re
+import time
+import xml.etree.ElementTree as ET
+from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
+from typing import Any, Callable
+from urllib.parse import quote, urlsplit, urlunsplit
+
+from src.common import logger
+from src.engines.base import BaseModel
+
+_TITLE_SIM = 0.6   # 跨源同题聚类阈值(difflib 兜底用,字符相似)
+_EMB_MODEL = "qwen3-embedding:0.6b"   # 本地向量模型(ollama),标题语义聚类
+_EMB_SIM = 0.60    # 向量余弦同事件阈值(标定:同事件改写≥0.65,不同话题≤0.44,0.60 居中安全)
+_UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
+
+
+def _cfg() -> dict[str, Any]:
+    from src.common.config import get_config
+    c = get_config().get("news_digest") or {}
+    return {
+        "searxng_url": str(c.get("searxng_url") or "").rstrip("/"),
+        "engines": [str(x) for x in (c.get("searxng_engines") or [])],
+        "hotlists": [str(x) for x in (c.get("hotlists") or [])],
+        "rss_feeds": [str(x) for x in (c.get("rss_feeds") or [])],
+        "rss_feeds_intl": [str(x) for x in (c.get("rss_feeds_intl") or [])],
+        "enrich_top": int(c.get("enrich_top") or 12),
+        "max_age_hours": int(c.get("max_age_hours") or 48),
+        "per_query_limit": int(c.get("per_query_limit") or 20),
+        "banned": [str(x) for x in (c.get("banned_keywords") or [])],
+    }
+
+
+def _norm_url(url: str) -> str:
+    try:
+        sp = urlsplit(url.strip())
+        return urlunsplit((sp.scheme.lower(), sp.netloc.lower(), sp.path, sp.query, ""))
+    except Exception:  # noqa: BLE001
+        return url.strip()
+
+
+def _url_hash(url: str) -> str:
+    return hashlib.md5(_norm_url(url).encode("utf-8")).hexdigest()
+
+
+def _is_aggregator_url(u: str) -> bool:
+    """搜索/热榜聚合页(非真实文章):百度搜索、头条 trending、bing/sogou/360 搜索等。"""
+    return any(p in u for p in ("baidu.com/s?", "/s?wd=", "toutiao.com/trending",
+                                "toutiao.com/hot", "bing.com/search", "sogou.com/web",
+                                "so.com/s", "quark.cn"))
+
+
+def clean_ref_url(u: str) -> str:
+    """清理引用链接的跟踪参数(简介用):搜索页保留 wd/q,其余查询串一律去掉。"""
+    from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+    try:
+        sp = urlsplit(u.strip())
+        keep = urlencode([(k, v) for k, v in parse_qsl(sp.query) if k in ("wd", "q", "v")])
+        return urlunsplit((sp.scheme, sp.netloc, sp.path, keep, ""))
+    except Exception:  # noqa: BLE001
+        return u.strip()
+
+
+def _parse_dt(raw: Any) -> datetime | None:
+    s = str(raw or "").strip()
+    if not s:
+        return None
+    dt = None
+    try:
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+    except ValueError:
+        try:
+            dt = parsedate_to_datetime(s)
+        except Exception:  # noqa: BLE001
+            return None
+    if dt.tzinfo is not None:
+        dt = dt.astimezone(timezone.utc).replace(tzinfo=None)
+    return dt
+
+
+_YEAR_MARK_RE = re.compile(r"\((\d{4})\)")
+
+
+def _content_marked_old(title: str, now_year: int) -> bool:
+    """标题含 (YYYY) 且为往年 → 内容是旧料。
+
+    HN 等聚合器惯例在标题尾部标注被链接内容的原始年份(如 "…bounty (2025)");
+    这类旧内容会被"新鲜的提交时间"顶上榜、绕过发表日期时效门,溜进当日简报。
+    只认括号内 4 位年份(避免误伤 "America 250" 这类非年份数字)。
+    """
+    for m in _YEAR_MARK_RE.findall(title or ""):
+        if 1900 <= int(m) < now_year:
+            return True
+    return False
+
+
+class NewsCollectEngine(BaseModel):
+    """全品类热点采集:热榜 + RSS + SearXNG 富化 → 合规滤 → 去重 → 热度分 → 落库返回。
+
+    继承 BaseModel:复用统一生命周期日志 + `进行中 X秒` 心跳刷新行(各阶段经 _infer_progress_hint
+    显示);纯网络无权重,_load_impl 仅置标记。慢引擎(多源网络 ~数分钟)理应继承,享受统一进度呈现。
+    """
+
+    _RECLAIM_AFTER_INFER = False   # 纯网络/文本,无显存或大缓冲
+
+    def _load_impl(self, device_id: str | None = None) -> None:
+        self.model = "news_collect"          # 基类要求 _load_impl 写 self.model(无实义权重)
+        self._model_source = "network-multisource"
+
+    # ── 腿①:热榜聚合(每榜一个解析器;单榜失败不影响其它)────────────────────────
+    @staticmethod
+    def _fetch_hotlists(client: Any, boards: list[str], limit: int) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+
+        def _baidu() -> None:
+            d = client.get("https://top.baidu.com/api/board?tab=realtime", timeout=12,
+                           headers={**_UA, "Referer": "https://top.baidu.com/board?tab=realtime"}).json()
+            rows: list = []
+            for card in (d.get("data") or {}).get("cards") or []:
+                rows += (card.get("topContent") or []) + (card.get("content") or [])
+            rows = [r for r in rows if str(r.get("word") or "").strip()]
+            for rk, r in enumerate(rows[:limit], 1):
+                out.append({"title": str(r.get("word") or "").strip(),
+                            "summary": str(r.get("desc") or "").strip()[:400],
+                            "url": str(r.get("url") or r.get("rawUrl") or "").strip(),
+                            "image": str(r.get("img") or "").strip(),
+                            "source": "百度热搜", "channel": "hotlist:baidu", "intl": False,
+                            "hot_rank": rk, "published_at": None})
+
+        def _toutiao() -> None:
+            d = client.get("https://www.toutiao.com/hot-event/hot-board/?origin=toutiao_pc",
+                           timeout=12).json()
+            for rk, r in enumerate((d.get("data") or [])[:limit], 1):
+                out.append({"title": str(r.get("Title") or "").strip(),
+                            "summary": "",
+                            "url": str(r.get("Url") or "").strip(),
+                            "image": str(((r.get("Image") or {}).get("url")) or "").strip(),
+                            "source": "头条热榜", "channel": "hotlist:toutiao", "intl": False,
+                            "hot_rank": rk, "published_at": None})
+
+        def _bilibili() -> None:
+            d = client.get("https://api.bilibili.com/x/web-interface/popular?ps=%d" % min(limit, 50),
+                           timeout=12).json()
+            for rk, r in enumerate(((d.get("data") or {}).get("list") or [])[:limit], 1):
+                out.append({"title": str(r.get("title") or "").strip(),
+                            "summary": str(r.get("desc") or "").strip()[:400],
+                            "url": str(r.get("short_link_v2") or
+                                       f"https://www.bilibili.com/video/{r.get('bvid','')}").strip(),
+                            "image": str(r.get("pic") or "").strip(),
+                            "source": "B站热门", "channel": "hotlist:bilibili", "intl": False,
+                            "hot_rank": rk,
+                            "published_at": (datetime.utcfromtimestamp(r["pubdate"])
+                                             if r.get("pubdate") else None)})
+
+        def _hackernews() -> None:
+            ids = client.get("https://hacker-news.firebaseio.com/v0/topstories.json",
+                             timeout=12).json()[: min(limit, 15)]
+            for rk, iid in enumerate(ids, 1):
+                try:
+                    r = client.get(f"https://hacker-news.firebaseio.com/v0/item/{iid}.json",
+                                   timeout=10).json() or {}
+                except Exception:  # noqa: BLE001
+                    continue
+                title = str(r.get("title") or "").strip()
+                url = str(r.get("url") or f"https://news.ycombinator.com/item?id={iid}").strip()
+                if not title:
+                    continue
+                out.append({"title": title, "summary": "",
+                            "url": url, "image": "",
+                            "source": "HackerNews", "channel": "hotlist:hackernews", "intl": True,
+                            "hot_rank": rk,
+                            "published_at": (datetime.utcfromtimestamp(r["time"])
+                                             if r.get("time") else None)})
+
+        for name, fn in (("baidu", _baidu), ("toutiao", _toutiao), ("bilibili", _bilibili),
+                         ("hackernews", _hackernews)):
+            if name not in boards:
+                continue
+            try:
+                fn()
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("NewsCollect: 热榜 %s 拉取失败 err=%s", name, exc,
+                               layer="MODEL", component="NewsCollectEngine")
+        return out
+
+    # ── 腿②:RSS(标准库解析)──────────────────────────────────────────────────
+    @staticmethod
+    def _fetch_rss(client: Any, feed_url: str, limit: int, intl: bool = False) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        try:
+            resp = client.get(feed_url, timeout=15, follow_redirects=True)
+            resp.raise_for_status()
+            root = ET.fromstring(resp.content)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("NewsCollect: RSS 拉取失败 %s err=%s", feed_url, exc,
+                           layer="MODEL", component="NewsCollectEngine")
+            return out
+        ns = "{http://www.w3.org/2005/Atom}"
+        site = urlsplit(feed_url).netloc
+        nodes = list(root.iter("item")) or list(root.iter(f"{ns}entry"))
+        for node in nodes[:limit]:
+            def _t(tag: str) -> str:
+                el = node.find(tag)
+                return (el.text or "").strip() if el is not None and el.text else ""
+            title = _t("title") or _t(f"{ns}title")
+            link = _t("link")
+            if not link:
+                el = node.find(f"{ns}link")
+                link = (el.get("href") or "").strip() if el is not None else ""
+            if not (title and link):
+                continue
+            desc = re.sub(r"<[^>]+>", "", _t("description") or _t(f"{ns}summary")).strip()[:400]
+            pub = _t("pubDate") or _t(f"{ns}updated") or _t(f"{ns}published")
+            out.append({"title": title, "summary": desc, "url": link, "image": "",
+                        "source": site, "channel": "rss", "hot_rank": None, "intl": intl,
+                        "published_at": _parse_dt(pub)})
+        return out
+
+    # ── 腿③:SearXNG 反查富化(补摘要/配图/跨源计数)───────────────────────────
+    @staticmethod
+    def _enrich(client: Any, base: str, engines: list[str], item: dict[str, Any]) -> None:
+        if not base:
+            return
+        q = item["title"][:40]
+        url = f"{base}/search?q={quote(q)}&format=json&engines={quote(','.join(engines))}"
+        try:
+            data = client.get(url, timeout=25).json()
+        except Exception:  # noqa: BLE001
+            return
+        import difflib
+        hits = 0
+        for r in data.get("results", [])[:10]:
+            sim = difflib.SequenceMatcher(None, item["title"], str(r.get("title") or "")).ratio()
+            if sim < 0.45:
+                continue
+            hits += 1
+            r_url = str(r.get("url") or "").strip()
+            # 热榜条目的 url 常是搜索/聚合页(非文章);强匹配到真实文章链接则升级为原文链接(供简介引用)
+            if sim >= 0.6 and _is_aggregator_url(item.get("url", "")) and r_url and not _is_aggregator_url(r_url):
+                item["url"] = r_url
+            if not item.get("summary") and r.get("content"):
+                item["summary"] = str(r["content"]).strip()[:400]
+            if not item.get("image") and (r.get("thumbnail") or r.get("img_src")):
+                item["image"] = str(r.get("thumbnail") or r.get("img_src")).strip()
+            if not item.get("published_at") and r.get("publishedDate"):
+                item["published_at"] = _parse_dt(r.get("publishedDate"))
+        item["cluster_size"] = item.get("cluster_size", 1) + min(hits, 3)   # 封顶,防站内自匹配膨胀
+
+    # ── 合规粗滤 ─────────────────────────────────────────────────────────────
+    @staticmethod
+    def _compliant(item: dict[str, Any], banned: list[str]) -> bool:
+        text = f"{item.get('title','')} {item.get('summary','')}"
+        return not any(b and b in text for b in banned)
+
+    # ── 跨源同题聚类(合并计数 = 热度信号)─────────────────────────────────────
+    @staticmethod
+    def _merge_into(dup: dict[str, Any], it: dict[str, Any]) -> None:
+        """把 it 并入 dup:计数+1,补齐更优的摘要/图/日期/榜位。"""
+        dup["cluster_size"] = dup.get("cluster_size", 1) + 1
+        if len(it.get("summary") or "") > len(dup.get("summary") or ""):
+            dup["summary"] = it["summary"]
+        if not dup.get("image") and it.get("image"):
+            dup["image"] = it["image"]
+        if not dup.get("published_at") and it.get("published_at"):
+            dup["published_at"] = it["published_at"]
+        if dup.get("hot_rank") is None and it.get("hot_rank") is not None:
+            dup["hot_rank"] = it["hot_rank"]
+            dup["source"] = it["source"]
+
+    @staticmethod
+    def _embed(titles: list[str]) -> "Any":
+        """批量向量化标题(ollama qwen3-embedding),返回 L2 归一化矩阵;失败返回 None(退回 difflib)。"""
+        if not titles:
+            return None
+        try:
+            import httpx
+            import numpy as np
+            from src.common.config import get_config
+            host = str((get_config().get("ollama") or {}).get("host") or "http://localhost:11434").rstrip("/")
+            r = httpx.post(f"{host}/api/embed", json={"model": _EMB_MODEL, "input": titles}, timeout=60)
+            r.raise_for_status()
+            embs = np.array(r.json()["embeddings"], dtype="float32")
+            return embs / (np.linalg.norm(embs, axis=1, keepdims=True) + 1e-9)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("NewsCollect: 向量 embed 失败,退回字符相似聚类 err=%s", exc,
+                           layer="MODEL", component="NewsCollectEngine")
+            return None
+
+    @classmethod
+    def _cluster(cls, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """同题聚类:优先向量余弦(qwen3-embedding,语义级跨源合并),不可用时退回字符相似。"""
+        for it in items:
+            it.setdefault("cluster_size", 1)
+        vecs = cls._embed([str(it.get("title") or "") for it in items])
+        if vecs is not None:
+            import numpy as np
+            kept: list[dict[str, Any]] = []
+            kept_idx: list[int] = []
+            for i, it in enumerate(items):
+                dup = None
+                for pos, ki in enumerate(kept_idx):
+                    if float(vecs[i] @ vecs[ki]) >= _EMB_SIM:   # 已归一化,点积=余弦
+                        dup = kept[pos]
+                        break
+                if dup is None:
+                    kept.append(it)
+                    kept_idx.append(i)
+                else:
+                    cls._merge_into(dup, it)
+            return kept
+        # 兜底:字符相似
+        import difflib
+        kept = []
+        for it in items:
+            dup = next((k for k in kept
+                        if difflib.SequenceMatcher(None, it["title"], k["title"]).ratio() >= _TITLE_SIM), None)
+            if dup is None:
+                kept.append(it)
+            else:
+                cls._merge_into(dup, it)
+        return kept
+
+    # ── 热度评分 ─────────────────────────────────────────────────────────────
+    _BOARD_WEIGHT = {"hotlist:baidu": 1.0, "hotlist:toutiao": 1.0, "hotlist:bilibili": 0.6,
+                     "hotlist:hackernews": 0.9}
+
+    @classmethod
+    def _heat(cls, item: dict[str, Any], max_age_hours: int) -> float:
+        score = 0.0
+        rk = item.get("hot_rank")
+        ch = str(item.get("channel") or "")
+        if rk:                                   # 热榜位次:第1名 50 分,线性衰减;按榜属性加权(B站文娱降权)
+            score += max(0.0, 50.0 - (rk - 1)) * cls._BOARD_WEIGHT.get(ch, 1.0)
+        score += (item.get("cluster_size", 1) - 1) * 8.0   # 跨源重复度
+        dt = item.get("published_at")
+        if dt:                                   # 时效:48h 线性衰减,最多 20 分
+            age_h = max(0.0, (datetime.utcnow() - dt).total_seconds() / 3600)
+            score += max(0.0, 20.0 * (1 - age_h / max_age_hours))
+        elif ch.startswith("hotlist:"):          # 热榜天然实时,无时间戳也给满时效分(榜间公平)
+            score += 20.0
+        return round(score, 1)
+
+    # ── 推理入口 ──────────────────────────────────────────────────────────────
+    def _infer_impl(self, progress: Callable[[float, str], None] | None = None,
+                    **_ignored: Any) -> dict[str, Any]:
+        """采集一轮:返回 {"items": [...按热度倒序的新条目(已落库)...], "stats": 统计}。
+
+        各阶段经 `_infer_progress_hint` 写进基类心跳刷新行(终端「进行中 X秒 <阶段>」);
+        另可传 progress(frac, msg) 回调把 0–1 进度上抛给调用方(前端进度条)。
+        """
+        import httpx
+
+        def _p(frac: float, msg: str) -> None:
+            self._infer_progress_hint = msg          # 基类心跳线程读取,追加到刷新行(终端可见)
+            if progress is not None:
+                try:
+                    progress(frac, msg)
+                except Exception:  # noqa: BLE001
+                    pass
+
+        t0 = time.monotonic()
+        cfg = _cfg()
+        rss_all = list(cfg["rss_feeds"]) + list(cfg["rss_feeds_intl"])
+        with httpx.Client(headers=_UA) as client:
+            raw: list[dict[str, Any]] = []
+            _p(0.05, "抓取多平台热榜…")
+            raw += self._fetch_hotlists(client, cfg["hotlists"], cfg["per_query_limit"])
+            _p(0.20, f"热榜完成 {len(raw)} 条,抓取 RSS({len(rss_all)} 源)…")
+            for i, feed in enumerate(cfg["rss_feeds"]):
+                raw += self._fetch_rss(client, feed, cfg["per_query_limit"], intl=False)
+                _p(0.20 + 0.20 * (i + 1) / max(len(rss_all), 1), f"RSS 国内 {i + 1}/{len(cfg['rss_feeds'])}")
+            for j, feed in enumerate(cfg["rss_feeds_intl"]):
+                raw += self._fetch_rss(client, feed, cfg["per_query_limit"], intl=True)
+                _p(0.20 + 0.20 * (len(cfg["rss_feeds"]) + j + 1) / max(len(rss_all), 1),
+                   f"RSS 海外 {j + 1}/{len(cfg['rss_feeds_intl'])}")
+            _p(0.42, f"信源抓取完成 raw={len(raw)},过滤+去重…")
+
+            # 合规粗滤:只作用于海外源(国内大平台内容已过平台自审);精判在选题层 LLM 门(同样只审海外)
+            passed = [it for it in raw if not it.get("intl") or self._compliant(it, cfg["banned"])]
+            # 时效硬门:要"最新",不留旧料。热榜天然实时(无时间戳放行);RSS/searxng **必须**有合法且
+            # 在窗内的发表日期,日期缺失/解析失败/超窗一律丢弃(否则源里夹带的旧闻会溜进来)。
+            cutoff = datetime.utcnow() - timedelta(hours=cfg["max_age_hours"])
+            now_year = datetime.utcnow().year
+
+            def _is_fresh(it: dict[str, Any]) -> bool:
+                # 内容年份标记为往年 → 旧料,一律丢(含热榜:HN 提交时间新但内容旧的典型漏网)
+                if _content_marked_old(str(it.get("title") or ""), now_year):
+                    return False
+                if str(it.get("channel") or "").startswith("hotlist:"):
+                    return True
+                dt = it.get("published_at")
+                return dt is not None and dt >= cutoff
+            fresh = [it for it in passed if _is_fresh(it)]
+
+            # 本轮 URL 去重 → 库内去重
+            seen: set[str] = set()
+            uniq: list[dict[str, Any]] = []
+            for it in fresh:
+                if not it.get("url"):
+                    continue
+                h = _url_hash(it["url"])
+                if h in seen:
+                    continue
+                seen.add(h)
+                it["url_hash"] = h
+                uniq.append(it)
+
+            # 本轮内同题聚类(跨源计数=热度信号)→ 热度 → 前 N 条 SearXNG 富化 → 重算热度
+            _p(0.50, f"向量聚类去重({len(uniq)} 条)…")
+            clustered = self._cluster(uniq)
+            for it in clustered:
+                it["heat"] = self._heat(it, cfg["max_age_hours"])
+            clustered.sort(key=lambda x: x["heat"], reverse=True)
+            top = clustered[: cfg["enrich_top"]]
+            _p(0.62, f"聚类完成 {len(clustered)} 条,SearXNG 富化头部 {len(top)} 条…")
+            for k, it in enumerate(top):
+                self._enrich(client, cfg["searxng_url"], cfg["engines"], it)
+                it["heat"] = self._heat(it, cfg["max_age_hours"])
+                _p(0.62 + 0.28 * (k + 1) / max(len(top), 1), f"富化 {k + 1}/{len(top)}")
+
+        # 入库语义:防「跨期重复报道」而非「当日重复候选」——新条目插入、已见条目刷新热度;
+        # 候选池 = 库内「时效窗内且未被任何一期使用」的全部条目(当日多次采集不丢头条)。
+        from src.datastore import news_repository
+
+        _p(0.92, "落库(去重合并)…")
+
+        async def _upsert() -> tuple[int, int]:
+            return await news_repository.upsert_items(clustered)
+        ins, upd = asyncio.run(_upsert())
+
+        async def _pool() -> list[dict[str, Any]]:
+            return await news_repository.fresh_unused(cfg["max_age_hours"])
+        pool = asyncio.run(_pool())
+
+        stats = {"raw": len(raw), "banned_out": len(raw) - len(passed),
+                 "unique_url": len(uniq), "inserted": ins, "refreshed": upd,
+                 "pool": len(pool), "elapsed_sec": round(time.monotonic() - t0, 1)}
+        logger.info("NewsCollect: 采集完成 %s", stats, layer="MODEL", component="NewsCollectEngine")
+        return {"items": pool, "stats": stats}
