@@ -11,7 +11,7 @@
   * 突发热点不建模——靠单队列 + 可切分 checkpoint 兜底(预测错代价低)。
 
 持久化:引擎私有 ``data/load_scheduler/state.json``(累积剖面 + 上次更新时刻 + 自分配台账 +
-执行时长样本)。**懒更新**:距上次更新满 24h 才折叠「上次更新→现在」窗口内的执行记录;
+执行时长样本)。**懒更新**:跨自然日后的首次调用折叠「上次更新→现在」窗口内的执行记录(每天恰一次);
 未满则直接算槽位返回。执行区间取自 DB ``jobs.started_at/ended_at``(经 job_repository.execution_intervals;
 库里是权威且已修正离群的真实起止时间,取代早期从文件系统 mtime 重建的做法)。
 
@@ -45,7 +45,6 @@ _LOCK_FILE = _STATE_DIR / "state.lock"
 
 # —— 内置默认(config [load_scheduler] 可覆盖;缺省即用这些,无需改配置)——
 _DEFAULTS = {
-    "update_interval_h": 24.0,   # 特征表懒更新周期
     "bootstrap_days": 20.0,      # 冷启动:首次折叠最近 N 天历史,使剖面立即可用
     "horizon_h": 48.0,           # 槽位搜索前瞻窗
     "step_sec": 600.0,           # 槽位搜索时间粒度(10min)
@@ -257,7 +256,7 @@ class LoadSchedulerEngine(BaseModel):
         s0, length = run
         return (length * step / 3600.0) * (1.0 - float(occ[s0:s0 + length].mean()))
 
-    # ── 懒更新:裁台账 + 满 24h/冷启动才折叠历史(infer 与 dashboard 共用)──────────────
+    # ── 懒更新:裁台账 + 跨自然日/冷启动才折叠历史(infer 与 dashboard 共用)────────────
     def _ensure_fresh(self, st: dict[str, Any], cfg: dict[str, float], now: float) -> tuple[int, bool]:
         st["ledger"] = [le for le in st["ledger"]
                         if le.get("end", 0) > now - cfg["ledger_keep_h"] * 3600]
@@ -265,9 +264,15 @@ class LoadSchedulerEngine(BaseModel):
         if st["last_update_ts"] <= 0:                       # 冷启动:折叠最近 N 天
             folded = self._fold_history(st, now - cfg["bootstrap_days"] * 86400, now)
             st["last_update_ts"] = now; did = True
-        elif now - st["last_update_ts"] >= cfg["update_interval_h"] * 3600:   # 增量
-            folded = self._fold_history(st, st["last_update_ts"], now)
-            st["last_update_ts"] = now; did = True
+        else:
+            # 判据=「上次更新不在今天(本地日)」而非「满 24h」:后者会与每日排产激活错位——
+            # 若 dashboard 在两次激活之间触发过更新,下次激活差几分钟不满 24h 就跳过,
+            # 特征库要等再下一轮,最长 ~48h 不保鲜。跨自然日则任何一天的首次调用即更新,
+            # 且天然一天最多一次(数据不丢:折叠窗恒为「上次更新→现在」,迟到也会补齐)。
+            last_day = dt.datetime.fromtimestamp(st["last_update_ts"]).date()
+            if last_day != dt.datetime.fromtimestamp(now).date():
+                folded = self._fold_history(st, st["last_update_ts"], now)
+                st["last_update_ts"] = now; did = True
         return folded, did
 
     # ── 推理入口(无状态:只用局部变量 + 外部状态文件,读改写全程 flock+线程锁串行)──

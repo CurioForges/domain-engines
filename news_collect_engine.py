@@ -99,6 +99,17 @@ def _parse_dt(raw: Any) -> datetime | None:
     return dt
 
 
+def _http_client(**kw: Any) -> "Any":
+    """httpx.Client 工厂:**强制 IPv4**。
+
+    WSL2 下 IPv6 是黑洞而 httpx 无 happy-eyeballs——AAAA 记录逐个挂满 connect 超时才轮到
+    IPv4(实测 B站 60s/头条 12s/SearXNG 11s;curl 因并行 v4/v6 仅 0.3s)。绑定 IPv4 本地
+    地址后只走 A 记录,恢复到 curl 级延迟(B站 0.16s)。
+    """
+    import httpx
+    return httpx.Client(transport=httpx.HTTPTransport(local_address="0.0.0.0"), **kw)
+
+
 _YEAR_MARK_RE = re.compile(r"\((\d{4})\)")
 
 
@@ -361,6 +372,49 @@ class NewsCollectEngine(BaseModel):
             score += 20.0
         return round(score, 1)
 
+    # ── 数据源诊断(前端诊断卡片用;逐源真实小抓取+计时,复用现有抓取腿)──────────────
+    @classmethod
+    def diagnose(cls) -> list[dict[str, Any]]:
+        """逐个探测全部数据源:热榜各板 / RSS(国内+海外)/ SearXNG。
+        返回 [{kind, name, url?, ok, latency_ms, items?, error?}, ...](顺序=配置序)。"""
+        from concurrent.futures import ThreadPoolExecutor
+
+        cfg = _cfg()
+
+        def _probe(kind: str, name: str, fn, url: str = "") -> dict[str, Any]:
+            t0 = time.monotonic()
+            try:
+                n = fn()
+                return {"kind": kind, "name": name, "url": url, "ok": n > 0,
+                        "latency_ms": int((time.monotonic() - t0) * 1000), "items": n,
+                        **({} if n > 0 else {"error": "返回 0 条(源变更/被拦?)"})}
+            except Exception as exc:  # noqa: BLE001
+                return {"kind": kind, "name": name, "url": url, "ok": False,
+                        "latency_ms": int((time.monotonic() - t0) * 1000),
+                        "error": str(exc)[:100]}
+
+        _HOT_NAME = {"baidu": "百度热搜", "toutiao": "头条热榜", "bilibili": "B站热门", "hackernews": "HackerNews"}
+        with _http_client(headers=_UA, timeout=10) as client:   # httpx.Client 线程安全,跨 worker 共享
+            tasks: list[tuple[str, str, Any, str]] = []
+            for b in cfg["hotlists"]:
+                tasks.append(("hotlist", _HOT_NAME.get(b, b),
+                              lambda b=b: len(cls._fetch_hotlists(client, [b], 5)), ""))
+            for feed in cfg["rss_feeds"]:
+                tasks.append(("rss", feed.split("//", 1)[-1][:48],
+                              lambda f=feed: len(cls._fetch_rss(client, f, 5, intl=False)), feed))
+            for feed in cfg["rss_feeds_intl"]:
+                tasks.append(("rss_intl", feed.split("//", 1)[-1][:48],
+                              lambda f=feed: len(cls._fetch_rss(client, f, 5, intl=True)), feed))
+            if cfg["searxng_url"]:
+                def _sx() -> int:
+                    r = client.get(f"{cfg['searxng_url']}/search?q=%E6%B5%8B%E8%AF%95&format=json"
+                                   f"&engines={quote(','.join(cfg['engines'][:2]))}", timeout=10)
+                    return len(r.json().get("results", []))
+                tasks.append(("searxng", "SearXNG 富化", _sx, cfg["searxng_url"]))
+            # 并发探测(墙钟≈最慢单源);pool.map 保持配置序输出
+            with ThreadPoolExecutor(max_workers=min(8, len(tasks) or 1)) as pool:
+                return list(pool.map(lambda t: _probe(*t), tasks))
+
     # ── 推理入口 ──────────────────────────────────────────────────────────────
     def _infer_impl(self, progress: Callable[[float, str], None] | None = None,
                     **_ignored: Any) -> dict[str, Any]:
@@ -369,8 +423,6 @@ class NewsCollectEngine(BaseModel):
         各阶段经 `_infer_progress_hint` 写进基类心跳刷新行(终端「进行中 X秒 <阶段>」);
         另可传 progress(frac, msg) 回调把 0–1 进度上抛给调用方(前端进度条)。
         """
-        import httpx
-
         def _p(frac: float, msg: str) -> None:
             self._infer_progress_hint = msg          # 基类心跳线程读取,追加到刷新行(终端可见)
             if progress is not None:
@@ -382,7 +434,7 @@ class NewsCollectEngine(BaseModel):
         t0 = time.monotonic()
         cfg = _cfg()
         rss_all = list(cfg["rss_feeds"]) + list(cfg["rss_feeds_intl"])
-        with httpx.Client(headers=_UA) as client:
+        with _http_client(headers=_UA) as client:
             raw: list[dict[str, Any]] = []
             _p(0.05, "抓取多平台热榜…")
             raw += self._fetch_hotlists(client, cfg["hotlists"], cfg["per_query_limit"])
