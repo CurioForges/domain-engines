@@ -10,10 +10,10 @@
     小时基线,数据攒厚后逐层自动激活(星期→月份),无需改代码;
   * 突发热点不建模——靠单队列 + 可切分 checkpoint 兜底(预测错代价低)。
 
-持久化:引擎私有 ``data/load_scheduler/state.json``(累积剖面 + 上次更新时刻 + 自分配台账 +
-执行时长样本)。**懒更新**:跨自然日后的首次调用折叠「上次更新→现在」窗口内的执行记录(每天恰一次);
-未满则直接算槽位返回。执行区间取自 DB ``jobs.started_at/ended_at``(经 job_repository.execution_intervals;
-库里是权威且已修正离群的真实起止时间,取代早期从文件系统 mtime 重建的做法)。
+持久化分两处:剖面特征(累积占用/上次更新/时长样本)在引擎私有 ``data/load_scheduler/state.json``;
+**排产分配在 DB 表 ``task_allocations``**(持久台账:排产写入一行,任务实际启动时由调用方删除消费,
+停机错过的残留由调度器清理)。**懒更新**:跨自然日后的首次调用折叠「上次更新→现在」窗口内的执行
+记录(每天恰一次);执行区间取自 ``jobs.started_at/ended_at``(系统自产任务 digest:// 已在查询层排除)。
 
 用法::
 
@@ -51,9 +51,14 @@ _DEFAULTS = {
     "idle_threshold": 0.35,      # 预测占用 ≤ 此值视为「空闲」
     "shrink_k": 5.0,             # 星期/月份收缩伪计数:样本 < K 时基本退回上层先验
     "default_dur_min": 35.0,     # 无源视频、又无历史样本时的兜底执行时长
-    "ledger_keep_h": 72.0,       # 自分配台账保留时长(过期裁掉)
     "dur_samples_cap": 200,      # 源视频观测时长样本环形上限
 }
+
+
+def _epoch(d: "dt.datetime") -> float:
+    """库里的 naive UTC 墙钟 → epoch。"""
+    import calendar
+    return calendar.timegm(d.timetuple()) + d.microsecond / 1e6
 
 
 class LoadSchedulerEngine(BaseModel):
@@ -97,7 +102,6 @@ class LoadSchedulerEngine(BaseModel):
             "mon_days": [0] * 12,                 # 各月份观测天数
             "mon_sum": [[0.0] * 24 for _ in range(12)],
             "dur_samples": [],                    # 源视频观测执行时长(秒)环形样本
-            "ledger": [],                         # 自分配台账 [{start,end,task_type}]
         }
 
     def _read_state(self) -> dict[str, Any]:
@@ -117,21 +121,13 @@ class LoadSchedulerEngine(BaseModel):
     # ── 懒更新:折叠 [win_start, win_end] 窗口内新执行记录进剖面 ────────────────────
     def _fold_history(self, st: dict[str, Any], win_start: float, win_end: float) -> int:
         """从 DB(jobs.started_at/ended_at,权威且经离群修正)取窗口内已完成任务的执行区间,
-        折叠进小时/星期/月份占用累积。执行区间时间戳按 UTC 处理(与回测/剖面一致)。"""
+        折叠进小时/星期/月份占用累积。系统自产任务(digest://)已在仓储查询层排除。"""
         import asyncio
-        import calendar
 
         from src.datastore import job_repository
 
         cap = int(_DEFAULTS["dur_samples_cap"])
         samples: list[float] = list(st["dur_samples"])
-        ledger = st["ledger"]
-
-        def _own(s: float, e: float) -> bool:  # 落在自分配台账内 → 属自分配,不计入负载
-            return any(not (e <= le["start"] or s >= le["end"]) for le in ledger)
-
-        def _epoch(d: dt.datetime) -> float:   # 库里是 UTC 墙钟(naive)→ epoch
-            return calendar.timegm(d.timetuple()) + d.microsecond / 1e6
 
         try:
             rows = asyncio.run(job_repository.execution_intervals(
@@ -147,7 +143,7 @@ class LoadSchedulerEngine(BaseModel):
         folded = 0
         for sdt, edt in rows:
             s, e = _epoch(sdt), _epoch(edt)
-            if e <= s or _own(s, e):
+            if e <= s:
                 continue
             samples.append(e - s)
             # 逐小时切分忙占,按该小时所属 UTC 日期归到 星期/月份
@@ -186,16 +182,18 @@ class LoadSchedulerEngine(BaseModel):
         mn = (mon_sum + k * wk) / (st["mon_days"][mo] + k)               # 月份收缩向星期调整值
         return np.clip(mn, 0.0, 1.0)
 
-    # ── 槽位搜索:前瞻窗内找最早的「足够空闲且不撞自分配」窗口 ─────────────────────
+    # ── 槽位搜索:前瞻窗内找最早的「足够空闲且不撞已分配」窗口 ─────────────────────
     def _find_slot(self, st: dict[str, Any], cfg: dict[str, float],
-                   earliest: float, dur_sec: float) -> tuple[float, float]:
+                   earliest: float, dur_sec: float,
+                   allocations: list[tuple[float, float]] | None = None) -> tuple[float, float]:
+        """allocations:待执行分配的 (start_epoch, end_epoch) 列表(来自 task_allocations 表),硬避让。"""
         step = cfg["step_sec"]
         horizon = cfg["horizon_h"] * 3600
         thr = cfg["idle_threshold"]
         t0 = math.ceil(earliest / step) * step
         n_grid = max(1, int(horizon / step))
         wsteps = max(1, math.ceil(dur_sec / step))
-        ledger = st["ledger"]
+        allocs = allocations or []
 
         day_cache: dict[dt.date, np.ndarray] = {}
         occ = np.empty(n_grid, dtype=float)
@@ -208,7 +206,7 @@ class LoadSchedulerEngine(BaseModel):
                 vec = self._predict_day(st, bd.date(), cfg["shrink_k"])
                 day_cache[bd.date()] = vec
             occ[i] = vec[bd.hour]
-            if any(le["start"] <= t < le["end"] for le in ledger):   # 自分配已占,硬避
+            if any(s <= t < e for s, e in allocs):   # 已分配占位,硬避
                 blocked[i] = True
 
         # 连续空闲 run(occ≤阈值 且未被自分配占),按【优先级=时长×空闲概率】排序取最优区间。
@@ -256,10 +254,8 @@ class LoadSchedulerEngine(BaseModel):
         s0, length = run
         return (length * step / 3600.0) * (1.0 - float(occ[s0:s0 + length].mean()))
 
-    # ── 懒更新:裁台账 + 跨自然日/冷启动才折叠历史(infer 与 dashboard 共用)────────────
+    # ── 懒更新:跨自然日/冷启动才折叠历史(infer 与 dashboard 共用)────────────────────
     def _ensure_fresh(self, st: dict[str, Any], cfg: dict[str, float], now: float) -> tuple[int, bool]:
-        st["ledger"] = [le for le in st["ledger"]
-                        if le.get("end", 0) > now - cfg["ledger_keep_h"] * 3600]
         folded, did = 0, False
         if st["last_update_ts"] <= 0:                       # 冷启动:折叠最近 N 天
             folded = self._fold_history(st, now - cfg["bootstrap_days"] * 86400, now)
@@ -275,9 +271,28 @@ class LoadSchedulerEngine(BaseModel):
                 st["last_update_ts"] = now; did = True
         return folded, did
 
-    # ── 推理入口(无状态:只用局部变量 + 外部状态文件,读改写全程 flock+线程锁串行)──
+    # ── 已分配读取(task_allocations 表;同步上下文经 asyncio.run 调仓储)────────────────
+    @staticmethod
+    def _pending_allocations() -> list[dict[str, Any]]:
+        import asyncio
+
+        from src.datastore import allocation_repository
+        try:
+            return asyncio.run(allocation_repository.list_pending())
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("LoadScheduler: 读分配台账失败(视为无分配)err=%s", exc,
+                           layer="MODEL", component="LoadSchedulerEngine")
+            return []
+
+    # ── 推理入口(排产 → 分配持久入库;剖面读改写全程 flock+线程锁串行)──────────────
     def _infer_impl(self, task_type: str, est_duration_min: Optional[float] = None,
                     earliest_ts: Optional[float] = None, **_ignored: Any) -> dict[str, Any]:
+        """排产一次:返回启动时刻并把分配写入 task_allocations 表(持久)。
+        分配的生命周期由调用方闭环:任务实际启动时删除分配记录(allocation_repository.delete)。"""
+        import asyncio
+
+        from src.datastore import allocation_repository
+
         cfg = self._cfg()
         now = time.time()   # 真实 epoch(UTC 基准);切忌 utcnow().timestamp()(会按本地时再偏移)
         earliest = max(float(earliest_ts), now) if earliest_ts else now
@@ -288,7 +303,7 @@ class LoadSchedulerEngine(BaseModel):
             try:
                 fcntl.flock(lockf, fcntl.LOCK_EX)
                 st = self._read_state()
-                folded, did_update = self._ensure_fresh(st, cfg, now)   # 裁台账 + 懒折叠
+                folded, did_update = self._ensure_fresh(st, cfg, now)   # 跨日懒折叠
 
                 # 预估时长:未给则用源视频观测中位数,再退默认
                 if est_duration_min and est_duration_min > 0:
@@ -298,12 +313,17 @@ class LoadSchedulerEngine(BaseModel):
                 else:
                     dur_sec = cfg["default_dur_min"] * 60.0
 
-                start, win_occ = self._find_slot(st, cfg, earliest, dur_sec)
+                allocs = [( _epoch(a["start_at"]), _epoch(a["end_at"]) )
+                          for a in self._pending_allocations()]
+                start, win_occ = self._find_slot(st, cfg, earliest, dur_sec, allocations=allocs)
                 end = start + dur_sec
 
-                # 记账:自分配任务占位(不参与后续负载预测,仅避免自己撞自己)
-                st["ledger"].append({"start": start, "end": end, "task_type": task_type})
-                self._write_state(st)
+                # 分配持久入库(不参与负载预测——折叠层已按任务特征排除自产任务)
+                alloc_id = asyncio.run(allocation_repository.create(
+                    task_type,
+                    dt.datetime.utcfromtimestamp(start), dt.datetime.utcfromtimestamp(end)))
+                if did_update:
+                    self._write_state(st)
             finally:
                 fcntl.flock(lockf, fcntl.LOCK_UN)
                 lockf.close()
@@ -311,14 +331,15 @@ class LoadSchedulerEngine(BaseModel):
         start_iso = dt.datetime.utcfromtimestamp(start).strftime("%Y-%m-%d %H:%M:%SZ")
         idle = win_occ <= cfg["idle_threshold"]
         logger.info(
-            "排产:task=%s 时长≈%.0fmin → 启动 %s(预测占用%.0f%%,%s)剖面天数=%d%s",
+            "排产:task=%s 时长≈%.0fmin → 启动 %s(预测占用%.0f%%,%s)分配#%d 剖面天数=%d%s",
             task_type, dur_sec / 60, start_iso, win_occ * 100,
-            "空闲" if idle else "无足够空闲窗,取最闲", st["n_days"],
+            "空闲" if idle else "无足够空闲窗,取最闲", alloc_id, st["n_days"],
             f" 本次折叠{folded}条" if did_update else "",
             layer="MODEL", component="LoadSchedulerEngine")
 
         return {
             "task_type": task_type,
+            "allocation_id": alloc_id,
             "est_duration_min": round(dur_sec / 60, 1),
             "start_ts": start,
             "start_time": start_iso,
@@ -341,7 +362,7 @@ class LoadSchedulerEngine(BaseModel):
             "hourly_occupancy": [round(v / n, 3) for v in st["hod_sum"]],
             "median_dur_min": (round(float(np.median(st["dur_samples"])) / 60, 1)
                                if st["dur_samples"] else None),
-            "pending_allocations": len(st["ledger"]),
+            "pending_allocations": len(self._pending_allocations()),
         }
 
     # ── 展示用(前端图表):懒折叠保证新鲜 → 小时基线 + 当日收缩预测 + 空闲窗 + 推荐启动点 ──
@@ -388,15 +409,17 @@ class LoadSchedulerEngine(BaseModel):
         for r, w in enumerate(idle_windows, 1):
             w["rank"] = r
 
+        pend = self._pending_allocations()   # task_allocations 表(持久,任务启动即删)
+        allocs = [(_epoch(a["start_at"]), _epoch(a["end_at"])) for a in pend]
         dur_sec = float(np.median(st["dur_samples"])) if st["dur_samples"] else cfg["default_dur_min"] * 60
-        nxt_start, nxt_occ = self._find_slot(st, cfg, now, dur_sec)   # 只读,不落台账
+        nxt_start, nxt_occ = self._find_slot(st, cfg, now, dur_sec, allocations=allocs)   # 只读,不落分配
         return {
             "profile_days": int(st["n_days"]),
             "utilization": round(sum(base) / 24, 3),
             "median_dur_min": round(dur_sec / 60, 1),
             "last_update": (dt.datetime.utcfromtimestamp(st["last_update_ts"]).strftime("%Y-%m-%d %H:%MZ")
                             if st["last_update_ts"] > 0 else None),
-            "pending_allocations": len(st["ledger"]),
+            "pending_allocations": len(pend),
             "idle_threshold": thr,
             "tz_offset_beijing": 8,                  # 数据按 UTC 小时;前端可 +8 显示北京时
             "hourly_base": base,                     # 全历史小时平均占用(0–1)
@@ -410,15 +433,15 @@ class LoadSchedulerEngine(BaseModel):
                 "idle": bool(nxt_occ <= thr),
                 "est_duration_min": round(dur_sec / 60, 1),
             },
-            # 引擎自维护的已分配任务台账(自分配、待执行;不参与负载预测)
+            # 待执行分配(task_allocations 表:排产写入、任务启动即删)
             "allocations": [
                 {
-                    "task_type": le.get("task_type") or "?",
-                    "start_ts": le["start"],
-                    "start_time": dt.datetime.utcfromtimestamp(le["start"]).strftime("%Y-%m-%d %H:%M:%SZ"),
-                    "end_ts": le["end"],
-                    "est_duration_min": round((le["end"] - le["start"]) / 60, 1),
+                    "task_type": a["task_type"],
+                    "start_ts": _epoch(a["start_at"]),
+                    "start_time": a["start_at"].strftime("%Y-%m-%d %H:%M:%SZ"),
+                    "end_ts": _epoch(a["end_at"]),
+                    "est_duration_min": round((_epoch(a["end_at"]) - _epoch(a["start_at"])) / 60, 1),
                 }
-                for le in sorted(st["ledger"], key=lambda x: x.get("start", 0))
+                for a in pend
             ],
         }
