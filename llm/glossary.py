@@ -1,4 +1,7 @@
-"""名词对照表生成引擎：3-pass 架构 — 领域检测 → 术语提取 → KB查询 + LLM翻译。"""
+"""名词对照表生成引擎：3-pass 架构 — 领域检测 → 术语提取 → KB查询 + LLM翻译。
+(自 src/engines/glossary_engine.py 移植,业务逻辑零改动,仅换 logger/base import;
+知识库目录仍为 data/knowledge/,与旧系统共用。)
+"""
 
 from __future__ import annotations
 
@@ -8,8 +11,8 @@ import threading
 from pathlib import Path
 from typing import Optional
 
-from .llm_base_engine import LLMBaseEngine
-from src.common import logger
+from .llm_base import LLMBaseEngine
+from ... import logger
 
 
 class GlossaryEngine(LLMBaseEngine):
@@ -97,7 +100,7 @@ class GlossaryEngine(LLMBaseEngine):
             except Exception as exc:
                 logger.warning(
                     "KB 文件读取失败 file=%s err=%s", path.name, exc,
-                    layer="ENGINE", component="GlossaryEngine",
+                    layer="ENGINES", component="GlossaryEngine",
                 )
         return terms_map, desc_map
 
@@ -126,7 +129,7 @@ class GlossaryEngine(LLMBaseEngine):
         if not target:
             logger.warning(
                 "save_terms 跳过：active_domain 未确定，无法选择目标 KB",
-                layer="ENGINE", component="GlossaryEngine",
+                layer="ENGINES", component="GlossaryEngine",
             )
             return
         if not new_terms:
@@ -160,7 +163,7 @@ class GlossaryEngine(LLMBaseEngine):
         logger.info(
             "KB 已更新 domain=%s net_new=%s total=%s path=%s",
             target, net_new, len(merged), path.name,
-            layer="ENGINE", component="GlossaryEngine",
+            layer="ENGINES", component="GlossaryEngine",
         )
 
     # ── 内部工具 ───────────────────────────────────────────────────────────
@@ -256,7 +259,7 @@ class GlossaryEngine(LLMBaseEngine):
         except Exception as exc:
             logger.warning(
                 "Pass 1 领域检测失败 err=%s", exc,
-                layer="ENGINE", component="GlossaryEngine",
+                layer="ENGINES", component="GlossaryEngine",
             )
             return None, None
 
@@ -268,7 +271,7 @@ class GlossaryEngine(LLMBaseEngine):
                 if slug and slug != "none" and slug in self._kb_descs:
                     logger.info(
                         "Pass 1: 已知领域匹配 domain=%s", slug,
-                        layer="ENGINE", component="GlossaryEngine",
+                        layer="ENGINES", component="GlossaryEngine",
                     )
                     return slug, None
             elif upper.startswith("DESC:"):
@@ -276,13 +279,13 @@ class GlossaryEngine(LLMBaseEngine):
                 if desc:
                     logger.info(
                         "Pass 1: 未知领域，生成描述 desc=%r", desc,
-                        layer="ENGINE", component="GlossaryEngine",
+                        layer="ENGINES", component="GlossaryEngine",
                     )
                     return None, desc
 
         logger.info(
             "Pass 1: 未解析到有效输出 raw=%r", raw[:120],
-            layer="ENGINE", component="GlossaryEngine",
+            layer="ENGINES", component="GlossaryEngine",
         )
         return None, None
 
@@ -388,7 +391,7 @@ class GlossaryEngine(LLMBaseEngine):
         logger.info(
             "Pass 3: KB 命中 %s / %s 词条，LLM 翻译 %s 词条",
             len(result), len(terms), len(unmatched),
-            layer="ENGINE", component="GlossaryEngine",
+            layer="ENGINES", component="GlossaryEngine",
         )
 
         if not unmatched:
@@ -446,7 +449,7 @@ class GlossaryEngine(LLMBaseEngine):
             list(self._all_kbs.keys()),
             list(self._kb_descs.keys()),
             self._kb_dir,
-            layer="ENGINE", component="GlossaryEngine",
+            layer="ENGINES", component="GlossaryEngine",
         )
 
     def _release_resources(self) -> None:
@@ -490,7 +493,7 @@ class GlossaryEngine(LLMBaseEngine):
         logger.info(
             "Pass 2: 提取术语 count=%s sample=%s",
             len(raw_terms), raw_terms[:8],
-            layer="ENGINE", component="GlossaryEngine",
+            layer="ENGINES", component="GlossaryEngine",
         )
 
         # ── Pass 3 ─────────────────────────────────────────────────────────
@@ -523,7 +526,7 @@ class GlossaryEngine(LLMBaseEngine):
             final_domain or "unknown",
             len(known_kb) if kb_hit else 0,
             len(result),
-            layer="ENGINE", component="GlossaryEngine",
+            layer="ENGINES", component="GlossaryEngine",
         )
         return result
 

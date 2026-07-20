@@ -1,4 +1,5 @@
 """WhisperEngine: openai-whisper 全文件单次推理 ASR 引擎。
+(自 src/engines/whisper_engine.py 移植,业务逻辑零改动,仅换 logger/base import。)
 
   - 使用 openai-whisper 官方库
   - 整条人声音轨一次性送入，无分段切割
@@ -10,11 +11,13 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Optional, Union
 
-from src.common import logger
-from .base import BaseModel
+from ... import logger
+from ..base import BaseModel, models_dir
+
 
 class WhisperEngine(BaseModel):
     """openai-whisper 全文件单次推理 ASR 引擎。"""
+    HEAVY_INFERENCE = True   # 载权重上 GPU:仅管线上下文可用(base 闸 + 纪律测试对拍)
 
     _MODEL_NAME = "large-v3-turbo"
 
@@ -32,7 +35,7 @@ class WhisperEngine(BaseModel):
         local_device = str(device_id if device_id is not None else self.device)
         device_type = "cuda" if "cuda" in local_device else "cpu"
 
-        download_root = str(Path("checkpoints/hf_cache").resolve())
+        download_root = str((models_dir() / "hf_cache").resolve())
         self.model = whisper.load_model(
             self._MODEL_NAME,
             device=device_type,
@@ -92,7 +95,7 @@ class WhisperEngine(BaseModel):
         logger.info(
             "ASR 完成 lang=%s segments=%d",
             result.get("language", "?"), len(segments),
-            layer="ENGINE", component="WhisperEngine",
+            layer="ENGINES", component="WhisperEngine",
         )
         return {
             "text":     (result.get("text") or "").strip(),

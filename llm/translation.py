@@ -1,5 +1,6 @@
-from .llm_base_engine import LLMBaseEngine
-from src.common import logger
+"""(自 src/engines/translation_engine.py 移植,业务逻辑零改动,仅换 logger/base import。)"""
+from .llm_base import LLMBaseEngine
+from ... import logger
 import regex
 
 
@@ -243,7 +244,7 @@ class TranslationEngine(LLMBaseEngine):
         优先使用 SplitPredictor（spaCy 依存句法评分），
         不可用时降级为符号匹配（句号 > 连接词 > 逗号 > 空格）。
         """
-        from src.engines.split_predictor import get_predictor
+        from .split_predictor import get_predictor
 
         words_list = text.split()
         predictor = get_predictor(src_lang)
@@ -292,7 +293,7 @@ class TranslationEngine(LLMBaseEngine):
         logger.warning(
             "省略截断重试耗尽，执行语义拆分翻译 src_len=%d split=%d",
             len(text), split_pos,
-            layer="ENGINE", component="TranslationEngine",
+            layer="ENGINES", component="TranslationEngine",
         )
         history = self._build_history_messages()
         result1 = super()._infer_impl([
@@ -370,7 +371,7 @@ class TranslationEngine(LLMBaseEngine):
                 "译文尾部含省略号，疑似翻译截断，触发重试 target=%s suffix=%s",
                 self._target_language,
                 local_result[-10:].strip(),
-                layer="ENGINE",
+                layer="ENGINES",
                 component="TranslationEngine",
             )
             omission_retry += 1
@@ -405,7 +406,7 @@ class TranslationEngine(LLMBaseEngine):
                 "翻译结果不合规，触发重试 target=%s suspicious=%s",
                 self._target_language,
                 suspicious or "<unknown>",
-                layer="ENGINE",
+                layer="ENGINES",
                 component="TranslationEngine",
             )
             local_retry += 1
@@ -418,7 +419,7 @@ class TranslationEngine(LLMBaseEngine):
             logger.warning(
                 "翻译结果重试后仍不合规，执行字符清洗 target=%s",
                 self._target_language,
-                layer="ENGINE",
+                layer="ENGINES",
                 component="TranslationEngine",
             )
             local_result = self._sanitize_output(local_result)
@@ -428,7 +429,7 @@ class TranslationEngine(LLMBaseEngine):
                     "字符清洗后仍存在异常 target=%s remain=%s",
                     self._target_language,
                     "".join(dict.fromkeys((post_reasons.get("mixed_script", []) + post_reasons.get("invalid_tokens", []))))[:30],
-                    layer="ENGINE",
+                    layer="ENGINES",
                     component="TranslationEngine",
                 )
 

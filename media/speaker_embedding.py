@@ -1,7 +1,16 @@
-from .base import BaseModel
+"""Pyannote wespeaker 声纹嵌入引擎（说话人确认/纠错用）。
+(自 src/engines/speaker_embedding_engine.py 移植,业务逻辑零改动;
+HF token 改直读 .env 环境变量——引擎纯净,不回头够 config。)
+"""
+from __future__ import annotations
+
+import os
 from typing import Optional
+
 import numpy as np
 import torch
+
+from ..base import BaseModel
 
 
 class SpeakerEmbeddingEngine(BaseModel):
@@ -14,6 +23,7 @@ class SpeakerEmbeddingEngine(BaseModel):
     注意：wespeaker 模型要求 16kHz 输入，引擎内部统一重采样——喂错采样率会
     让嵌入失真、不同说话人也"相似"，务必走本引擎而非直接调模型。
     """
+    HEAVY_INFERENCE = True   # 载权重上 GPU:仅管线上下文可用(base 闸 + 纪律测试对拍)
 
     _MODEL_ID = "pyannote/wespeaker-voxceleb-resnet34-LM"
     _TARGET_SR = 16000
@@ -32,14 +42,13 @@ class SpeakerEmbeddingEngine(BaseModel):
         from pyannote.audio.pipelines.speaker_verification import (
             PretrainedSpeakerEmbedding,
         )
-        from src.common.config import get_hf_token
 
         local_device = device_id if device_id is not None else self.device
-        local_token = get_hf_token()
+        local_token = os.environ.get("HUGGINGFACE_TOKEN", "").strip()
         if not local_token:
             raise ValueError(
                 "HuggingFace token not found.\n"
-                "在 config.toml [huggingface] token 或环境变量 HUGGINGFACE_TOKEN 中配置。"
+                "在 .env 的 HUGGINGFACE_TOKEN 中配置（组装点 config.load 会载入）。"
             )
 
         self.model = PretrainedSpeakerEmbedding(

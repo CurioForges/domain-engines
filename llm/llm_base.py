@@ -1,8 +1,20 @@
-from .base import BaseModel
+"""Ollama 本地 LLM 基础引擎(自 src/engines/llm_base_engine.py 移植:
+逻辑逐行一致;host 从旧全局 config 改为构造注入——运行时配置=域数据)。"""
+from ..base import BaseModel
 from typing import Optional, Iterator
+import os
 import time
 import ollama
-from src.common import logger, get_config
+from ... import logger
+
+
+def ollama_host() -> str:
+    """ollama 端点的库内唯一兜底源:OLLAMA_HOST 环境变量(.env 可设)→ 本机 11434。
+
+    权威取值链:engines_settings(前端可改,调用方 peek 后经构造参数注入)→ 本函数
+    (构造参数缺省时;保证引擎库单独拎走仍可用)。库内任何地方不得再写字面量端点。
+    """
+    return os.environ.get("OLLAMA_HOST", "").strip().rstrip("/") or "http://localhost:11434"
 
 
 class LLMBaseEngine(BaseModel):
@@ -21,9 +33,12 @@ class LLMBaseEngine(BaseModel):
     _OLLAMA_RETRY_ATTEMPTS = 3   # Ollama 500 瞬态错误最大重试次数
     _OLLAMA_RETRY_DELAY_S  = 2.0 # 每次重试前等待秒数
 
-    @classmethod
-    def _get_ollama_host(cls) -> str:
-        return get_config().get("ollama", {}).get("host", "http://localhost:11434")
+    def _get_ollama_host(self) -> str:
+        return self._ollama_host
+
+    def _describe_model(self) -> str:
+        """开始行的"什么+在哪":ollama 模型跑在服务端,host 比本地 device 有意义。"""
+        return f"{self.model_name} @ {self._ollama_host}"
 
     # 推理参数 - 为翻译/文本处理优化
     _INFERENCE_PARAMS = {
@@ -32,22 +47,27 @@ class LLMBaseEngine(BaseModel):
         "num_ctx": 4096,      # 上下文长度
     }
 
-    def __init__(self, model: Optional[str] = None):
+    def __init__(self, model: Optional[str] = None, host: str = ""):
         """初始化 Ollama 推理引擎。
 
         Args:
-            model: 模型名称（None=使用默认 qwen2.5:7b）
+            model: 模型名称(None=使用类默认)
+            host: Ollama 服务地址(调用方从 engines_settings 注入;空=库内兜底源)
         """
         super().__init__()
         self.model_name = model if model else self._MODEL_NAME
         self.device = "ollama"
+        self._ollama_host = (host or ollama_host()).rstrip("/")
         # 运行时降级标志：_THINK=True 时尝试开启，若模型不支持则自动降为 False
         self._think_enabled: bool = self._THINK
 
     def _ollama_chat_with_retry(self, client, *, think: bool | None = None, **kwargs):
-        """Ollama chat 调用，带 500 瞬态错误重试和 thinking 自动降级。
+        """Ollama chat 调用，带瞬态错误重试和 thinking 自动降级。
 
-        - 500 / "model failed to load"：等 _OLLAMA_RETRY_DELAY_S 后重试，最多 _OLLAMA_RETRY_ATTEMPTS 次。
+        - 500 / "model failed to load" / runner 残端口路由(keep_alive 卸载后 ollama
+          调度器把请求转发到已死 runner 端口,"dial tcp … connection refused" 包装成
+          400 返回;重试即让 ollama 重拉 runner):等 _OLLAMA_RETRY_DELAY_S 后重试,
+          最多 _OLLAMA_RETRY_ATTEMPTS 次。
         - "does not support thinking"：立即关闭 thinking 重试，不消耗延迟配额。
         """
         _think = self._think_enabled if think is None else think
@@ -60,19 +80,22 @@ class LLMBaseEngine(BaseModel):
                 if _think and "does not support thinking" in _s:
                     logger.warning(
                         "模型不支持思考模式，降级为普通推理 model=%s",
-                        self.model_name, layer="ENGINE", component="LLMBaseEngine",
+                        self.model_name, layer="ENGINES", component="LLMBaseEngine",
                     )
                     self._think_enabled = False
                     _think = False
                     continue  # 立即重试，不计入延迟重试次数
-                if "500" in _s or "model failed to load" in _s.lower():
+                _sl = _s.lower()
+                if ("500" in _s or "model failed to load" in _sl
+                        or "connection refused" in _sl or "connectex" in _sl
+                        or "dial tcp" in _sl):
                     _last_exc = exc
                     if _attempt < self._OLLAMA_RETRY_ATTEMPTS - 1:
                         logger.warning(
-                            "Ollama 500 瞬态错误，%.1fs 后重试 (%d/%d) err=%s",
+                            "Ollama 瞬态错误，%.1fs 后重试 (%d/%d) err=%s",
                             self._OLLAMA_RETRY_DELAY_S,
                             _attempt + 1, self._OLLAMA_RETRY_ATTEMPTS, exc,
-                            layer="ENGINE", component="LLMBaseEngine",
+                            layer="ENGINES", component="LLMBaseEngine",
                         )
                         time.sleep(self._OLLAMA_RETRY_DELAY_S)
                         continue
@@ -186,17 +209,17 @@ class LLMBaseEngine(BaseModel):
             running_models = [m.model for m in (self.model.ps().models or []) if m.model]
         except Exception as exc:
             logger.warning("_unload_all_running: ps() 失败 err=%s", exc,
-                           layer="ENGINE", component="LLMBaseEngine")
+                           layer="ENGINES", component="LLMBaseEngine")
             return
 
         for model_name in running_models:
             try:
                 self.model.generate(model=model_name, prompt="", keep_alive=0)
                 logger.info("_unload_all_running: 已发送卸载请求 model=%s", model_name,
-                            layer="ENGINE", component="LLMBaseEngine")
+                            layer="ENGINES", component="LLMBaseEngine")
             except Exception as exc:
                 logger.warning("_unload_all_running: 卸载请求失败 model=%s err=%s",
-                               model_name, exc, layer="ENGINE", component="LLMBaseEngine")
+                               model_name, exc, layer="ENGINES", component="LLMBaseEngine")
 
         # 轮询直到所有模型从 running list 消失
         _deadline = time.time() + timeout
@@ -209,7 +232,7 @@ class LLMBaseEngine(BaseModel):
                 break
             time.sleep(0.5)
 
-        logger.info("_unload_all_running: 显存已清空", layer="ENGINE", component="LLMBaseEngine")
+        logger.info("_unload_all_running: 显存已清空", layer="ENGINES", component="LLMBaseEngine")
 
     def _release_resources(self) -> None:
         """释放资源：发送 keep_alive=0 请求让 Ollama 卸载模型，轮询确认显存已释放。
@@ -227,7 +250,7 @@ class LLMBaseEngine(BaseModel):
             logger.warning(
                 "卸载 Ollama 运行模型异常 model=%s err=%s",
                 local_model, exc,
-                layer="ENGINE", component="LLMBaseEngine",
+                layer="ENGINES", component="LLMBaseEngine",
             )
             return
 
@@ -246,5 +269,5 @@ class LLMBaseEngine(BaseModel):
         logger.info(
             "已卸载 Ollama 运行模型 model=%s",
             local_model,
-            layer="ENGINE", component="LLMBaseEngine",
+            layer="ENGINES", component="LLMBaseEngine",
         )

@@ -1,4 +1,6 @@
 """NewsCollectEngine:资讯采集引擎(news_digest N01)——全品类"最热+最新",打破信息茧房。
+(自 src/engines/news_collect_engine.py 移植:采集/过滤/聚类/评分逐行一致;
+ 配置改注入、落库上交 task 域采集服务——引擎归纯。)
 
 三腿采集(config.toml [news_digest],端点均经 2026-07-04 实测):
   ① 热榜聚合(热度真值):百度热搜 / 头条热榜 / B站热门——自带全品类热度排名;
@@ -27,18 +29,20 @@ from email.utils import parsedate_to_datetime
 from typing import Any, Callable
 from urllib.parse import quote, urlsplit, urlunsplit
 
-from src.common import logger
-from src.engines.base import BaseModel
+from .llm.llm_base import ollama_host
+from .. import logger
+from .base import BaseModel
 
 _TITLE_SIM = 0.6   # 跨源同题聚类阈值(difflib 兜底用,字符相似)
-_EMB_MODEL = "qwen3-embedding:0.6b"   # 本地向量模型(ollama),标题语义聚类
+# 向量模型名归 EmbeddingEngine._MODEL_NAME(单一真源);此处不再重复常量
 _EMB_SIM = 0.60    # 向量余弦同事件阈值(标定:同事件改写≥0.65,不同话题≤0.44,0.60 居中安全)
 _UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
 
 
-def _cfg() -> dict[str, Any]:
-    from src.common.config import get_config
-    c = get_config().get("news_digest") or {}
+def _cfg(sources: dict[str, Any] | None = None) -> dict[str, Any]:
+    """采集源配置:调用方注入(运行时配置=域数据,由 task 域设置仓提供),
+    键与默认值同旧版 config.toml [news_digest] 读取逻辑。"""
+    c = sources or {}
     return {
         "searxng_url": str(c.get("searxng_url") or "").rstrip("/"),
         "engines": [str(x) for x in (c.get("searxng_engines") or [])],
@@ -49,6 +53,11 @@ def _cfg() -> dict[str, Any]:
         "max_age_hours": int(c.get("max_age_hours") or 48),
         "per_query_limit": int(c.get("per_query_limit") or 20),
         "banned": [str(x) for x in (c.get("banned_keywords") or [])],
+        "curate": bool(c.get("curate", True)),   # False=只采不筛(聚类/富化留给任务执行)
+        # 显式空 = 不用向量(_embed 文档语义;or-回退会把显式空顶回默认,背离声明)
+        "ollama_host": str(ollama_host() if c.get("ollama_host") is None
+                           else c["ollama_host"]).rstrip("/"),
+        "embedding_model": str(c.get("embedding_model") or ""),
     }
 
 
@@ -69,17 +78,6 @@ def _is_aggregator_url(u: str) -> bool:
     return any(p in u for p in ("baidu.com/s?", "/s?wd=", "toutiao.com/trending",
                                 "toutiao.com/hot", "bing.com/search", "sogou.com/web",
                                 "so.com/s", "quark.cn"))
-
-
-def clean_ref_url(u: str) -> str:
-    """清理引用链接的跟踪参数(简介用):搜索页保留 wd/q,其余查询串一律去掉。"""
-    from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
-    try:
-        sp = urlsplit(u.strip())
-        keep = urlencode([(k, v) for k, v in parse_qsl(sp.query) if k in ("wd", "q", "v")])
-        return urlunsplit((sp.scheme, sp.netloc, sp.path, keep, ""))
-    except Exception:  # noqa: BLE001
-        return u.strip()
 
 
 def _parse_dt(raw: Any) -> datetime | None:
@@ -129,11 +127,15 @@ def _content_marked_old(title: str, now_year: int) -> bool:
 class NewsCollectEngine(BaseModel):
     """全品类热点采集:热榜 + RSS + SearXNG 富化 → 合规滤 → 去重 → 热度分 → 落库返回。
 
-    继承 BaseModel:复用统一生命周期日志 + `进行中 X秒` 心跳刷新行(各阶段经 _infer_progress_hint
-    显示);纯网络无权重,_load_impl 仅置标记。慢引擎(多源网络 ~数分钟)理应继承,享受统一进度呈现。
+    继承 BaseModel:复用统一生命周期日志(开始+收口两行,无心跳);阶段进度经
+    progress 回调上抛调用方(任务进度→前端)。纯网络无权重,_load_impl 仅置标记。
     """
 
     _RECLAIM_AFTER_INFER = False   # 纯网络/文本,无显存或大缓冲
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.device = "cpu"   # 纯网络引擎:跳过 GPU 探测(非语义优化;原版探测结果亦未使用)
 
     def _load_impl(self, device_id: str | None = None) -> None:
         self.model = "news_collect"          # 基类要求 _load_impl 写 self.model(无实义权重)
@@ -212,7 +214,7 @@ class NewsCollectEngine(BaseModel):
                 fn()
             except Exception as exc:  # noqa: BLE001
                 logger.warning("NewsCollect: 热榜 %s 拉取失败 err=%s", name, exc,
-                               layer="MODEL", component="NewsCollectEngine")
+                               layer="ENGINES", component="NewsCollectEngine")
         return out
 
     # ── 腿②:RSS(标准库解析)──────────────────────────────────────────────────
@@ -225,7 +227,7 @@ class NewsCollectEngine(BaseModel):
             root = ET.fromstring(resp.content)
         except Exception as exc:  # noqa: BLE001
             logger.warning("NewsCollect: RSS 拉取失败 %s err=%s", feed_url, exc,
-                           layer="MODEL", component="NewsCollectEngine")
+                           layer="ENGINES", component="NewsCollectEngine")
             return out
         ns = "{http://www.w3.org/2005/Atom}"
         site = urlsplit(feed_url).netloc
@@ -300,30 +302,31 @@ class NewsCollectEngine(BaseModel):
             dup["source"] = it["source"]
 
     @staticmethod
-    def _embed(titles: list[str]) -> "Any":
-        """批量向量化标题(ollama qwen3-embedding),返回 L2 归一化矩阵;失败返回 None(退回 difflib)。"""
-        if not titles:
+    def _embed(titles: list[str], ollama_host: str = "", embedding_model: str = "") -> "Any":
+        """批量向量化标题 → L2 归一化矩阵;失败返回 None(退回 difflib)。
+
+        走 EmbeddingEngine(与 llm_base 同规范:ollama 客户端 + 内建重试 +
+        keep_alive=0 卸载回收)——ollama 访问统一一条路,不再手写裸 httpx。"""
+        if not titles or not ollama_host.strip():   # 空 host=显式不用向量,直接 difflib 兜底
             return None
         try:
-            import httpx
-            import numpy as np
-            from src.common.config import get_config
-            host = str((get_config().get("ollama") or {}).get("host") or "http://localhost:11434").rstrip("/")
-            r = httpx.post(f"{host}/api/embed", json={"model": _EMB_MODEL, "input": titles}, timeout=60)
-            r.raise_for_status()
-            embs = np.array(r.json()["embeddings"], dtype="float32")
-            return embs / (np.linalg.norm(embs, axis=1, keepdims=True) + 1e-9)
+            from .llm.embedding import EmbeddingEngine
+            with EmbeddingEngine(model=embedding_model or None, host=ollama_host) as emb:
+                vecs = emb.infer(titles)
+            return vecs if getattr(vecs, "size", 0) else None
         except Exception as exc:  # noqa: BLE001
             logger.warning("NewsCollect: 向量 embed 失败,退回字符相似聚类 err=%s", exc,
-                           layer="MODEL", component="NewsCollectEngine")
+                           layer="ENGINES", component="NewsCollectEngine")
             return None
 
     @classmethod
-    def _cluster(cls, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    def _cluster(cls, items: list[dict[str, Any]], ollama_host: str = "",
+                 embedding_model: str = "") -> list[dict[str, Any]]:
         """同题聚类:优先向量余弦(qwen3-embedding,语义级跨源合并),不可用时退回字符相似。"""
         for it in items:
             it.setdefault("cluster_size", 1)
-        vecs = cls._embed([str(it.get("title") or "") for it in items])
+        vecs = cls._embed([str(it.get("title") or "") for it in items], ollama_host,
+                          embedding_model)
         if vecs is not None:
             import numpy as np
             kept: list[dict[str, Any]] = []
@@ -372,14 +375,87 @@ class NewsCollectEngine(BaseModel):
             score += 20.0
         return round(score, 1)
 
+    # ── SearXNG 引擎探活(动态调用:候选池 → 本轮健康子集)─────────────────────
+    @staticmethod
+    def probe_engines(client: Any, base: str, candidates: list[str]) -> list[str]:
+        """逐候选并发探一次(1 条小查询),返回真返回结果的健康子集(保候选序)。
+
+        为何必须探而不是直接用:① 引擎会"静默死"(bing:HTTP 200 但 0 结果,
+        实测长期如此);② SearXNG 对**未知引擎名整组回退默认混排**(engines=google
+        未启用时返回 78 条默认引擎大杂烩)——静态清单一旦漂移,富化数据被污染。
+        全挂时返回原候选(优雅降级,交由逐条富化自然空转)。"""
+        if not base or not candidates:
+            return list(candidates)
+        from concurrent.futures import ThreadPoolExecutor
+
+        def _ok(e: str) -> bool:
+            try:
+                r = client.get(f"{base}/search?q=news&format=json&engines={quote(e)}",
+                               timeout=8)
+                d = r.json()
+                if any(e in str(u) for u in (d.get("unresponsive_engines") or [])):
+                    return False
+                return len(d.get("results") or []) > 0
+            except Exception:  # noqa: BLE001
+                return False
+
+        with ThreadPoolExecutor(max_workers=min(8, len(candidates))) as pool:
+            healthy = [e for e, ok in zip(candidates, pool.map(_ok, candidates)) if ok]
+        if healthy:
+            dropped = [e for e in candidates if e not in healthy]
+            if dropped:
+                logger.info("SearXNG 引擎探活:可用=%s 本轮剔除=%s",
+                            healthy, dropped, layer="ENGINES",
+                            component="NewsCollectEngine")
+            return healthy
+        logger.warning("SearXNG 引擎探活:候选全挂,按配置直用(富化可能空转)%s",
+                       candidates, layer="ENGINES", component="NewsCollectEngine")
+        return list(candidates)
+
+    # ── 筛选级加工(任务执行时对候选池纯计算,不落库)────────────────────────────
+    @classmethod
+    def curate_pool(cls, items: list[dict[str, Any]], sources: dict[str, Any] | None = None,
+                    progress: Callable[[float, str], None] | None = None
+                    ) -> list[dict[str, Any]]:
+        """同题聚类(跨源合并计数)→ 热度 → searxng 富化头部 → 重算热度,按热度倒序。
+
+        采集(手动/逐源/任务现采)只入原始事实;本方法是唯一的筛选级加工入口,
+        由日报任务执行时对**汇集后的池**调用(跨源语境才有聚类/富化的意义)。"""
+        def _p(frac: float, msg: str) -> None:
+            if progress is not None:
+                try:
+                    progress(frac, msg)
+                except Exception:  # noqa: BLE001
+                    pass
+
+        cfg = _cfg(sources)
+        for it in items:
+            it.setdefault("cluster_size", 1)
+        with _http_client(headers=_UA) as client:
+            _p(0.05, f"同题聚类({len(items)} 条)…")
+            clustered = cls._cluster(items, cfg["ollama_host"], cfg["embedding_model"])
+            for it in clustered:
+                it["heat"] = cls._heat(it, cfg["max_age_hours"])
+            clustered.sort(key=lambda x: x["heat"], reverse=True)
+            top = clustered[: cfg["enrich_top"]]
+            # 动态调用:配置是候选池,本轮富化只用探活后的健康子集
+            engines = (cls.probe_engines(client, cfg["searxng_url"], cfg["engines"])
+                       if top and cfg["searxng_url"] else cfg["engines"])
+            _p(0.30, f"聚类完成 {len(clustered)} 条,SearXNG 富化头部 {len(top)} 条…")
+            for k, it in enumerate(top):
+                cls._enrich(client, cfg["searxng_url"], engines, it)
+                it["heat"] = cls._heat(it, cfg["max_age_hours"])
+                _p(0.30 + 0.70 * (k + 1) / max(len(top), 1), f"富化 {k + 1}/{len(top)}")
+        return clustered
+
     # ── 数据源诊断(前端诊断卡片用;逐源真实小抓取+计时,复用现有抓取腿)──────────────
     @classmethod
-    def diagnose(cls) -> list[dict[str, Any]]:
+    def diagnose(cls, sources: dict[str, Any] | None = None) -> list[dict[str, Any]]:
         """逐个探测全部数据源:热榜各板 / RSS(国内+海外)/ SearXNG。
         返回 [{kind, name, url?, ok, latency_ms, items?, error?}, ...](顺序=配置序)。"""
         from concurrent.futures import ThreadPoolExecutor
 
-        cfg = _cfg()
+        cfg = _cfg(sources)
 
         def _probe(kind: str, name: str, fn, url: str = "") -> dict[str, Any]:
             t0 = time.monotonic()
@@ -416,15 +492,19 @@ class NewsCollectEngine(BaseModel):
                 return list(pool.map(lambda t: _probe(*t), tasks))
 
     # ── 推理入口 ──────────────────────────────────────────────────────────────
-    def _infer_impl(self, progress: Callable[[float, str], None] | None = None,
+    def _infer_impl(self, sources: dict[str, Any] | None = None,
+                    progress: Callable[[float, str], None] | None = None,
                     **_ignored: Any) -> dict[str, Any]:
-        """采集一轮:返回 {"items": [...按热度倒序的新条目(已落库)...], "stats": 统计}。
+        """采集一轮:返回 {"clustered": [...按热度倒序...], "stats": 部分统计}。
 
-        各阶段经 `_infer_progress_hint` 写进基类心跳刷新行(终端「进行中 X秒 <阶段>」);
-        另可传 progress(frac, msg) 回调把 0–1 进度上抛给调用方(前端进度条)。
+        与旧版的层次差异(语义不变,见 task/collect_service.py):落库与候选池读取
+        上交给采集服务——引擎归纯(零持久化),对外行为由服务包装后与旧版一致。
+
+        进度呈现只走 progress(frac, msg) 回调上抛调用方(任务进度→前端);
+        _infer_progress_hint 仅作最近阶段标记(排障看引擎状态用,不打印)。
         """
         def _p(frac: float, msg: str) -> None:
-            self._infer_progress_hint = msg          # 基类心跳线程读取,追加到刷新行(终端可见)
+            self._infer_progress_hint = msg          # 最近阶段标记(无心跳,不打印)
             if progress is not None:
                 try:
                     progress(frac, msg)
@@ -432,7 +512,7 @@ class NewsCollectEngine(BaseModel):
                     pass
 
         t0 = time.monotonic()
-        cfg = _cfg()
+        cfg = _cfg(sources)
         rss_all = list(cfg["rss_feeds"]) + list(cfg["rss_feeds_intl"])
         with _http_client(headers=_UA) as client:
             raw: list[dict[str, Any]] = []
@@ -478,35 +558,21 @@ class NewsCollectEngine(BaseModel):
                 it["url_hash"] = h
                 uniq.append(it)
 
-            # 本轮内同题聚类(跨源计数=热度信号)→ 热度 → 前 N 条 SearXNG 富化 → 重算热度
-            _p(0.50, f"向量聚类去重({len(uniq)} 条)…")
-            clustered = self._cluster(uniq)
+        # 采集/筛选分界:curate=False(采集命令)只算基础热度入池;筛选级加工
+        # (同题聚类+searxng 富化)是跨源语境的活,归任务执行时对池统一做(curate_pool)。
+        if cfg["curate"]:
+            clustered = self.curate_pool(
+                uniq, sources, progress=lambda f, m: _p(0.50 + 0.45 * f, m))
+        else:
+            clustered = uniq
             for it in clustered:
+                it.setdefault("cluster_size", 1)
                 it["heat"] = self._heat(it, cfg["max_age_hours"])
             clustered.sort(key=lambda x: x["heat"], reverse=True)
-            top = clustered[: cfg["enrich_top"]]
-            _p(0.62, f"聚类完成 {len(clustered)} 条,SearXNG 富化头部 {len(top)} 条…")
-            for k, it in enumerate(top):
-                self._enrich(client, cfg["searxng_url"], cfg["engines"], it)
-                it["heat"] = self._heat(it, cfg["max_age_hours"])
-                _p(0.62 + 0.28 * (k + 1) / max(len(top), 1), f"富化 {k + 1}/{len(top)}")
-
-        # 入库语义:防「跨期重复报道」而非「当日重复候选」——新条目插入、已见条目刷新热度;
-        # 候选池 = 库内「时效窗内且未被任何一期使用」的全部条目(当日多次采集不丢头条)。
-        from src.datastore import news_repository
-
-        _p(0.92, "落库(去重合并)…")
-
-        async def _upsert() -> tuple[int, int]:
-            return await news_repository.upsert_items(clustered)
-        ins, upd = asyncio.run(_upsert())
-
-        async def _pool() -> list[dict[str, Any]]:
-            return await news_repository.fresh_unused(cfg["max_age_hours"])
-        pool = asyncio.run(_pool())
 
         stats = {"raw": len(raw), "banned_out": len(raw) - len(passed),
-                 "unique_url": len(uniq), "inserted": ins, "refreshed": upd,
-                 "pool": len(pool), "elapsed_sec": round(time.monotonic() - t0, 1)}
-        logger.info("NewsCollect: 采集完成 %s", stats, layer="MODEL", component="NewsCollectEngine")
-        return {"items": pool, "stats": stats}
+                 "unique_url": len(uniq), "clustered": len(clustered),
+                 "elapsed_sec": round(time.monotonic() - t0, 1)}
+        logger.info("NewsCollect: 采集完成(待落库)%s", stats,
+                    layer="ENGINES", component="NewsCollectEngine")
+        return {"clustered": clustered, "stats": stats}

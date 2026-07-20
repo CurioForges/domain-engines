@@ -1,4 +1,5 @@
 """BgmEngine:背景音乐与音效引擎(news_digest N06)——**预留位,尚未实现生成**。
+(自 src/engines/bgm_engine.py 移植:预留位原样。)
 
 规划:为一期简报生成/挑选背景音乐(按时长铺满)+ 关键节点音效(片头 whoosh、转场、数据卡叮),
 输出一条与成片等长的 BGM/SFX 混合音轨,交由 N07 装配时以低音量垫入语音之下。
@@ -18,7 +19,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from src.common import logger
+from ... import logger
 
 
 class BgmEngine:
@@ -34,5 +35,5 @@ class BgmEngine:
         """预留:目标 = 生成与成片等长的 BGM+SFX 音轨。当前返回无 BGM。"""
         dur = float((input_data or {}).get("duration") or 0.0)
         logger.info("BgmEngine: 预留位(未生成 BGM),时长目标=%.1fs → 无垫乐", dur,
-                    layer="MODEL", component="BgmEngine")
+                    layer="ENGINES", component="BgmEngine")
         return {"bgm_path": None, "duration": dur}

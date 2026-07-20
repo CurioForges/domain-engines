@@ -1,4 +1,5 @@
 """SlideEngine:简报版面片段引擎——传入文本内容,自动排版输出视频片段。
+(自 src/engines/slide_engine.py 逐行移植,仅换 import。)
 
 职责单一:结构化文本 → 版面卡(HTML 设计系统 + Playwright 逐帧截图)→ 无声视频片段。
 片段自带「元素飞入(片头)→ 驻留 → 元素飞出(片尾)」:背景与顶栏(品牌/声波条/日期)
@@ -35,9 +36,9 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
-from src.common import logger
+from ... import logger
 
-from .base import BaseModel
+from ..base import BaseModel
 
 _W, _H = 1920, 1080
 _FPS = 30
@@ -525,5 +526,5 @@ class SlideEngine(BaseModel):
         next_phase = (beat0 + dur) % _LOOP_SEC
         logger.info("SlideEngine: 片段完成 %s kind=%s 时长=%.1fs 耗时=%.1fs",
                     out_path.name, input_data.get("kind") or "auto", dur, time.monotonic() - t0,
-                    layer="MODEL", component="SlideEngine")
+                    layer="ENGINES", component="SlideEngine")
         return {"card": card_png, "output": out_path, "duration": dur, "next_phase": next_phase}

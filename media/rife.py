@@ -1,8 +1,12 @@
-from .base import BaseModel
+"""RIFE 视频插帧引擎(HDv3,流式三线程管线 + 动态 worker)。
+(自 src/engines/rife_engine.py 移植,业务逻辑零改动;适配:与其他重型引擎同规——
+推理期间不产 INFO 行(基类 infer:start/finish 配对卡片承载计时),周期进度降
+DEBUG(5s 节流)仅收尾一行 INFO 汇总;权重路径改 CWD 相对 checkpoints/rife/。)
+"""
+from ..base import BaseModel, models_dir
 from .ffmpeg_tool import FfmpegTool
-from src.common import logger
-from src.common.logger import finalize_console_refresh_line
-from typing import Optional, Union
+from ... import logger
+from typing import Any, Optional, Union
 from pathlib import Path
 import torch
 import numpy as np
@@ -10,9 +14,10 @@ import cv2
 import shutil
 import sys
 import subprocess
+import contextlib
 import threading
 import time
-from queue import Queue
+from queue import Full, Queue
 from concurrent.futures import ThreadPoolExecutor, Future
 from dataclasses import dataclass
 
@@ -26,11 +31,12 @@ class RifeEngine(BaseModel):
     代码：src/engines/rife/IFNet_HDv3.py
     权重：checkpoints/rife/flownet.pkl
     """
+    HEAVY_INFERENCE = True   # 载权重上 GPU:仅管线上下文可用(base 闸 + 纪律测试对拍)
 
     # _INFER_PROGRESS_REFRESH_SEC = 0.0  # 自带 stdout 帧进度；不写 stderr 单行计时
     _MODEL_NAME   = "rife-v4"
-    _CODE_DIR     = Path(__file__).parent / "rife"
-    _CKPT_PATH    = Path(__file__).parent.parent.parent / "checkpoints" / "rife" / "flownet.pkl"
+    _CODE_DIR     = Path(__file__).parent / "rife_hdv3"   # 模型代码包(sys.path 注入加载;避免与本模块同名)
+    _CKPT_PATH    = models_dir() / "rife" / "flownet.pkl"   # import 时定值:组装点已先导出 env
     _SCALE_LIST   = [8.0, 4.0, 2.0]
     _ENCODER_FALLBACK = "libx264"
     # 实测甜点：单卡 6 路约 80fps（再高收益变小还可能争用），无需再拉高并发。
@@ -107,7 +113,7 @@ class RifeEngine(BaseModel):
             "RIFE worker slots: %s active=%s devices=%s",
             len(self._worker_slots), self._active_workers,
             [s.device for s in self._worker_slots[: self._active_workers]],
-            layer="ENGINE", component="RifeEngine",
+            layer="ENGINES", component="RifeEngine",
         )
 
     def _infer_impl(
@@ -142,7 +148,7 @@ class RifeEngine(BaseModel):
             shutil.copy2(str(local_in), str(local_out))
             logger.warning(
                 "RifeEngine: 源文件时长为 0，跳过插帧直接复制 path=%s", local_in,
-                layer="MODEL", component="RifeEngine",
+                layer="ENGINES", component="RifeEngine",
             )
             return {
                 "output": str(local_out),
@@ -288,13 +294,34 @@ class RifeEngine(BaseModel):
         orig_count: int,
         target_count: int,
     ) -> int:
-        """逐帧流式插值：读帧/多模型并发推理/rawvideo 管道编码三阶段流水并发。"""
+        """逐帧流式插值：读帧/多模型并发推理/rawvideo 管道编码三阶段流水并发。
+
+        死锁防护(生产实录 2026-07-20:写出线程无声死亡→有界队列满→生产者无超时
+        put() 永久阻塞,任务挂死 6 小时,GPU 0%、零日志):
+          · 线程死亡必须留遗言(logger.error,不再只 append 进内存列表);
+          · 一切跨线程 put 走 _guarded_put:带超时循环,发现对端已死/停机即显式抛错;
+          · 收尾 finally 先 stop 再限时 join,绝不在收尾处二次卡死。"""
         local_frame_queue: Queue[np.ndarray | None] = Queue(maxsize=32)
         local_write_queue: Queue[tuple[int, np.ndarray] | None] = Queue(maxsize=128)
         local_errors: list[Exception] = []
+        local_stop = threading.Event()
         local_ffmpeg_proc = None
         local_profile_lock = threading.Lock()
         local_profile = {"read_s": 0.0, "infer_s": 0.0, "write_s": 0.0, "pairs": 0, "rife_skipped": 0}
+
+        def _guarded_put(q: Queue, item: Any) -> None:
+            """有界队列写入:对端死亡/停机时显式失败,绝不无限阻塞。"""
+            while True:
+                if local_errors:
+                    raise RuntimeError(
+                        f"RIFE 流水线对端线程已死亡,停止投递(死因:{local_errors[0]})")
+                if local_stop.is_set():
+                    raise RuntimeError("RIFE 流水线已停机,停止投递")
+                try:
+                    q.put(item, timeout=2.0)
+                    return
+                except Full:
+                    continue
 
         def _reader() -> None:
             local_cap = cv2.VideoCapture(str(input_path))
@@ -307,12 +334,15 @@ class RifeEngine(BaseModel):
                         local_profile["read_s"] += (local_t1 - local_t0)
                     if not ok or frame is None:
                         break
-                    local_frame_queue.put(frame)
-            except Exception as exc:  # pragma: no cover - safety net
+                    _guarded_put(local_frame_queue, frame)
+            except Exception as exc:  # noqa: BLE001 — 临终遗言:死亡必须可见
                 local_errors.append(exc)
+                logger.error("RIFE 读帧线程死亡(流水线将显式失败,不再静默):%s", exc,
+                             layer="ENGINES", component="RifeEngine")
             finally:
                 local_cap.release()
-                local_frame_queue.put(None)
+                with contextlib.suppress(Exception):
+                    local_frame_queue.put(None, timeout=2.0)   # 哨兵尽力投递,失败也不卡收尾
 
         def _writer(local_width: int, local_height: int) -> None:
             nonlocal local_ffmpeg_proc
@@ -371,8 +401,10 @@ class RifeEngine(BaseModel):
                 local_ret = local_ffmpeg_proc.wait()
                 if local_ret != 0:
                     raise RuntimeError(f"ffmpeg pipe encode failed (code={local_ret}): {local_stderr}")
-            except Exception as exc:  # pragma: no cover - safety net
+            except Exception as exc:  # noqa: BLE001 — 临终遗言:死亡必须可见
                 local_errors.append(exc)
+                logger.error("RIFE 写出线程死亡(流水线将显式失败,不再静默):%s", exc,
+                             layer="ENGINES", component="RifeEngine")
                 if local_ffmpeg_proc is not None:
                     try:
                         local_ffmpeg_proc.kill()
@@ -391,7 +423,7 @@ class RifeEngine(BaseModel):
         local_writer.start()
 
         local_written_idx = 1
-        local_write_queue.put((local_written_idx, local_prev))
+        _guarded_put(local_write_queue, (local_written_idx, local_prev))
         local_changed = target_count - orig_count  # 新增帧数（返回值）
 
         # 预计算每对相邻 source 帧对应的 output 帧时间位置（均匀时间线）。
@@ -417,15 +449,19 @@ class RifeEngine(BaseModel):
         local_pending: dict[int, Future[list[np.ndarray]]] = {}
         local_submitted = 0
         local_last_reported = 0
+        local_last_report_ts = 0.0   # 降级普通行后的时间节流(旧刷新槽为原地覆盖,无此需要)
         local_start_time = time.perf_counter()
-        _rife_slot = f"rife_{id(self)}_{local_start_time}"
 
         def _report_progress(force: bool = False) -> None:
-            nonlocal local_last_reported
+            nonlocal local_last_reported, local_last_report_ts
             if target_count <= 0:
                 return
             if not force and (local_written_idx - local_last_reported) < 1:
                 return
+            _now = time.perf_counter()
+            if not force and _now - local_last_report_ts < 5.0:
+                return
+            local_last_report_ts = _now
             local_last_reported = local_written_idx
             local_pct = min(100.0, (local_written_idx / target_count) * 100.0)
             local_elapsed = max(0.0, time.perf_counter() - local_start_time)
@@ -445,7 +481,9 @@ class RifeEngine(BaseModel):
                 local_write_pct = (local_write_s / local_prof_total) * 100.0
             else:
                 local_read_pct = local_infer_pct = local_write_pct = 0.0
-            logger.info(
+            # 与其他重型引擎同规:推理期间不产 INFO 行(卡片交给基类 infer:start/finish
+            # 配对,前端原地计时收口);周期进度降 DEBUG 供排障,仅收尾汇总一行 INFO。
+            (logger.info if force else logger.debug)(
                 "%d/%d frames (%5.1f%%)"
                 " | elapsed: %6.1fs | speed: %5.1f fps | eta: %6.1fs"
                 " | prof r/i/w=%4.1f/%4.1f/%4.1f%%"
@@ -454,9 +492,7 @@ class RifeEngine(BaseModel):
                 local_elapsed, local_fps, local_eta,
                 local_read_pct, local_infer_pct, local_write_pct,
                 local_pairs, local_rife_skipped,
-                layer="MODEL", component="RifeEngine",
-                console_line_refresh=True,
-                console_refresh_slot=_rife_slot,
+                layer="ENGINES", component="RifeEngine",
             )
 
         def _refresh_worker_scale() -> None:
@@ -476,7 +512,7 @@ class RifeEngine(BaseModel):
                     break
                 for local_frame in local_future.result():
                     local_written_idx += 1
-                    local_write_queue.put((local_written_idx, local_frame))
+                    _guarded_put(local_write_queue, (local_written_idx, local_frame))
                 _report_progress(force=False)
                 del local_pending[local_next_flush]
                 local_next_flush += 1
@@ -509,11 +545,16 @@ class RifeEngine(BaseModel):
                 while local_pending:
                     _flush_ready(force_block=True)
         finally:
-            local_write_queue.put(None)
-            local_reader.join()
-            local_writer.join()
+            local_stop.set()                       # 解锁一切守护式 put(读侧若在等会显式退出)
+            with contextlib.suppress(Exception):
+                local_write_queue.put(None, timeout=2.0)   # 哨兵尽力投递
+            local_reader.join(timeout=10.0)
+            local_writer.join(timeout=30.0)        # 限时:线程泄漏警告一声,绝不卡收尾
+            for t, nm in ((local_reader, "读帧"), (local_writer, "写出")):
+                if t.is_alive():
+                    logger.warning("RIFE %s线程未在限时内退出(daemon,随进程回收)", nm,
+                                   layer="ENGINES", component="RifeEngine")
             _report_progress(force=True)
-            finalize_console_refresh_line(slot=_rife_slot)
 
         if local_errors:
             raise RuntimeError(f"Streaming pipeline failed: {local_errors[0]}")
@@ -583,7 +624,7 @@ class RifeEngine(BaseModel):
                 logger.debug(
                     "Dynamo cache 接近上限 (%d/%d)，清理后重编译",
                     _current, _limit,
-                    layer="MODEL", component="RifeEngine",
+                    layer="ENGINES", component="RifeEngine",
                 )
                 _dynamo.reset()
             m = self._model_cls()
