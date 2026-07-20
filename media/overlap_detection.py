@@ -1,4 +1,5 @@
 """重叠语音检测引擎（Overlapped Speech Detection）。
+(自 src/engines/overlap_detection_engine.py 移植,业务逻辑零改动,仅换 logger/base import。)
 
 使用 pyannote segmentation-3.0 直接从音频逐帧判定同时说话人数，
 输出声学层面真实的「2 人重叠」区间，不依赖 diar 的全局聚类标签。
@@ -21,12 +22,13 @@ from typing import Optional, Union
 
 import torch
 
-from src.common import logger
-from .base import BaseModel
+from ... import logger
+from ..base import BaseModel, models_dir
 
 
 class OverlapDetectionEngine(BaseModel):
     """pyannote segmentation-3.0 声学重叠检测，输出 2 人重叠区间。"""
+    HEAVY_INFERENCE = True   # 载权重上 GPU:仅管线上下文可用(base 闸 + 纪律测试对拍)
 
     _MODEL_NAME   = "pyannote/segmentation-3.0"
     _STEP         = 2.5     # 滑窗步长（秒）
@@ -48,7 +50,7 @@ class OverlapDetectionEngine(BaseModel):
         # 离线加载已缓存权重（diarization-3.1 已拉取过 segmentation-3.0），不需要 token
         os.environ.setdefault("HF_HUB_OFFLINE", "1")
         os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
-        cache = str(Path(os.environ.get("HF_HUB_CACHE", "checkpoints/hf_cache")).resolve())
+        cache = str(Path(os.environ.get("HF_HUB_CACHE", str(models_dir() / "hf_cache"))).resolve())
         os.environ.setdefault("HF_HUB_CACHE", cache)
 
         local_device = str(device_id if device_id is not None else self.device)
@@ -113,7 +115,7 @@ class OverlapDetectionEngine(BaseModel):
         logger.info(
             "声学重叠检测完成 区间=%d 总时长=%.1fs",
             len(intervals), total,
-            layer="ENGINE", component="OverlapDetectionEngine",
+            layer="ENGINES", component="OverlapDetectionEngine",
         )
         return {"overlap_intervals": intervals}
 

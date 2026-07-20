@@ -1,4 +1,5 @@
 """高层媒体操作工具集。
+(自 src/engines/ffmpeg_tools.py 移植,仅换 import。)
 
 封装主管线中所有独立的 ffmpeg 操作，全部为静态方法，无实例状态。
 底层统一调用 FfmpegTool.run()；此类只负责命令构建和输出解析。
@@ -16,7 +17,7 @@ import tempfile
 from pathlib import Path
 from typing import Union
 
-from src.engines.ffmpeg_tool import FfmpegTool
+from .ffmpeg_tool import FfmpegTool
 
 
 class FfmpegTools:

@@ -10,15 +10,15 @@ from typing import Optional
 import soundfile as sf
 import torch
 import torchaudio
-from src.common import logger
+from ... import logger
 
-from .base import BaseModel
+from ..base import BaseModel
 
 
 class IndexTTSEngine(BaseModel):
     """IndexTTS 2.0 声纹克隆引擎 - 中文语音合成（Bilibili）。
 
-    代码源：src/engines/indextts/（git 子模块，indextts.infer_v2.IndexTTS2）
+    代码源：本簇 indextts/（git 子模块,已迁入新系统树;indextts.infer_v2.IndexTTS2）
     支持双参考音频：spk_audio_prompt（声纹）+ emo_audio_prompt（语气）
 
     下载模型权重：
@@ -27,11 +27,17 @@ class IndexTTSEngine(BaseModel):
 
     模型目录由 config.toml [models].models_dir + _MODEL_DIR 决定。
     """
+    HEAVY_INFERENCE = True   # 载权重上 GPU:仅管线上下文可用(base 闸 + 纪律测试对拍)
 
     _MODEL_NAME = "IndexTTS"
 
-    # 子模块根目录（包含 indextts/ Python 包）
-    _REPO_DIR = Path(__file__).parent / "indextts"
+    # 子模块根目录(包含 indextts/ Python 包)。
+    # vendored 第三方模型库:git 子模块已迁入本簇(2026-07-16,与 bgutil 同法 git mv);
+    # 按文件系统路径引用(sys.path 注入),模块相对定位(与 rife_hdv3 同法);
+    # #9 切流时把子模块挂载点迁到新树,仅需改本常量。
+    # CWD 相对(与 data/jobs、checkpoints、config.toml 同一惯例:系统从 repo 根运行)——
+    # 不用 __file__.parents[N] 数层级,免得文件在包内挪位置就错位(曾踩)。
+    _REPO_DIR = (Path(__file__).parent / "indextts").resolve()
 
     # 相对于 get_models_dir() 的模型权重目录
     _MODEL_DIR = "indextts/checkpoints"
@@ -104,7 +110,7 @@ class IndexTTSEngine(BaseModel):
     def _load_impl(self, device_id: Optional[str] = None) -> None:
         import os
         import sys
-        from src.common.config import get_models_dir
+        from ..base import models_dir as get_models_dir   # 权重根目录唯一源
 
         repo_root = str(self._REPO_DIR.absolute())
         if repo_root not in sys.path:
@@ -113,7 +119,7 @@ class IndexTTSEngine(BaseModel):
         if not self._REPO_DIR.exists() or not (self._REPO_DIR / "indextts").exists():
             raise RuntimeError(
                 "IndexTTS 子模块未初始化，请执行：\n"
-                "  git submodule update --init src/engines/indextts"
+                "  git submodule update --init src/engines/media/indextts"
             )
 
         model_dir = get_models_dir() / self._MODEL_DIR
@@ -249,7 +255,7 @@ class IndexTTSEngine(BaseModel):
         torchaudio.save(str(path), out, sr)
         logger.info(
             "TTS 段尾噪声裁剪：%.2fs → %.2fs（切于静音谷 %.2fs）",
-            n / sr, keep / sr, r_start * fl / sr, layer="ENGINE",
+            n / sr, keep / sr, r_start * fl / sr, layer="ENGINES",
         )
 
     @staticmethod
@@ -329,7 +335,7 @@ class IndexTTSEngine(BaseModel):
         actual = len(audio_data) / sr  # shape[0] = samples，对 1D/2D 均适用
         logger.info(
             "TTS 拉长音：静止帧占比 %.0f%%，压缩 %.2fx（%.2fs → %.2fs）",
-            elongated_ratio * 100, ratio, actual, actual / ratio, layer="ENGINE",
+            elongated_ratio * 100, ratio, actual, actual / ratio, layer="ENGINES",
         )
 
         if ratio <= 2.0:
@@ -345,7 +351,7 @@ class IndexTTSEngine(BaseModel):
             capture_output=True,
         )
         if result.returncode != 0:
-            logger.warning("atempo 修正失败，保留原始音频", layer="ENGINE")
+            logger.warning("atempo 修正失败，保留原始音频", layer="ENGINES")
             tmp.unlink(missing_ok=True)
             return
 

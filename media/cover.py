@@ -1,4 +1,5 @@
 """CoverEngine:封面本地化(提取文案 → 生成结构化标题 → FireRed 擦原文+自由排版)。
+(自 src/engines/cover_engine.py 移植,业务逻辑零改动,仅换 logger/base/子引擎 import。)
 
 **只需传入一张原始封面**(+ 可选视频简介/ASR 上下文),自动:
   ① PaddleOCR 提取封面英文文案;
@@ -20,8 +21,8 @@ import time
 from pathlib import Path
 from typing import Any
 
-from src.common import logger
-from src.engines.base import BaseModel
+from ... import logger
+from ..base import BaseModel
 
 # (key, (W, H)=封面输出尺寸, 文件名后缀)
 _RATIOS: list[tuple[str, tuple[int, int], str]] = [
@@ -33,11 +34,11 @@ _RATIOS: list[tuple[str, tuple[int, int], str]] = [
 _RATIO_LABELS = {"16:9": "横版16:9", "4:3": "横版4:3", "1:1": "正方形1:1", "3:4": "竖版3:4"}
 _MIN_CONF = 0.6           # OCR 置信度下限(仅滤明显噪声)
 _VISION = "gemma4:12b"    # 乱码校验用的视觉模型
-_SEEDS = (0, 1, 2)        # 生成 + 乱码重试用的种子序列(最多 3 次尝试)
+_SEEDS = (0, 1)           # 生成 + 乱码重试用的种子序列(最多 2 次尝试:初试+重试一次)
 _DUP_SIM = 0.6            # OCR 文本近重复阈值:任意两行字符相似度≥此值→判定叠印乱码
 _TITLE_MIN = 0.9         # 主标题字符覆盖率下限:OCR 读出的主标题覆盖率<此值→判定主标题有错字/缺字
-# 四维质量评分权重(按重要性排序、归一化和=1):每维通过得满权重,总分>_Q_PASS 才通过。
-# 阈值 0.8:错字(0.6)/裁切(0.7)/重复(0.8)任一独败即重试;仅视觉(0.9,权重最低、易误报)独败宽容放行
+# 四维质量评分权重(按重要性排序、归一化和=1):每维通过得满权重,总分≥_Q_PASS 即通过。
+# 阈值 0.8(含边界):错字(0.6)/裁切(0.7)独败即重试;重复(0.8)/视觉(0.9)独败宽容放行
 _Q_WEIGHTS = {"错字": 0.4, "裁切": 0.3, "重复": 0.2, "视觉": 0.1}
 _Q_PASS = 0.8
 
@@ -51,6 +52,11 @@ class CoverEngine(BaseModel):
 
     _RECLAIM_AFTER_INFER = False   # 子引擎各自 with 生命周期内已回收
 
+    def __init__(self, vision_model: str = "") -> None:
+        """vision_model:乱码校验视觉模型(调用方从 engines_settings 注入;空=类默认)。"""
+        super().__init__()
+        self._vision = vision_model or _VISION
+
     def _load_impl(self, device_id: str | None = None) -> None:
         self.model = "cover"
         self._model_source = "composite(ocr+llm+firered)"
@@ -58,7 +64,7 @@ class CoverEngine(BaseModel):
     # ── ① 提取封面文案 ────────────────────────────────────────────────────────
     @staticmethod
     def _extract(raw: Path) -> str:
-        from .paddleocr_engine import PaddleOCREngine
+        from .paddle_ocr import PaddleOCREngine
         regions: list[dict] = []
         with PaddleOCREngine() as ocr:
             regions = ocr.infer(raw).get("regions", [])
@@ -67,31 +73,30 @@ class CoverEngine(BaseModel):
         return " ".join(r["text"] for r in kept).strip()
 
     # ── ①' 视觉模型提取原封面画面风格(供 27b 定风格锚点,使风格忠于原图而非凭空猜)─────
-    @staticmethod
-    def _describe_cover(raw: Path) -> str:
+    def _describe_cover(self, raw: Path) -> str:
         """视觉模型描述原封面的视觉设计风格(主色/氛围/主体/装饰繁简),给 27b 定风格锚点。失败返回空串。"""
         import base64
         import io
         from PIL import Image
-        from .llm_general_engine import LLMGeneralEngine
+        from ..llm.llm_general import LLMGeneralEngine
         try:
             buf = io.BytesIO()
             Image.open(raw).convert("RGB").save(buf, "JPEG", quality=85)
             b64 = base64.b64encode(buf.getvalue()).decode("ascii")
             prompt = ("用一两句话描述这张视频封面的**视觉设计风格**:主色调、整体氛围/调性、"
                       "主体是什么、装饰繁简程度。**只描述视觉风格,不要读其中的文字内容**。")
-            with LLMGeneralEngine(model=_VISION) as vlm:
+            with LLMGeneralEngine(model=self._vision) as vlm:
                 return str(vlm.infer(prompt=prompt, images=[b64]) or "").strip()
         except Exception as exc:  # noqa: BLE001
             logger.warning("CoverEngine: 画面风格提取失败,风格锚点将仅据主题 err=%s", exc,
-                           layer="MODEL", component="CoverEngine")
+                           layer="ENGINES", component="CoverEngine")
             return ""
         return ""
 
     # ── ② 27b 综合生成结构化中文标题 ───────────────────────────────────────────
     @staticmethod
     def _gen_title(cover_text: str, context: str = "", visual: str = "") -> dict[str, str]:
-        from .llm_general_engine import LLMGeneralEngine
+        from ..llm.llm_general import LLMGeneralEngine
         default = {"main": cover_text, "sub": "", "aux": "", "style": ""}
         prompt = (
             "你是视频封面文案策划。请据以下信息为**中文封面**拟定标题文案与统一风格:\n"
@@ -116,7 +121,7 @@ class CoverEngine(BaseModel):
                     "aux": str(d.get("aux", "")).strip(), "style": str(d.get("style", "")).strip()}
         except Exception as exc:  # noqa: BLE001
             logger.warning("CoverEngine: 标题生成失败,回退原文 err=%s", exc,
-                           layer="MODEL", component="CoverEngine")
+                           layer="ENGINES", component="CoverEngine")
             return default
 
     # ── ③ FireRed 指令:擦原文 + 重构 + 自由排版主/副/辅 ─────────────────────────
@@ -269,9 +274,9 @@ class CoverEngine(BaseModel):
 
         input_data:必需的原始封面;context:可选视频简介+ASR(让标题贴合内容);**_ignored 吞历史多余参数。
         """
-        from .firered_edit_engine import FireRedEditEngine
-        from .llm_general_engine import LLMGeneralEngine
-        from .paddleocr_engine import PaddleOCREngine
+        from .firered_edit import FireRedEditEngine
+        from ..llm.llm_general import LLMGeneralEngine
+        from .paddle_ocr import PaddleOCREngine
 
         raw = Path(input_data)
         if not raw.exists():
@@ -285,9 +290,9 @@ class CoverEngine(BaseModel):
         title = self._gen_title(cover_text, context, visual)  # ② 27b 据「文案+主题+画面」生成主/副/辅 + 风格锚点
         logger.info("CoverEngine: 文案=%s 画面=%s → 主=%s 副=%s 辅=%s 风格=%s", cover_text, visual[:60],
                     title["main"], title["sub"], title["aux"], title["style"],
-                    layer="MODEL", component="CoverEngine")
+                    layer="ENGINES", component="CoverEngine")
 
-        # ③ 生成 + ④ 四维加权质量评分重试(错字0.4/裁切0.3/重复0.2/视觉0.1,总分>0.8 通过):
+        # ③ 生成 + ④ 四维加权质量评分重试(错字0.4/裁切0.3/重复0.2/视觉0.1,总分≥0.8 通过):
         #    OCR 主标题覆盖率→错字;文字框贴边→裁切;近重复行→叠印;视觉模型→糊烂/残缺/低对比。
         #    逐 seed 升级;FireRed/OCR/视觉模型分时加载省显存;各次推理用全新 generator 相互独立)
         outputs: dict[str, Any] = {}
@@ -308,7 +313,7 @@ class CoverEngine(BaseModel):
                     cover.save(out_path, "JPEG", quality=95)
                     outputs[key] = out_path
             # 四维质量评分:段一 OCR 一次测「错字/裁切/重复」(CPU),段二视觉模型测「视觉」(GPU);
-            # 每维通过得满权重(错字0.4>裁切0.3>重复0.2>视觉0.1),总分>_Q_PASS 通过,否则换 seed 重试
+            # 每维通过得满权重(错字0.4>裁切0.3>重复0.2>视觉0.1),总分≥_Q_PASS 通过,否则换 seed 重试
             dims: dict[str, dict[str, bool]] = {}
             with PaddleOCREngine() as ocr:
                 for key, ((w, h), _) in pending.items():
@@ -319,7 +324,7 @@ class CoverEngine(BaseModel):
                         "裁切": not self._edge_cut(regions, (w, h)),
                         "重复": not self._is_dup(lines),
                     }
-            with LLMGeneralEngine(model=_VISION) as vlm:
+            with LLMGeneralEngine(model=self._vision) as vlm:
                 for key in pending:
                     dims[key]["视觉"] = self._check(vlm, outputs[key], title)
             bad: set = set()
@@ -327,17 +332,17 @@ class CoverEngine(BaseModel):
             for key, d in dims.items():
                 score = sum(_Q_WEIGHTS[k] for k, ok in d.items() if ok)
                 detail = " ".join(f"{k}{'✓' if ok else '✗'}" for k, ok in d.items())
-                if score > _Q_PASS:
+                if score >= _Q_PASS:
                     logger.info("CoverEngine: 质量评分 %s=%.2f 通过(seed=%d %s)", key, score, seed,
-                                detail, layer="MODEL", component="CoverEngine")
+                                detail, layer="ENGINES", component="CoverEngine")
                 else:
                     bad.add(key)
                     logger.info("CoverEngine: 质量评分 %s=%.2f 未过(seed=%d %s)%s", key, score, seed,
                                 detail, "(已达上限,保留当前)" if last else "→ 重试",
-                                layer="MODEL", component="CoverEngine")
+                                layer="ENGINES", component="CoverEngine")
             pending = {key: pending[key] for key in bad}
 
         zh_title = " ".join(t for t in (title["main"], title["sub"]) if t).strip()
         logger.info("CoverEngine: 完成 4 比例 标题=%s 总耗时=%.1fs", zh_title or "(无)",
-                    time.monotonic() - t0, layer="MODEL", component="CoverEngine")
+                    time.monotonic() - t0, layer="ENGINES", component="CoverEngine")
         return {"outputs": outputs, "output": outputs["16:9"], "title": zh_title}

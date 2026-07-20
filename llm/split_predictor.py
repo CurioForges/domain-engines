@@ -1,4 +1,6 @@
 """语义无损切分预测器 —— 基于 spaCy 依存句法分析。
+(自 src/engines/split_predictor.py 移植,业务逻辑零改动;模型根目录硬编码
+checkpoints/——对齐旧 config.toml [models] 生产实值,纯引擎不够 config。)
 
 当 ASR 产出的片段超过 max_duration 且无句终标点时，
 利用 POS + DEP 标签评估每个词边界的"切分安全分数"，
@@ -11,10 +13,11 @@ _FUNC_WORDS 黑名单方式。
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
-from src.common import logger
-from src.common.config import get_models_dir
+from ... import logger
+from ..base import models_dir
 
 # ---------------------------------------------------------------------------
 # 二级目录名（模型根目录由 config.toml [models].models_dir 决定）
@@ -91,7 +94,7 @@ def _load_model(lang: str) -> Any | None:
         _spacy_cache[lang] = None
         return None
 
-    local_model_path = get_models_dir() / _SPACY_SUBDIR / model_name
+    local_model_path = models_dir() / _SPACY_SUBDIR / model_name
 
     if not local_model_path.exists():
         logger.warning(
@@ -128,7 +131,7 @@ def preload_models(langs: tuple[str, ...] = PREINSTALL_LANGS) -> None:
     import subprocess
     import sys
 
-    spacy_dir = get_models_dir() / _SPACY_SUBDIR
+    spacy_dir = models_dir() / _SPACY_SUBDIR
     spacy_dir.mkdir(parents=True, exist_ok=True)
 
     for lang in langs:

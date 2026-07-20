@@ -1,7 +1,17 @@
-from .base import BaseModel
-from typing import Optional, Union
+"""Pyannote 说话人分离引擎(diarization-3.1)。
+(自 src/engines/speaker_engine.py 移植,业务逻辑零改动;HF token 改直读 .env
+环境变量,VAD 工具随行迁至同簇 vad.py。)
+"""
+from __future__ import annotations
+
+import os
 from pathlib import Path
+from typing import Optional, Union
+
 import torch
+
+from ... import logger
+from ..base import BaseModel, models_dir
 
 
 class SpeakerEngine(BaseModel):
@@ -14,6 +24,7 @@ class SpeakerEngine(BaseModel):
 
     用户只需：传入音频 → 获取说话人标注
     """
+    HEAVY_INFERENCE = True   # 载权重上 GPU:仅管线上下文可用(base 闸 + 纪律测试对拍)
 
     _MODEL_NAME = "speaker-diarization-3.1"
     _TARGET_SAMPLE_RATE = 16000
@@ -64,17 +75,15 @@ class SpeakerEngine(BaseModel):
         2. 将模型移动到指定设备
         3. 将模型设为 eval 模式
         """
-        import os
         from pyannote.audio import Pipeline
 
         local_device = device_id if device_id is not None else self.device
 
-        from src.common.config import get_hf_token
-        local_token = get_hf_token()
+        local_token = os.environ.get("HUGGINGFACE_TOKEN", "").strip()
         if not local_token:
             raise ValueError(
                 "HuggingFace token not found.\n"
-                "在 config.toml [huggingface] token 或环境变量 HUGGINGFACE_TOKEN 中配置。\n"
+                "在 .env 的 HUGGINGFACE_TOKEN 中配置（组装点 config.load 会载入）。\n"
                 "获取 token：https://huggingface.co/settings/tokens\n"
                 "接受协议：https://huggingface.co/pyannote/speaker-diarization-3.1"
             )
@@ -91,7 +100,7 @@ class SpeakerEngine(BaseModel):
         self.model.instantiate(self._DIARIZATION_PARAMS)
 
         self._model_source = "pyannote/speaker-diarization-3.1"
-        self._model_cache_path = str(Path(os.environ.get("HF_HUB_CACHE", "checkpoints/hf_cache")).resolve())
+        self._model_cache_path = str(Path(os.environ.get("HF_HUB_CACHE", str(models_dir() / "hf_cache"))).resolve())
 
     def _infer_impl(
         self,
@@ -100,8 +109,7 @@ class SpeakerEngine(BaseModel):
         min_speakers: Optional[int] = None,
         max_speakers: Optional[int] = None,
     ) -> dict:
-        from src.common.vad import get_speech_timestamps, speech_ratio
-        from src.common import logger as _log
+        from .vad import get_speech_timestamps, speech_ratio
 
         local_audio_path = Path(input_data)
         if not local_audio_path.exists():
@@ -137,16 +145,16 @@ class SpeakerEngine(BaseModel):
             if filtered:
                 removed = len(local_segments) - len(filtered)
                 if removed:
-                    _log.info(
+                    logger.info(
                         "VAD 过滤 %d/%d 非人声 diar 段",
                         removed, len(local_segments),
-                        layer="ENGINE", component="SpeakerEngine",
+                        layer="ENGINES", component="SpeakerEngine",
                     )
                 local_segments = filtered
             else:
-                _log.warning(
+                logger.warning(
                     "VAD 过滤后无剩余段，保留原始 diar",
-                    layer="ENGINE", component="SpeakerEngine",
+                    layer="ENGINES", component="SpeakerEngine",
                 )
 
         return {

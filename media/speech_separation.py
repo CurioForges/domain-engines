@@ -1,4 +1,5 @@
 """语音分离引擎（Speech Separation）。
+(自 src/engines/ss_engine.py 移植,业务逻辑零改动,仅换 logger/base import。)
 
 使用 ClearerVoice-Studio 的 MossFormer2_SS_16K 模型将混合人声盲分离为 2 条独立音轨。
 模型训练于 WSJ0-2mix，固定输出 2 轨，不依赖任何说话人参考音频。
@@ -16,12 +17,13 @@ from typing import Optional
 
 import torch
 
-from src.common import logger
-from .base import BaseModel
+from ... import logger
+from ..base import BaseModel, models_dir
 
 
 class SpeechSeparationEngine(BaseModel):
     """MossFormer2_SS_16K 语音分离引擎，固定输出 2 条说话人音轨。"""
+    HEAVY_INFERENCE = True   # 载权重上 GPU:仅管线上下文可用(base 闸 + 纪律测试对拍)
 
     _MODEL_NAME  = "MossFormer2_SS_16K"
     _SAMPLE_RATE = 16000
@@ -42,7 +44,7 @@ class SpeechSeparationEngine(BaseModel):
             model_names=[self._MODEL_NAME],
         )
         self._model_source     = f"clearvoice/{self._MODEL_NAME}"
-        self._model_cache_path = str(Path("checkpoints/hf_cache").resolve())
+        self._model_cache_path = str((models_dir() / "hf_cache").resolve())
 
     # ── 推理 ──────────────────────────────────────────────────────────────────
 
@@ -87,7 +89,7 @@ class SpeechSeparationEngine(BaseModel):
             track_paths.append(p)
             logger.info(
                 "SS 轨道 s%d: %s", spk_idx, p.name,
-                layer="ENGINE", component="SpeechSeparationEngine",
+                layer="ENGINES", component="SpeechSeparationEngine",
             )
 
         return {"tracks": track_paths, "sample_rate": self._SAMPLE_RATE}

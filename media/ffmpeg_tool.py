@@ -1,3 +1,5 @@
+"""FFmpeg 工具引擎(自 src/engines/ffmpeg_tool.py 移植:逻辑逐行一致;
+进度心跳从刷新槽降为 console_only 整行,收口行原样入库)。"""
 import json
 import os
 import re
@@ -7,10 +9,9 @@ import time
 from pathlib import Path
 from typing import List, Optional, Union
 
-from src.common import logger
-from src.common.logger import finalize_console_refresh_line
+from ... import logger
 
-from .base import BaseModel
+from ..base import BaseModel
 
 
 def _prepend_dir_to_path(bin_dir: str) -> None:
@@ -55,7 +56,9 @@ class FfmpegTool:
 
     _SPEED_MIN = 0.77  # 加速 23%
     _SPEED_MAX = 1.12  # 减速 12%
-    _PROGRESS_REFRESH_SEC: float = 0.1
+    # 编码进度周期行默认关闭(0):动态计时显示是前端的事,日志只留开始+收口。
+    # 排障需要逐段观测时可临时调大(如 5.0)。
+    _PROGRESS_REFRESH_SEC: float = 0.0
 
     @staticmethod
     def _nvenc_quality_args(encoder: str) -> list[str]:
@@ -233,10 +236,9 @@ class FfmpegTool:
                     try:
                         logger.info(
                             msg,
-                            layer="MODEL",
+                            layer="ENGINES",
                             component="FfmpegTool",
-                            console_line_refresh=True,
-                            console_refresh_slot=_slot,
+                            console_only=True,   # 心跳只留终端(新 logger 无刷新槽)
                         )
                     except Exception:
                         pass
@@ -263,9 +265,8 @@ class FfmpegTool:
                     logger.warning(
                         "ffmpeg 停滞 %.0fs 无输出增长，kill 后第 %d/%d 次重试",
                         stall_timeout_sec, attempt + 1, retries,
-                        layer="MODEL", component="FfmpegTool",
+                        layer="ENGINES", component="FfmpegTool",
                     )
-                    finalize_console_refresh_line(slot=_slot)
                     continue
                 raise RuntimeError(f"ffmpeg 停滞重试 {retries} 次后放弃")
 
@@ -277,8 +278,6 @@ class FfmpegTool:
         stderr_text = "".join(stderr_chunks)
 
         if return_code != 0:
-            if refresh > 0:
-                finalize_console_refresh_line(slot=_slot)
             raise RuntimeError(f"FFmpeg failed: {stderr_text or ''}")
 
         output_size = 0
@@ -295,12 +294,9 @@ class FfmpegTool:
                 Path(out_path).name if out_path else "-",
                 size_mb,
                 dur_str,
-                layer="MODEL",
+                layer="ENGINES",
                 component="FfmpegTool",
-                console_line_refresh=True,
-                console_refresh_slot=_slot,
             )
-            finalize_console_refresh_line(slot=_slot)
 
         merged = (stdout_text or "") + (stderr_text or "")
         parsed = tool._parse_output(merged)
@@ -672,7 +668,7 @@ class FfmpegTool:
         logger.info(
             "双卡并行压缩 总时长 %.1fs 分割点 %.1fs  GPU0=[0, %.1fs)  GPU1=[%.1fs, end)",
             duration, mid, mid, mid,
-            layer="MODEL", component="FfmpegTool",
+            layer="ENGINES", component="FfmpegTool",
         )
 
         stem = output_path.stem
@@ -705,7 +701,7 @@ class FfmpegTool:
                 logger.info(
                     "GPU%d 编码完成 耗时 %.1fs  输出 %.1f MB",
                     idx, elapsed, size_mb,
-                    layer="MODEL", component="FfmpegTool",
+                    layer="ENGINES", component="FfmpegTool",
                 )
                 results[idx] = result
             except BaseException as exc:
@@ -729,7 +725,7 @@ class FfmpegTool:
 
         logger.info(
             "双卡编码均完成，合并两段 stream copy...",
-            layer="MODEL", component="FfmpegTool",
+            layer="ENGINES", component="FfmpegTool",
         )
         concat_txt.write_text(
             f"file '{tmp0.resolve().as_posix()}'\nfile '{tmp1.resolve().as_posix()}'\n",
@@ -753,7 +749,7 @@ class FfmpegTool:
         logger.info(
             "双卡压缩完成 总耗时 %.1fs  最终输出 %.1f MB",
             total, out_mb,
-            layer="MODEL", component="FfmpegTool",
+            layer="ENGINES", component="FfmpegTool",
         )
         return results[0] or {}
 

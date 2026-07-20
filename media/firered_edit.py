@@ -1,4 +1,5 @@
 """FireRedEditEngine:FireRed-Image-Edit-1.1 指令编辑引擎(封面就地本地化)。
+(自 src/engines/firered_edit_engine.py 移植,业务逻辑零改动,仅换 logger/base import、layer 归一 ENGINES。)
 
 按**明确指令**把封面里的英文换成中文、保留原设计(版式/配色/主体/角标)。复用
 Qwen-Image-Edit-2511 基座(vae/text_encoder,与 FireRed 自带件 sha256 逐字节一致)+ FireRed
@@ -18,12 +19,13 @@ import time
 from pathlib import Path
 from typing import Any, Optional
 
-from .base import BaseModel
-from src.common import logger
+from ..base import BaseModel, models_dir
+from ... import logger
 
 
 class FireRedEditEngine(BaseModel):
     """FireRed-Image-Edit-1.1 指令编辑:按明确指令就地把封面英文换中文、保设计。双卡 Q4 GGUF + Covercraft。"""
+    HEAVY_INFERENCE = True   # 载权重上 GPU:仅管线上下文可用(base 闸 + 纪律测试对拍)
 
     _BASE_REPO = "Qwen/Qwen-Image-Edit-2511"          # 复用基座(vae/text_encoder/tokenizer/processor/scheduler)
     _CFG_REPO = "FireRedTeam/FireRed-Image-Edit-1.1"  # 仅取 transformer/config.json(与 GGUF 匹配)
@@ -45,7 +47,7 @@ class FireRedEditEngine(BaseModel):
 
     @staticmethod
     def _local_dir() -> Path:
-        return (Path("checkpoints") / "hf_cache" / "firered").resolve()
+        return (models_dir() / "hf_cache" / "firered").resolve()
 
     @staticmethod
     def _move(x: Any, dev: Optional[str]) -> Any:
@@ -138,7 +140,7 @@ class FireRedEditEngine(BaseModel):
             pass
         logger.info("FireRedEditEngine: 就绪 DiT=%s TE/VAE=%s LoRA=Lightning cfg=%.1f 步=%d",
                     self._DIT_DEVICE, self._TE_DEVICE, self._CFG, self._STEPS,
-                    layer="MODEL", component="FireRedEditEngine")
+                    layer="ENGINES", component="FireRedEditEngine")
 
     def _release_resources(self) -> None:
         import torch
@@ -193,5 +195,5 @@ class FireRedEditEngine(BaseModel):
         logger.info("FireRedEditEngine: 编辑完成 %dx%d 步=%d cfg=%.1f 耗时=%.1fs%s",
                     w, h, ssteps, scfg, time.monotonic() - t0,
                     f" → {Path(output).name}" if output else "",
-                    layer="MODEL", component="FireRedEditEngine")
+                    layer="ENGINES", component="FireRedEditEngine")
         return result

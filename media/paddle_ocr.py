@@ -1,4 +1,5 @@
 """PaddleOCR 文字检测+识别引擎(PaddleOCR 3.x / PP-OCRv6 统一多语种)。
+(自 src/engines/paddleocr_engine.py 移植,业务逻辑零改动,仅换 logger/base import、layer 归一 ENGINES。)
 
 职责：检测图片中的文字区域，返回 bounding box、识别文本与置信度。
 主要用于封面图文字提取与乱码校验。
@@ -15,8 +16,8 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Optional, Union
 
-from .base import BaseModel
-from src.common import logger
+from ..base import BaseModel, models_dir
+from ... import logger
 
 
 class PaddleOCREngine(BaseModel):
@@ -32,6 +33,7 @@ class PaddleOCREngine(BaseModel):
     points 为原始四边形四个角点，适合旋转文字场景。
     regions 按面积从大到小排序，方便直接取 [0] 拿最大文字块。
     """
+    HEAVY_INFERENCE = True   # 载权重上 GPU:仅管线上下文可用(base 闸 + 纪律测试对拍)
 
     _MODEL_NAME = "paddleocr-v6"
     # PaddleOCR 默认 CPU 推理，不占 GPU
@@ -63,7 +65,7 @@ class PaddleOCREngine(BaseModel):
             use_textline_orientation=True,       # 仍支持旋转文字行
         )
         self._model_source = "paddleocr/PP-OCRv6"
-        self._model_cache_path = os.environ.get("PADDLE_PDX_CACHE_HOME", "checkpoints/paddlex")
+        self._model_cache_path = os.environ.get("PADDLE_PDX_CACHE_HOME", str(models_dir() / "paddlex"))
 
     def _infer_impl(  # type: ignore[override]
         self,

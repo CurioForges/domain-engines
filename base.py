@@ -1,4 +1,35 @@
+"""引擎基类(瘦身移植)—— 原 src/engines/base.py 的语义保留版。
+
+保(语义与原版一致,子类只换 import 即可移植):
+  · 生命周期契约:``_load_impl`` / ``_infer_impl`` / ``_release_resources`` /
+    ``_get_inference_context``;``with Engine() as e: e.infer(...)``;幂等 release
+  · 推理无状态军规(禁改 self,同实例多线程并发安全)
+  · 设备自选:nvidia-smi 真实空闲显存 → torch 回退 → cpu;加载锁(类锁+设备锁,
+    只串行 load 不影响 infer 并发)
+  · 模型缓存钉死 checkpoints/(hf_cache / torch_cache / paddlex)
+  · 内存回收:gc + CUDA empty_cache + malloc_trim;每次推理后(_RECLAIM_AFTER_INFER
+    可关)与卸载时都回收
+  · 生命周期日志:每次载入/执行只打两行——开始行(什么+在哪)与带计时的
+    收口行,入库入订阅流;**无心跳**,动态计时/进行中态是前端消费方的事
+    (锚点时间戳随数据到达,前端本地时钟重渲染即可,不需要服务端周期吐行)
+  · 开始/收口配对走结构化 `phase` 字段(logger.py `phase="load:start:<id>"`
+    /`"load:finish:<id>"`,infer 同理),消费方按字段精确配对同一次调用——
+    不猜测/正则匹配 message 文本,措辞随便怎么改都不影响配对
+  · 第三方噪音三件套:线程局部 stdout/stderr 代理、加载期静默 logger、
+    transformers 弃用提示过滤
+
+砍(旧世界包袱):
+  · import 期一切副作用(logging.basicConfig / logger.setup / 全局 warnings /
+    stdout 代理安装)——全部推迟到首次进入引擎时惰性安装
+  · rich 单行刷新槽机制(终端原地刷新一行)与周期心跳——生命周期只剩开始/
+    收口两行,动态呈现的职责转移给前端(见 phase 字段)
+  · span/extra 附加字段(待 task 域迁移需要"进行中卡"时,经类型化表安全加列接回)
+"""
+
+from __future__ import annotations
+
 import abc
+import contextlib
 import gc
 import io
 import logging
@@ -7,52 +38,36 @@ import sys
 import threading
 import time
 import uuid
-import warnings
-import contextlib
 from contextlib import nullcontext
 from enum import Enum
-from functools import wraps
 from pathlib import Path
-from typing import Any, Callable, Generic, Iterator, Optional, Self, TypeVar
+from typing import Any, Generic, Iterator, Optional, Self, TypeVar
+
+from .. import logger
 
 _R = TypeVar("_R")
 
-from src.common import logger
-from src.common.logger import finalize_console_refresh_line
-
-logging.basicConfig(level=logging.CRITICAL, force=True)
-# 确保引擎模块被 import 时日志已初始化（服务器通过 lifespan 调用，独立脚本也能正常输出）。
-# setup() 内部有 _configured 保护，重复调用幂等无副作用。
-logger.setup()
-warnings.filterwarnings("ignore")
-
-
-# 无论线程是否设置了 suppress，始终丢弃包含这些子串的 print() 输出。
-# 用途：第三方库在内部新线程里触发的 print，无法通过线程局部 suppress 拦截。
+# 无论线程是否 suppress,始终丢弃包含这些子串的 print(第三方库后台线程的噪音)
 _GLOBAL_SUPPRESS_SUBSTRINGS: tuple[str, ...] = (
-    "Using cache found in",   # torch.hub 懒加载 silero-vad 时的缓存提示
+    "Using cache found in",
 )
 
 
 class _ThreadLocalStdout(io.RawIOBase):
-    """线程局部 stdout 代理：通过 threading.local 实现各线程独立的静默控制。
-
-    安装后 sys.stdout 指向本对象；每个线程可独立调用 suppress()/restore() 而不影响其他线程。
-    写入时转发至原始 stdout，除非当前线程已设置 suppress 标志。
-    """
+    """线程局部 stdout 代理:各线程独立静默,写入转发原始流。"""
 
     _local: threading.local = threading.local()
 
-    def __init__(self, real_stdout: Any) -> None:
-        self._real = real_stdout
+    def __init__(self, real: Any) -> None:
+        self._real = real
 
     def write(self, data: str | bytes) -> int:  # type: ignore[override]
         if isinstance(data, str):
-            for _pat in _GLOBAL_SUPPRESS_SUBSTRINGS:
-                if _pat in data:
+            for pat in _GLOBAL_SUPPRESS_SUBSTRINGS:
+                if pat in data:
                     return len(data)
         if getattr(self._local, "suppressed", False):
-            return len(data) if isinstance(data, str) else len(data)
+            return len(data)
         return self._real.write(data)
 
     def flush(self) -> None:
@@ -80,292 +95,105 @@ class _ThreadLocalStdout(io.RawIOBase):
         cls._local.suppressed = False
 
 
-_THREAD_LOCAL_STDOUT: _ThreadLocalStdout | None = None
-
-
 class _ThreadLocalStderr(_ThreadLocalStdout):
-    """线程局部 stderr 代理，与 _ThreadLocalStdout 同款逻辑。"""
     _local: threading.local = threading.local()
 
 
-_THREAD_LOCAL_STDERR: _ThreadLocalStderr | None = None
+_PROXIES_INSTALLED = False
+_INSTALL_LOCK = threading.Lock()
+_STDOUT_PROXY: _ThreadLocalStdout | None = None
+_STDERR_PROXY: _ThreadLocalStderr | None = None
 
 
-def _install_thread_local_stdout() -> None:
-    """将 sys.stdout/stderr 替换为线程局部代理（幂等）。"""
-    global _THREAD_LOCAL_STDOUT, _THREAD_LOCAL_STDERR
-    if _THREAD_LOCAL_STDOUT is None:
-        _THREAD_LOCAL_STDOUT = _ThreadLocalStdout(sys.stdout)
-        sys.stdout = _THREAD_LOCAL_STDOUT
-    if _THREAD_LOCAL_STDERR is None:
-        _THREAD_LOCAL_STDERR = _ThreadLocalStderr(sys.stderr)
-        sys.stderr = _THREAD_LOCAL_STDERR
+def _install_output_proxies() -> None:
+    """惰性安装 stdout/stderr 线程局部代理(首次进入引擎时;import 零副作用)。"""
+    global _PROXIES_INSTALLED, _STDOUT_PROXY, _STDERR_PROXY
+    with _INSTALL_LOCK:
+        if _PROXIES_INSTALLED:
+            return
+        _STDOUT_PROXY = _ThreadLocalStdout(sys.stdout)
+        _STDERR_PROXY = _ThreadLocalStderr(sys.stderr)
+        sys.stdout = _STDOUT_PROXY
+        sys.stderr = _STDERR_PROXY
+        import warnings
+        warnings.filterwarnings("ignore")
+        _PROXIES_INSTALLED = True
 
-class _SuppressTransformersPastKeyValuesTupleLog(logging.Filter):
-    """HF GPT2 等使用 logger.warning_once() 提示 tuple past_key_values，不走 warnings 模块。"""
+
+class _SuppressTransformersNoise(logging.Filter):
+    """HF 用 logger.warning_once 提示 tuple past_key_values,不走 warnings 模块。"""
 
     def filter(self, record: logging.LogRecord) -> bool:  # noqa: A003
         try:
             msg = record.getMessage()
         except Exception:  # noqa: BLE001
             return True
-        if "past_key_values" in msg and "deprecated" in msg and "Passing a tuple of" in msg:
-            return False
-        return True
+        return not ("past_key_values" in msg and "deprecated" in msg
+                    and "Passing a tuple of" in msg)
 
 
-_install_thread_local_stdout()
+def models_dir() -> Path:
+    """模型权重根目录唯一源:GCP_MODELS_DIR 环境变量(组装点由 config.toml
+    [paths].models_dir 导出;.env 亦可设)→ 缺省 CWD 相对 checkpoints/。
+    库内任何地方不得再写字面量权重根(=旧 config.toml [models].models_dir)。"""
+    return Path(os.environ.get("GCP_MODELS_DIR", "").strip() or "checkpoints")
 
 
 class DeviceType(Enum):
-    """设备类型枚举，用于适配各种模型的设备参数。"""
     CPU = "cpu"
     CUDA = "cuda"
-    METAL = "mps"  # Apple Metal Performance Shaders
+    METAL = "mps"
 
     def __str__(self) -> str:
         return self.value
 
 
-_F = TypeVar("_F", bound=Callable[..., Any])
+# ── 重推理运行时闸(三档约束的第一档:当场拒绝)─────────────────────────────────
+# 静态执法(test_import_discipline)拦"代码里写了越界 import";本闸拦"运行时真去载权重":
+# 重引擎(HEAVY_INFERENCE=True,由静态测试与"import 推理框架"的自动识别对拍,防漏标)
+# 只在管线上下文内允许 __enter__。上下文由 task 管线 runner 经 heavy_inference_scope() 打开。
+#
+# 语义=**进程级**"有管线在执行"(计数,支持嵌套),不是线程级:管线步内部合法地
+# 用线程池并行多卡(实录:S07 按 GPU 起 worker 进 IndexTTS,线程局部标记曾误拒
+# 池线程、打死合法任务)。代价如实声明:管线执行期间,其他线程若违规调重引擎,
+# 运行时闸不拦(静态执法仍拦其代码);无管线在跑时(违规最常见时刻)照拒。
+# 逃生门:GCP_ALLOW_HEAVY_OUTSIDE_PIPELINE=1(手工排障/脚本场景,显式开启)。
+_HEAVY_GATE_LOCK = threading.Lock()
+_heavy_gate_depth = 0
 
 
-def timed_infer_call(run_impl: _F) -> _F:
-    """包装一次 infer：单行刷新已运行秒数（统一走 logger 刷新行机制）。"""
-
-    @wraps(run_impl)
-    def wrapper(self: "BaseModel", *args: Any, suppress_logs: bool = True, **kwargs: Any) -> Any:
-        if not self._is_loaded:
-            raise RuntimeError("Model is not loaded. Use 'with' statement.")
-
-        _eng = self.__class__.__name__
-        local_label = f"{_eng}.infer"
-        _impl = getattr(type(self), "_infer_impl", None)
-        if callable(_impl):
-            _code = _impl.__code__
-            infer_path, infer_line = _code.co_filename, _code.co_firstlineno
-        else:
-            infer_path, infer_line = __file__, 0
-        local_refresh = max(0.0, float(getattr(self, "_INFER_PROGRESS_REFRESH_SEC", 0.3)))
-        local_t0 = time.perf_counter()
-        local_stop = threading.Event()
-        local_slot = f"infer_{id(self)}"  # 心跳线程与完成行共用同一 slot
-        # span:开始行/完成行的配对键(slot 会被同实例多次 infer 复用,须另发唯一值)。
-        # 开始行仅广播一次(入库+SSE);心跳只留终端;前端"进行中"卡自计时,收到同 span 完成行即覆盖。
-        local_span = uuid.uuid4().hex[:12]
-        logger.info(
-            "执行开始", layer="MODEL", component=_eng,
-            console_line_refresh=True, console_refresh_slot=local_slot,   # 终端:入刷新槽,立刻被心跳覆盖
-            console_refresh_final=True,                                    # 入库+推流(供前端起"进行中"卡)
-            extra={"span": local_span, "phase": "start", "kind": "infer"},
-        )
-
-        def _progress_line() -> None:
-            while True:
-                if local_stop.is_set():
-                    break
-                local_elapsed = time.perf_counter() - local_t0
-                _hint = getattr(self, "_infer_progress_hint", "")
-                try:
-                    logger.info(
-                        "进行中 %8.1f 秒%s",
-                        local_elapsed,
-                        f" {_hint}" if _hint else "",
-                        layer="MODEL",
-                        component=_eng,
-                        console_line_refresh=True,
-                        console_refresh_slot=local_slot,
-                    )
-                except Exception:
-                    pass
-                if local_stop.wait(local_refresh):
-                    break
-
-        local_hb: threading.Thread | None = None
-        local_result_summary = "result=<none>"
-        if local_refresh > 0:
-            local_hb = threading.Thread(target=_progress_line, daemon=True)
-            local_hb.start()
-
-        tf_log_filter = _SuppressTransformersPastKeyValuesTupleLog()
-        tf_handlers: list[tuple[logging.Handler, logging.Filter]] = []
-        try:
-            try:
-                import transformers.utils.logging as _tf_logging  # noqa: PLC0415
-
-                _tf_logging.get_logger()
-            except Exception:  # noqa: BLE001
-                pass
-            for _h in list(logging.getLogger("transformers").handlers) + list(logging.getLogger().handlers):
-                _h.addFilter(tf_log_filter)
-                tf_handlers.append((_h, tf_log_filter))
-            local_result = run_impl(self, *args, suppress_logs=suppress_logs, **kwargs)
-            try:
-                local_result_summary = self._format_infer_result_summary(
-                    local_result,
-                    args=args,
-                    kwargs=kwargs,
-                )
-            except Exception:
-                local_result_summary = _summarize_infer_result(local_result)
-            return local_result
-        finally:
-            for _target, _f in tf_handlers:
-                try:
-                    _target.removeFilter(_f)
-                except Exception:  # noqa: BLE001
-                    pass
-            local_stop.set()
-            if local_hb is not None:
-                local_hb.join(timeout=2.0)
-            self._infer_progress_hint = ""
-            local_elapsed = time.perf_counter() - local_t0
-            logger.info(
-                "执行完成，耗时 %.2f 秒 %s",
-                local_elapsed,
-                local_result_summary,
-                layer="MODEL",
-                component=_eng,
-                console_line_refresh=True,
-                console_refresh_slot=local_slot,
-                console_refresh_final=True,   # 收口行(带计时结果)落盘入库;心跳中间行仍仅终端
-                extra={"span": local_span, "phase": "end", "kind": "infer"},   # 前端按 span 覆盖"进行中"卡
-            )
-            finalize_console_refresh_line(slot=local_slot)
-            # 每次推理后回收无用缓存(中间张量/缓冲/CUDA 碎片/glibc 堆),避免「一次载入连续推理
-            # 几百次」时累积。此时 _infer_impl 的局部中间产物已出栈,返回值 local_result 仍被持有不受影响。
-            # 引擎可设类属性 _RECLAIM_AFTER_INFER=False 关闭(对超高频小推理省开销)。
-            if getattr(self, "_RECLAIM_AFTER_INFER", True):
-                try:
-                    self._reclaim_memory()
-                except Exception:  # noqa: BLE001
-                    pass
-
-    return wrapper  # type: ignore[return-value]
+@contextlib.contextmanager
+def heavy_inference_scope():
+    """管线执行上下文:仅 task 管线 runner 进入。进程级计数,嵌套安全。"""
+    global _heavy_gate_depth
+    with _HEAVY_GATE_LOCK:
+        _heavy_gate_depth += 1
+    try:
+        yield
+    finally:
+        with _HEAVY_GATE_LOCK:
+            _heavy_gate_depth -= 1
 
 
-def timed_load_call(run_impl: Callable[..., Any]) -> Callable[..., Any]:
-    """包装一次 `load`：单行刷新已载入秒数（机制同 ``timed_infer_call``）。"""
-
-    @wraps(run_impl)
-    def wrapper(self: "BaseModel", device_id: Optional[str] = None) -> None:
-        _eng = self.__class__.__name__
-        local_device_label = device_id if device_id not in (None, "") else getattr(self, "device", None)
-        _impl = getattr(type(self), "_load_impl", None)
-        if callable(_impl):
-            _code = _impl.__code__
-            load_path, load_line = _code.co_filename, _code.co_firstlineno
-        else:
-            load_path, load_line = __file__, 0
-        local_refresh = max(0.0, float(getattr(self, "_LOAD_PROGRESS_REFRESH_SEC", 0.3)))
-        local_t0 = time.perf_counter()
-        local_stop = threading.Event()
-        local_slot = f"load_{id(self)}"  # 心跳线程与完成行共用同一 slot
-        local_span = uuid.uuid4().hex[:12]   # 开始/完成行配对键(前端"载入中"卡自计时→完成覆盖)
-        logger.info(
-            "载入开始 设备=%s", local_device_label, layer="MODEL", component=_eng,
-            console_line_refresh=True, console_refresh_slot=local_slot,
-            console_refresh_final=True,
-            extra={"span": local_span, "phase": "start", "kind": "load"},
-        )
-
-        def _progress_line() -> None:
-            while True:
-                if local_stop.is_set():
-                    break
-                local_elapsed = time.perf_counter() - local_t0
-                try:
-                    logger.info(
-                        "载入中 %8.1f 秒 设备=%s",
-                        local_elapsed,
-                        local_device_label,
-                        layer="MODEL",
-                        component=_eng,
-                        console_line_refresh=True,
-                        console_refresh_slot=local_slot,
-                    )
-                except Exception:
-                    pass
-                if local_stop.wait(local_refresh):
-                    break
-
-        local_hb: threading.Thread | None = None
-        if local_refresh > 0:
-            local_hb = threading.Thread(target=_progress_line, daemon=True)
-            local_hb.start()
-
-        tf_log_filter = _SuppressTransformersPastKeyValuesTupleLog()
-        tf_handlers: list[tuple[logging.Handler, logging.Filter]] = []
-        _load_ok = False
-        try:
-            try:
-                import transformers.utils.logging as _tf_logging  # noqa: PLC0415
-
-                _tf_logging.get_logger()
-            except Exception:  # noqa: BLE001
-                pass
-            for _h in list(logging.getLogger("transformers").handlers) + list(logging.getLogger().handlers):
-                _h.addFilter(tf_log_filter)
-                tf_handlers.append((_h, tf_log_filter))
-            result = run_impl(self, device_id)
-            _load_ok = True
-            return result
-        finally:
-            for _target, _f in tf_handlers:
-                try:
-                    _target.removeFilter(_f)
-                except Exception:  # noqa: BLE001
-                    pass
-            local_stop.set()
-            if local_hb is not None:
-                local_hb.join(timeout=2.0)
-            local_elapsed = time.perf_counter() - local_t0
-            local_model_source = self._describe_model_source()
-            local_model_cache = self._describe_model_cache_path()
-            _status = "载入完成" if _load_ok else "载入失败"
-            logger.info(
-                "%s，耗时 %.2f 秒 device=%s source=%s cache=%s",
-                _status,
-                local_elapsed,
-                local_device_label,
-                local_model_source,
-                local_model_cache,
-                layer="MODEL",
-                component=_eng,
-                console_line_refresh=True,
-                console_refresh_slot=local_slot,
-                console_refresh_final=True,   # 收口行(载入完成/失败+耗时)落盘入库
-                extra={"span": local_span, "phase": "end", "kind": "load"},
-            )
-            finalize_console_refresh_line(slot=local_slot)
-
-    return wrapper
+def _heavy_gate_open() -> bool:
+    return _heavy_gate_depth > 0
 
 
 def _summarize_infer_result(result: Any) -> str:
-    """生成推理结果的日志摘要字符串（完整内容，不在此做长度截断）。"""
+    """推理结果的日志摘要(与原版同构)。"""
     try:
         if result is None:
             return "result=None"
         if isinstance(result, str):
-            text = result.strip().replace("\n", " ")
-            return f"result='{text}'"
+            return f"result='{result.strip()}'".replace("\n", " ")   # 不截断:全文通前端,展示层自适应
         if isinstance(result, (int, float, bool)):
             return f"result={result}"
         if isinstance(result, Path):
             return f"result_path={result}"
         if isinstance(result, dict):
-            keys = list(result.keys())
-            preferred_keys = ("path", "output", "output_path", "duration", "text")
-            brief_parts: list[str] = []
-            for key in preferred_keys:
-                if key in result:
-                    val = result[key]
-                    sval = str(val).replace("\n", " ")
-                    brief_parts.append(f"{key}={sval}")
-            if not brief_parts:
-                brief_parts.append(f"keys={keys}")
-            return f"result_dict({', '.join(brief_parts)})"
+            parts = [f"{k}={result[k]}" for k in
+                     ("path", "output", "output_path", "duration", "text") if k in result]
+            return f"result_dict({', '.join(parts) if parts else f'keys={list(result)}'})"
         if isinstance(result, list):
             return f"result_list(len={len(result)})"
         return f"result_type={type(result).__name__}"
@@ -374,59 +202,62 @@ def _summarize_infer_result(result: Any) -> str:
 
 
 class BaseModel(Generic[_R], abc.ABC):
-    """所有模型的基类，定义统一接口、生命周期管理与并发调用方式。
-    【子类实现规则】（必须严格遵守以保证并发安全）
-    1. 加载期 (_load_impl)：
-       - 由公共方法 ``load`` 统一套 ``timed_load_call``；子类实现 ``_load_impl``
-       - 必须将加载的模型实例赋值给 self.model
-       - 必须在末尾将模型设为推理/评估模式（如 PyTorch 的 .eval()）
-    2. 推理期 (_infer_impl)：
-       - 必须保持无状态：绝对禁止修改 self.xxx，所有数据仅使用局部变量
-       - 必须通过参数接收输入，通过 return 返回结果
-       - 若框架需特殊上下文（如 PyTorch），请重写 _get_inference_context()
-    3. 资源释放 (_release_resources)：
-       - 重写此方法执行框架特定的清理（如 del self.model, 清空显存等）
-       - 基类已处理状态标记，无需在此重置 _is_loaded
-    4. 线程安全：
-       - 只要遵守无状态规则，同一实例可被多线程安全并发调用 infer()
+    """所有引擎的基类:统一接口、生命周期、并发规则(与原版契约一致)。
+
+    【子类实现规则】
+    1. _load_impl:模型赋给 self.model,末尾置推理模式(.eval());
+    2. _infer_impl:**无状态**——禁改 self,仅局部变量;输入走参数,输出走 return;
+    3. _release_resources:框架特定清理(del self.model 等),状态标记基类管;
+    4. 遵守无状态规则则同实例可多线程并发 infer。
     """
-    # infer / load 单行计时刷新周期（秒）。0 表示不刷行，仅结束时一行 done。
-    _INFER_PROGRESS_REFRESH_SEC: float = 0.1
-    _LOAD_PROGRESS_REFRESH_SEC: float = 0.1
-    # 加载期并发控制：只串行化 load，不影响 infer 并发。
+
+    # 日志纪律:只打「开始行(什么+在哪)+ 收口行(耗时+摘要)」两条。
+    # 不打周期心跳——执行/载入计时的动态显示是前端的事(SSE/任务进度),不是日志的。
+    _RECLAIM_AFTER_INFER: bool = True
+
+    # 重推理引擎子类置 True(载权重上 GPU):__enter__ 只在管线上下文内放行。
+    # 标记须与静态识别(import 推理框架)一致——test_import_discipline 对拍执法。
+    HEAVY_INFERENCE: bool = False
+
     _LOAD_LOCKS_GUARD = threading.Lock()
     _CLASS_LOAD_LOCKS: dict[type, threading.RLock] = {}
     _DEVICE_LOAD_LOCKS: dict[str, threading.RLock] = {}
 
+    _LOAD_QUIET_LOGGERS: tuple[str, ...] = (
+        "whisperx", "faster_whisper", "whisper", "pyannote", "speechbrain",
+        "transformers", "diffusers", "huggingface_hub", "silero", "torch",
+        "demucs", "accelerate",
+    )
+
+    def __init__(self) -> None:
+        self.model: Any = None
+        self.device: str = "auto"
+        self.model_name: str | None = None
+        self._model_source: str | None = None
+        self._model_cache_path: str | None = None
+        self._is_loaded = False
+        self._infer_progress_hint: str = ""
+
+    # ── 环境与资源 ───────────────────────────────────────────────────────────
+
     @staticmethod
     def _ensure_model_cache_env() -> None:
-        """统一模型下载缓存目录，避免权重散落到用户目录。"""
-        hf_cache_root = Path("checkpoints") / "hf_cache"
-        hf_cache_root.mkdir(parents=True, exist_ok=True)
-        hf_cache_root_abs = str(hf_cache_root.resolve())
-        os.environ.setdefault("HF_HOME", hf_cache_root_abs)
-        os.environ.setdefault("HF_HUB_CACHE", hf_cache_root_abs)
-        os.environ.setdefault("HUGGINGFACE_HUB_CACHE", hf_cache_root_abs)
-        os.environ.setdefault("TRANSFORMERS_CACHE", hf_cache_root_abs)
-
-        torch_cache_root = Path("checkpoints") / "torch_cache"
-        torch_cache_root.mkdir(parents=True, exist_ok=True)
-        os.environ.setdefault("TORCH_HOME", str(torch_cache_root.resolve()))
-
-        # PaddleX(PaddleOCR 3.x 后端)官方模型缓存：落到 checkpoints/paddlex/official_models
-        paddlex_cache_root = Path("checkpoints") / "paddlex"
-        paddlex_cache_root.mkdir(parents=True, exist_ok=True)
-        os.environ.setdefault("PADDLE_PDX_CACHE_HOME", str(paddlex_cache_root.resolve()))
+        """模型下载缓存统一进权重根目录,避免权重散落用户目录(与原版一致)。"""
+        hf = models_dir() / "hf_cache"
+        hf.mkdir(parents=True, exist_ok=True)
+        for var in ("HF_HOME", "HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE",
+                    "TRANSFORMERS_CACHE"):
+            os.environ.setdefault(var, str(hf.resolve()))
+        torch_cache = models_dir() / "torch_cache"
+        torch_cache.mkdir(parents=True, exist_ok=True)
+        os.environ.setdefault("TORCH_HOME", str(torch_cache.resolve()))
+        paddlex = models_dir() / "paddlex"
+        paddlex.mkdir(parents=True, exist_ok=True)
+        os.environ.setdefault("PADDLE_PDX_CACHE_HOME", str(paddlex.resolve()))
 
     @staticmethod
     def _reclaim_memory() -> None:
-        """回收无用缓存:Python 垃圾 + CUDA 缓存块 + glibc 堆,统一还给驱动/内核。
-
-        **每次推理后**与**卸载时**都调用:避免「一次载入、连续推理几百次」(如 TTS 逐句配音)时,
-        推理中间数据(张量/解码缓冲/CUDA 碎片/glibc 堆)在循环内一路累积到该引擎退出才释放。
-        局部 import:base 不强依赖 torch(API/ollama 类引擎无 torch),缺失或无 CUDA 则静默跳过。
-        """
-        import gc
+        """gc + CUDA 缓存 + malloc_trim,统一还给驱动/内核(与原版一致)。"""
         gc.collect()
         try:
             import torch
@@ -440,179 +271,72 @@ class BaseModel(Generic[_R], abc.ABC):
         except Exception:  # noqa: BLE001
             pass
 
-    def __init__(self):
-        self.model = None
-        # 默认使用自动选卡；在真正加载前（__enter__）再解析为具体设备。
-        self.device = "auto"
-        self.model_name = None
-        # 引擎可在 _load_impl 成功后显式写入，供统一日志输出。
-        self._model_source: str | None = None
-        self._model_cache_path: str | None = None
-        self._is_loaded = False
-        # 推理期进度提示，由子类 step callback 写入，心跳线程读取追加到刷新行。
-        self._infer_progress_hint: str = ""
-
-    def _format_infer_result_summary(
-        self,
-        result: Any,
-        *,
-        args: tuple[Any, ...],
-        kwargs: dict[str, Any],
-    ) -> str:
-        """可覆写：为“执行完成”日志提供引擎级结果摘要。"""
-        return _summarize_infer_result(result)
-
-    def _describe_model_source(self) -> str:
-        """仅返回引擎显式上报的模型来源。"""
-        return str(self._model_source) if self._model_source else "unset"
-
-    def _describe_model_cache_path(self) -> str:
-        """仅返回引擎显式上报的模型缓存目录。"""
-        return str(self._model_cache_path) if self._model_cache_path else "unset"
-
     @staticmethod
-    def _describe_model_device(model: Any) -> str:
-        """尽量从不同框架模型对象中提取设备信息，便于定位设备覆盖问题。"""
-        if model is None:
-            return "unknown:none"
-
-        local_parts: list[str] = []
-        local_direct_device = getattr(model, "device", None)
-        if local_direct_device is not None:
-            local_parts.append(f"model.device={local_direct_device}")
-
-        local_hf_map = getattr(model, "hf_device_map", None)
-        if local_hf_map is not None:
-            local_parts.append(f"hf_device_map={local_hf_map}")
-
+    def _get_best_device(device_id: Optional[int] = None) -> str:
+        """设备自选:-1=cpu;指定 id 校验;auto=真实空闲显存最大的卡(nvidia-smi
+        优先,torch 回退);无 torch/无卡=cpu。逻辑与原版逐行同构。"""
         try:
-            import torch  # noqa: PLC0415
+            import torch
 
-            if isinstance(model, torch.nn.Module):
-                local_param = next(model.parameters(), None)
-                if local_param is not None:
-                    local_parts.append(f"first_param.device={local_param.device}")
-        except Exception:
-            pass
+            if device_id == -1:
+                return "cpu"
+            if device_id is not None and device_id >= 0:
+                if not torch.cuda.is_available():
+                    raise ValueError(
+                        f"GPU requested (device_id={device_id}) but no CUDA device available")
+                if device_id >= torch.cuda.device_count():
+                    raise ValueError(
+                        f"Invalid device_id={device_id}. "
+                        f"Available GPUs: {torch.cuda.device_count()}")
+                return f"cuda:{device_id}"
 
-        if not local_parts:
-            local_parts.append(f"type={type(model).__name__}")
-        return "; ".join(local_parts)
+            if torch.cuda.is_available():
+                best, best_mem = 0, 0
+                try:
+                    import subprocess
+                    r = subprocess.run(
+                        ["nvidia-smi", "--query-gpu=memory.free",
+                         "--format=csv,noheader,nounits"],
+                        capture_output=True, text=True, timeout=5)
+                    if r.returncode == 0:
+                        for i, mb in enumerate(
+                                int(x.strip()) for x in r.stdout.strip().split("\n")):
+                            if mb > best_mem:
+                                best_mem, best = mb, i
+                        return f"cuda:{best}"
+                except Exception:  # noqa: BLE001
+                    pass
+                for i in range(torch.cuda.device_count()):
+                    mem = torch.cuda.mem_get_info(i)[0]
+                    if mem > best_mem:
+                        best_mem, best = mem, i
+                return f"cuda:{best}"
+            return "cpu"
+        except ImportError:
+            return "cpu"
 
     @classmethod
     def _get_class_load_lock(cls) -> threading.RLock:
         with BaseModel._LOAD_LOCKS_GUARD:
-            local_lock = BaseModel._CLASS_LOAD_LOCKS.get(cls)
-            if local_lock is None:
-                local_lock = threading.RLock()
-                BaseModel._CLASS_LOAD_LOCKS[cls] = local_lock
-            return local_lock
+            lock = BaseModel._CLASS_LOAD_LOCKS.get(cls)
+            if lock is None:
+                lock = threading.RLock()
+                BaseModel._CLASS_LOAD_LOCKS[cls] = lock
+            return lock
 
     @staticmethod
     def _get_device_load_lock(device_key: str) -> threading.RLock:
         with BaseModel._LOAD_LOCKS_GUARD:
-            local_lock = BaseModel._DEVICE_LOAD_LOCKS.get(device_key)
-            if local_lock is None:
-                local_lock = threading.RLock()
-                BaseModel._DEVICE_LOAD_LOCKS[device_key] = local_lock
-            return local_lock
-
-    @staticmethod
-    def _get_best_device(device_id: Optional[int] = None) -> str:
-        """自动选择最优的推理设备。
-
-        Args:
-            device_id: 指定的设备 ID（None=自动选最优GPU, 0/1/...=指定GPU, -1=CPU）
-
-        Returns:
-            设备字符串，例如 "cuda:0" 或 "cpu"
-
-        Raises:
-            ValueError: 如果 device_id 超出有效范围
-        """
-        try:
-            import torch
-
-            # 如果明确指定使用 CPU
-            if device_id == -1:
-                return "cpu"
-
-            # 如果指定了具体的 GPU
-            if device_id is not None and device_id >= 0:
-                if not torch.cuda.is_available():
-                    raise ValueError(f"GPU requested (device_id={device_id}) but no CUDA device available")
-                if device_id >= torch.cuda.device_count():
-                    raise ValueError(
-                        f"Invalid device_id={device_id}. Available GPUs: {torch.cuda.device_count()}"
-                    )
-                return f"cuda:{device_id}"
-
-            # 自动选择：优先 GPU，选择真实显存最多的
-            if torch.cuda.is_available():
-                local_best_device_id = 0
-                local_max_memory = 0
-
-                try:
-                    # 尝试使用 nvidia-smi 获取真实显存
-                    import subprocess
-                    local_result = subprocess.run(
-                        ["nvidia-smi", "--query-gpu=memory.free", "--format=csv,noheader,nounits"],
-                        capture_output=True,
-                        text=True,
-                        timeout=5
-                    )
-                    if local_result.returncode == 0:
-                        local_memory_values = [int(x.strip()) for x in local_result.stdout.strip().split('\n')]
-                        for local_i, local_mem_mb in enumerate(local_memory_values):
-                            if local_mem_mb > local_max_memory:
-                                local_max_memory = local_mem_mb
-                                local_best_device_id = local_i
-                        return f"cuda:{local_best_device_id}"
-                except Exception:
-                    # nvidia-smi 不可用，回退到 PyTorch 方法
-                    pass
-
-                # 回退方案：使用 PyTorch 的显存信息
-                for local_i in range(torch.cuda.device_count()):
-                    local_mem = torch.cuda.mem_get_info(local_i)[0]
-                    if local_mem > local_max_memory:
-                        local_max_memory = local_mem
-                        local_best_device_id = local_i
-
-                return f"cuda:{local_best_device_id}"
-
-            # 没有 GPU，使用 CPU
-            return "cpu"
-
-        except ImportError:
-            # 没有 PyTorch，使用 CPU
-            return "cpu"
-
-    @timed_load_call
-    def load(self, device_id: Optional[str] = None) -> None:
-        """加载模型资源（含与 infer 一致的 stderr 计时行）。"""
-        BaseModel._ensure_model_cache_env()   # 直调 load()（不走 with）也保证模型缓存指向 checkpoints/hf_cache
-        self._load_impl(device_id)
-
-    @abc.abstractmethod
-    def _load_impl(self, device_id: Optional[str] = None) -> None:
-        """子类实现实际加载逻辑。参见类文档「加载期」约束。"""
-
-    # 引擎加载期需要静默的第三方 logger 名称前缀
-    # 这些库使用标准 logging，在后台线程中写入已关闭的 stream 会触发 ValueError
-    _LOAD_QUIET_LOGGERS: tuple[str, ...] = (
-        "whisperx", "faster_whisper", "whisper",
-        "pyannote", "speechbrain",
-        "transformers", "diffusers", "huggingface_hub",
-        "silero", "torch", "demucs",
-        "accelerate",
-    )
+            lock = BaseModel._DEVICE_LOAD_LOCKS.get(device_key)
+            if lock is None:
+                lock = threading.RLock()
+                BaseModel._DEVICE_LOAD_LOCKS[device_key] = lock
+            return lock
 
     @staticmethod
     @contextlib.contextmanager
     def _quiet_third_party_loggers() -> Iterator[None]:
-        """加载期：将第三方库 logger 的 propagate 设为 False 并挂 NullHandler，
-        防止它们向可能已关闭的 stream 写入（在后台线程中常见）。"""
+        """加载期:第三方 logger 断传播挂 NullHandler(防写已关闭的流)。"""
         saved: list[tuple[logging.Logger, bool]] = []
         null_h = logging.NullHandler()
         for name in BaseModel._LOAD_QUIET_LOGGERS:
@@ -624,96 +348,199 @@ class BaseModel(Generic[_R], abc.ABC):
         try:
             yield
         finally:
-            for lg, orig_propagate in saved:
-                lg.propagate = orig_propagate
+            for lg, orig in saved:
+                lg.propagate = orig
                 if null_h in lg.handlers:
                     lg.removeHandler(null_h)
 
+    # ── 生命周期 ─────────────────────────────────────────────────────────────
+
+    def _describe_model(self) -> str:
+        """可覆写:载入开始行的"载入了什么"。默认探常见模型标识属性。"""
+        for attr in ("_MODEL_ID", "MODEL_ID", "_MODEL_NAME", "MODEL_NAME",
+                     "model_name", "_model_name", "_model"):
+            v = getattr(self, attr, None)
+            if isinstance(v, str) and v.strip():
+                return v.strip()
+        return ""
+
+    def load(self, device_id: Optional[str] = None) -> None:
+        """加载:开始行(什么+在哪)+ 带计时/来源的收口行,两条,无心跳。"""
+        eng = self.__class__.__name__
+        device_label = device_id if device_id not in (None, "") else self.device
+        BaseModel._ensure_model_cache_env()
+        desc = self._describe_model()
+        op_id = uuid.uuid4().hex[:8]   # 与收口行精确配对(结构化 phase,不猜文本)
+        logger.info("载入开始%s → 设备=%s",
+                    f":{desc}" if desc else "", device_label,
+                    layer="ENGINES", component=eng, phase=f"load:start:{op_id}")
+        t0 = time.perf_counter()
+        ok = False
+        tf_filter = _SuppressTransformersNoise()
+        targets = list(logging.getLogger("transformers").handlers) \
+            + list(logging.getLogger().handlers)
+        for h in targets:
+            h.addFilter(tf_filter)
+        try:
+            # 抑制窗口只包重活:第三方库载入时的裸 print/进度条不进终端,
+            # 本引擎自己的开始/收口日志在窗口外,终端可见
+            _ThreadLocalStdout.suppress()
+            _ThreadLocalStderr.suppress()
+            try:
+                self._load_impl(device_id)
+            finally:
+                _ThreadLocalStdout.restore()
+                _ThreadLocalStderr.restore()
+            ok = True
+        finally:
+            for h in targets:
+                with contextlib.suppress(Exception):
+                    h.removeFilter(tf_filter)
+            elapsed = time.perf_counter() - t0
+            logger.info("%s,耗时 %.2f 秒 device=%s source=%s cache=%s",
+                        "载入完成" if ok else "载入失败", elapsed, device_label,
+                        self._model_source or "unset",
+                        self._model_cache_path or "unset",
+                        layer="ENGINES", component=eng, phase=f"load:finish:{op_id}")
+
+    @abc.abstractmethod
+    def _load_impl(self, device_id: Optional[str] = None) -> None:
+        """子类实现实际加载。必须赋值 self.model 并置推理模式。"""
+
     def __enter__(self) -> Self:
         if not self._is_loaded:
+            if (self.HEAVY_INFERENCE and not _heavy_gate_open()
+                    and os.environ.get("GCP_ALLOW_HEAVY_OUTSIDE_PIPELINE") != "1"):
+                raise RuntimeError(
+                    f"{type(self).__name__} 是重推理引擎(载权重上 GPU),只准在 task 管线"
+                    "上下文内使用(heavy_inference_scope)——域服务/handler 直调会与运行中"
+                    "的任务抢显卡。手工排障可显式设 GCP_ALLOW_HEAVY_OUTSIDE_PIPELINE=1 放行")
             try:
+                _install_output_proxies()
                 BaseModel._ensure_model_cache_env()
-                local_device = (
-                    self._get_best_device()
-                    if self.device in (None, "", "auto")
-                    else self.device
-                )
-                local_class_lock = type(self)._get_class_load_lock()
-                local_device_lock = BaseModel._get_device_load_lock(str(local_device))
-                with local_class_lock:
-                    with local_device_lock:
-                        self.device = str(local_device)
-                        if _THREAD_LOCAL_STDOUT is not None:
-                            _ThreadLocalStdout.suppress()
-                        if _THREAD_LOCAL_STDERR is not None:
-                            _ThreadLocalStderr.suppress()
-                        try:
-                            with BaseModel._quiet_third_party_loggers():
-                                self.load(device_id=local_device)
-                        finally:
-                            if _THREAD_LOCAL_STDOUT is not None:
-                                _ThreadLocalStdout.restore()
-                            if _THREAD_LOCAL_STDERR is not None:
-                                _ThreadLocalStderr.restore()
+                device = (self._get_best_device()
+                          if self.device in (None, "", "auto") else self.device)
+                with type(self)._get_class_load_lock():
+                    with BaseModel._get_device_load_lock(str(device)):
+                        self.device = str(device)
+                        # stdout 抑制窗口在 load() 内只包 _load_impl:
+                        # 开始/收口两行日志必须到终端(此前包整个 load 把它们也吞了)
+                        with BaseModel._quiet_third_party_loggers():
+                            self.load(device_id=self.device)
                 self._is_loaded = True
             except Exception as e:
                 self._release_resources()
                 raise RuntimeError(f"Model load failed: {e}") from e
         return self
-    
+
     def __exit__(self, exc_type, exc_val, exc_tb) -> bool:
         self.release()
         return False
-    
+
     def __del__(self) -> None:
         self.release()
-    
+
     def unload(self) -> None:
         self.release()
 
     def release(self) -> None:
-        """幂等释放：多次调用不会报错"""
+        """幂等释放(与原版一致):清资源 → 归零状态 → 统一回收内存。"""
         if self._is_loaded:
             self._release_resources()
             self._is_loaded = False
             self.model = None
-            # 统一回收:gc + 归还 GPU 缓存 + malloc_trim 把 glibc 堆还给内核。
-            # (即使子类 _release_resources 漏调 empty_cache 也兜底;glibc 默认把 free 内存留在
-            #  arena 复用致 RSS 只升不降,7×24 多模型轮转下会累积,malloc_trim 强制收缩。)
             self._reclaim_memory()
 
     def _release_resources(self) -> None:
-        """子类重写此方法执行具体的清理操作。
-        示例：del self.model; torch.cuda.empty_cache()
-        """
-        pass
+        """子类重写:del self.model / empty_cache 等。基类管状态标记。"""
+
     def _get_inference_context(self):
-        """钩子方法：返回推理时的上下文管理器。
-        PyTorch 子类可重写为 return torch.no_grad()
-        其他框架保持默认 nullcontext 即可。
-        """
+        """PyTorch 子类可重写为 torch.no_grad();默认 nullcontext。"""
         return nullcontext()
-    @timed_infer_call
-    def infer(self, *args, suppress_logs: bool = True, **kwargs) -> _R:
-        """统一推理入口。自动应用子类提供的推理上下文。"""
-        if suppress_logs and _THREAD_LOCAL_STDOUT is not None:
-            _ThreadLocalStdout.suppress()
-            if _THREAD_LOCAL_STDERR is not None:
+
+    def _format_infer_result_summary(self, result: Any, *, args: tuple,
+                                     kwargs: dict) -> str:
+        """可覆写:为"执行完成"日志提供引擎级结果摘要。"""
+        return _summarize_infer_result(result)
+
+    # ── 推理 ─────────────────────────────────────────────────────────────────
+
+    def _describe_infer(self, args: tuple, kwargs: dict) -> str:
+        """可覆写:执行开始行的"执行什么"。给入参摘要。
+
+        **不做字符截断**:日志全量通到前端(卡片自适应长文本),截断的活归展示层,
+        源头留全文——源头截了就永久看不到全貌。仍限"个数"(前 2 位置参 + 前 4 关键字、
+        容器只列前几项):那是控噪声、不是丢内容。Path 显示真实路径(排障要落盘位置)。"""
+        parts: list[str] = []
+        for a in args[:2]:
+            if isinstance(a, str):
+                parts.append(a)
+            elif isinstance(a, (int, float, bool)):
+                parts.append(str(a))
+            elif isinstance(a, Path):
+                parts.append(str(a))
+            elif isinstance(a, (list, tuple, set)):
+                parts.append(f"{type(a).__name__}[{len(a)}]")
+            elif isinstance(a, dict):
+                parts.append(f"dict({', '.join(list(a)[:4])})")
+            else:
+                parts.append(type(a).__name__)
+        for k, v in list(kwargs.items())[:4]:
+            if isinstance(v, str):
+                parts.append(f"{k}={v}")
+            elif isinstance(v, (int, float, bool)) or v is None:
+                parts.append(f"{k}={v}")
+            elif isinstance(v, Path):
+                parts.append(f"{k}={v}")
+            elif isinstance(v, (list, tuple, set)):
+                parts.append(f"{k}[{len(v)}]")
+            elif isinstance(v, dict):
+                parts.append(f"{k}{{{', '.join(list(v)[:4])}}}")
+            else:
+                parts.append(f"{k}=<{type(v).__name__}>")
+        return " ".join(parts)
+
+    def infer(self, *args: Any, suppress_logs: bool = True, **kwargs: Any) -> _R:
+        """统一推理入口:开始行(执行什么+在哪)+ 带计时/摘要的收口行,两条,
+        无心跳;推理后按 _RECLAIM_AFTER_INFER 回收缓存。"""
+        if not self._is_loaded:
+            raise RuntimeError("Model is not loaded. Use 'with' statement.")
+        eng = self.__class__.__name__
+        desc = self._describe_infer(args, kwargs)
+        op_id = uuid.uuid4().hex[:8]   # 与收口行精确配对(结构化 phase,不猜文本)
+        logger.info("执行开始%s @ %s",
+                    f":{desc}" if desc else "", self.device or "cpu",
+                    layer="ENGINES", component=eng, phase=f"infer:start:{op_id}")
+        t0 = time.perf_counter()
+        summary = "result=<none>"
+        try:
+            if suppress_logs and _PROXIES_INSTALLED:
+                _ThreadLocalStdout.suppress()
                 _ThreadLocalStderr.suppress()
-            try:
-                with self._get_inference_context():
-                    return self._infer_impl(*args, **kwargs)
-            finally:
-                _ThreadLocalStdout.restore()
-                if _THREAD_LOCAL_STDERR is not None:
+                try:
+                    with self._get_inference_context():
+                        result = self._infer_impl(*args, **kwargs)
+                finally:
+                    _ThreadLocalStdout.restore()
                     _ThreadLocalStderr.restore()
-        else:
-            with self._get_inference_context():
-                return self._infer_impl(*args, **kwargs)
-    
+            else:
+                with self._get_inference_context():
+                    result = self._infer_impl(*args, **kwargs)
+            try:
+                summary = self._format_infer_result_summary(
+                    result, args=args, kwargs=kwargs)
+            except Exception:  # noqa: BLE001
+                summary = _summarize_infer_result(result)
+            return result
+        finally:
+            self._infer_progress_hint = ""
+            elapsed = time.perf_counter() - t0
+            logger.info("执行完成,耗时 %.2f 秒 %s", elapsed, summary,
+                        layer="ENGINES", component=eng, phase=f"infer:finish:{op_id}")
+            if self._RECLAIM_AFTER_INFER:
+                with contextlib.suppress(Exception):
+                    self._reclaim_memory()
+
     @abc.abstractmethod
-    def _infer_impl(self, *args, **kwargs) -> _R:
-        """具体的推理逻辑，子类必须实现。
-        【强制】保持无状态，禁止修改 self 属性，仅使用局部变量。
-        """
-        pass
+    def _infer_impl(self, *args: Any, **kwargs: Any) -> _R:
+        """具体推理逻辑。【强制】无状态:禁改 self,仅局部变量。"""

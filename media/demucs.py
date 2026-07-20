@@ -1,10 +1,15 @@
-from .base import BaseModel, DeviceType
+"""Demucs 音频源分离引擎(htdemucs,双卡切分并行 + 交叠淡化拼接)。
+(自 src/engines/demucs_engine.py 移植,业务逻辑零改动,仅换 logger/base import、
+layer 归一 ENGINES。)
+"""
+from ..base import BaseModel
 from typing import Any, Union, Optional
 from pathlib import Path
 import threading
 import torch
 import soundfile as sf
-from demucs.apply import apply_model
+# demucs 包(及其依赖 dora)在 import 时调 logging.config.dictConfig,会关停全进程
+# logging handler——延迟到载入/推理时导入(sink 已另有免疫,此举兼为启动减重)。
 
 # 全局锁：防止多 job 并发时各自借用对方的卡，导致 4 份模型同时在显存
 _DUAL_GPU_LOCK = threading.Lock()
@@ -19,6 +24,7 @@ class DemucsEngine(BaseModel[dict[str, str]]):
 
     用户只需：传入音频 → 获取输出
     """
+    HEAVY_INFERENCE = True   # 载权重上 GPU:仅管线上下文可用(base 闸 + 纪律测试对拍)
 
     # 内部配置（外部不可改动，但可控制质量）
     _MODEL_NAME = "htdemucs"  # 使用的模型
@@ -207,6 +213,8 @@ class DemucsEngine(BaseModel[dict[str, str]]):
         audio_duration_sec = local_waveform.shape[-1] / (sample_rate or self._TARGET_SAMPLE_RATE)
         total_shifts = 1 if audio_duration_sec >= 3600 else self._INFERENCE_PARAMS["shifts"]
 
+        from demucs.apply import apply_model
+
         _apply_kwargs = dict(
             split=self._INFERENCE_PARAMS["split"],
             segment=self._INFERENCE_PARAMS["segment"],
@@ -216,14 +224,14 @@ class DemucsEngine(BaseModel[dict[str, str]]):
 
         # 双卡策略：按时间轴将音频切成两半，各送一张 GPU 并行推理，最后在交叠区交叉淡化拼接。
         # 相比 shifts 切分（每张卡处理完整音频）：每张卡输出 tensor 减半，峰值内存与单卡相当。
-        from src.common import logger as _logger
+        from ... import logger as _logger
 
         peer_device: str | None = None
         n_cuda = torch.cuda.device_count() if torch.cuda.is_available() else 0
         _logger.info(
             "Demucs 设备检测: self.device=%s cuda_count=%d duration=%.1fs shifts=%d",
             self.device, n_cuda, audio_duration_sec, total_shifts,
-            layer="MODEL", component="DemucsEngine",
+            layer="ENGINES", component="DemucsEngine",
         )
         if n_cuda >= 2:
             self_idx = int(self.device.split(":")[-1]) if ":" in self.device else 0
@@ -255,7 +263,7 @@ class DemucsEngine(BaseModel[dict[str, str]]):
                     "Demucs 双卡音频切分: %s[前半] + %s[后半] shifts=%d xfade=%.1fs",
                     self.device, peer_device, total_shifts,
                     xfade / self._TARGET_SAMPLE_RATE,
-                    layer="MODEL", component="DemucsEngine",
+                    layer="ENGINES", component="DemucsEngine",
                 )
 
                 def _run_chunk(model: "torch.nn.Module", chunk: "torch.Tensor", device: str) -> "torch.Tensor":
@@ -303,7 +311,7 @@ class DemucsEngine(BaseModel[dict[str, str]]):
                     _logger.warning(
                         "Demucs 双卡推理失败，退化为单卡: %s",
                         _dual_err,
-                        layer="MODEL", component="DemucsEngine",
+                        layer="ENGINES", component="DemucsEngine",
                     )
                     # 先清干净显存（peer 模型 + OOM 碎片），再跑 fallback
                     if peer_model is not None:
@@ -325,13 +333,13 @@ class DemucsEngine(BaseModel[dict[str, str]]):
                 _logger.info(
                     "Demucs 双卡锁已被占用，降级为单卡: %s shifts=%d",
                     self.device, total_shifts,
-                    layer="MODEL", component="DemucsEngine",
+                    layer="ENGINES", component="DemucsEngine",
                 )
             else:
                 _logger.info(
                     "Demucs 单卡模式: %s shifts=%d",
                     self.device, total_shifts,
-                    layer="MODEL", component="DemucsEngine",
+                    layer="ENGINES", component="DemucsEngine",
                 )
             local_sources = apply_model(
                 self.model, local_waveform,

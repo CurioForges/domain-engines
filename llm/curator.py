@@ -1,8 +1,11 @@
 """CuratorEngine:选题编辑引擎(news_digest N02)——候选池 → 当期选题清单。
+(自 src/engines/curator_engine.py 移植:合规/合并/多样性/回验逐行一致;参数注入化。)
 
 职责单一:NewsCollectEngine 的候选池(按热度倒序)→
   ① 合规精判(**只审海外条目**,国内大平台内容已过平台自审):27b 剔除不适合大陆
      大众平台发布的条目(战争伤亡细节/政治立场/领土主权/宗教冲突/色情暴力等);
+     另:主选题规则第 0 条对**国内外一体排除时政/政治内容**(领导人活动/政策宣示/
+     外交军事/选举等)——简报定位全品类民生资讯,政治不入选;
   ② 同事件合并:跨榜/跨轮同一事件的多条只保留热度最高的一条(语义级,机械聚类兜不住);
   ③ 品类多样性:逐条归类,单一品类 ≤ category_cap(打破信息茧房的落点);
   ④ 精选 pick_count 条(热度优先 + 多样性约束,尽量含 ≥1 条海外);
@@ -24,20 +27,23 @@ import json
 import re
 from typing import Any
 
-from src.common import logger
-from src.engines.base import BaseModel
+from .llm_base import ollama_host
+from ... import logger
+from ..base import BaseModel
 
 _CATS = ("科技", "国际", "财经", "体育", "文娱", "社会", "科学", "其他")
 
 _SYSTEM = "你是资讯简报主编。只输出 JSON,不要任何解释或 markdown 围栏。"
 
 
-def _cfg() -> dict[str, int]:
-    from src.common.config import get_config
-    c = get_config().get("news_digest") or {}
+def _cfg(settings: dict | None = None) -> dict:
+    """选题参数:调用方注入(task 域设置仓),键与默认值同旧 config 读取逻辑。"""
+    c = settings or {}
     return {"pick": int(c.get("pick_count") or 7),
             "cap": int(c.get("category_cap") or 2),
-            "topk": int(c.get("curator_topk") or 30)}
+            "topk": int(c.get("curator_topk") or 30),
+            "ollama_host": str(c.get("ollama_host") or ollama_host()),
+            "llm_model": str(c.get("llm_general_model") or "")}
 
 
 def _safe_json(text: str) -> dict:
@@ -104,7 +110,7 @@ class CuratorEngine(BaseModel):
             return {int(b) for b in banned if isinstance(b, (int, float, str)) and str(b).isdigit()}
         except Exception as exc:  # noqa: BLE001
             logger.warning("Curator: 海外合规判失败,保守全弃 err=%s", exc,
-                           layer="MODEL", component="CuratorEngine")
+                           layer="ENGINES", component="CuratorEngine")
             return {i for i, _ in intl}   # 审不了就全弃海外(宁缺毋滥)
 
     # ── ②③④⑤ 选题主决策 ─────────────────────────────────────────────────────
@@ -117,6 +123,9 @@ class CuratorEngine(BaseModel):
         cats = "/".join(_CATS)
         prompt = (
             f"从以下候选中为今日简报选题(候选里带「海外」标记的是国外资讯)。规则:\n"
+            f"0. **排除一切时政/政治内容**(国内外同标准):党政军领导人活动与表态、"
+            f"政府会议/政策宣示、外交、军事、选举、政党与意识形态议题一律不选;"
+            f"社会民生/科技/财经/文娱/体育/科学不受影响;\n"
             f"1. 同一事件的多条视为一条(不同措辞/不同榜的同一件事),列入 events 合并组;\n"
             f"2. 给每条选中的资讯归类:{cats};\n"
             f"3. 共选 {pick} 条:**国内 {pick // 2} 条 + 海外 {pick // 2} 条**(务必各占一半,打破信息茧房);"
@@ -130,13 +139,18 @@ class CuratorEngine(BaseModel):
         return _safe_json(out)
 
     # ── 推理入口 ─────────────────────────────────────────────────────────────
-    def _infer_impl(self, input_data: dict[str, Any], **_ignored: Any) -> dict[str, Any]:
-        """input_data:{items: 候选池(NewsCollectEngine 输出,热度倒序)}。
+    @staticmethod
+    def _make_llm(host: str, model: str = ""):
+        """LLM 工厂(独立方法:host 注入 + 测试可替换)。"""
+        from .llm_general import LLMGeneralEngine
+        return LLMGeneralEngine(model=model or None, host=host)
+
+    def _infer_impl(self, input_data: dict[str, Any],
+                    settings: dict | None = None, **_ignored: Any) -> dict[str, Any]:
+        """input_data:{items: 候选池(采集输出,热度倒序)};settings:选题参数(注入)。
         返回 {"items": 选中条目(头条在前,含 category/url_hash), "dropped_intl": n, "categories": 分布}。
         """
-        from .llm_general_engine import LLMGeneralEngine
-
-        cfgv = _cfg()
+        cfgv = _cfg(settings)
         pool = [dict(x) for x in (input_data.get("items") or []) if isinstance(x, dict)]
         if not pool:
             raise ValueError("CuratorEngine: 候选池为空")
@@ -148,7 +162,7 @@ class CuratorEngine(BaseModel):
 
         kept: list[dict] = cands
         plan: dict = {}
-        with LLMGeneralEngine() as llm:
+        with self._make_llm(cfgv["ollama_host"], cfgv["llm_model"]) as llm:
             banned = self._screen_intl(llm, cands)                    # ① 仅海外合规
             kept = [it for i, it in enumerate(cands) if i not in banned]
             plan = self._select(llm, kept, cfgv["pick"], cfgv["cap"])  # ②③④⑤
@@ -226,6 +240,6 @@ class CuratorEngine(BaseModel):
         logger.info("Curator: 合规预筛剔除海外候选 %d 条 → 选题完成 选中=%d(国内%d/海外%d)品类=%s 头条=%s",
                     len(banned), len(chosen), len(chosen) - n_intl, n_intl, cats,
                     chosen[0]["title"][:24] if chosen else "-",
-                    layer="MODEL", component="CuratorEngine")
+                    layer="ENGINES", component="CuratorEngine")
         return {"items": chosen, "dropped_intl": len(banned),
                 "categories": cats, "balance": {"dom": len(chosen) - n_intl, "intl": n_intl}}

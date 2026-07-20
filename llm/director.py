@@ -1,4 +1,5 @@
 """DirectorEngine:简报导演引擎——传入一期文案素材,输出片段结构化数据(喂 SlideEngine)。
+(自 src/engines/director_engine.py 移植:提示词/校验/兜底逐行一致;host 注入化。)
 
 职责单一:选题后的条目列表 → 27b 做**版式决策与卡面文案**,产出有序片段计划:
   cover(片头,自动组装头条预告)→ 逐条(kind ∈ headline/item/stat/quote 由内容决定,
@@ -25,8 +26,9 @@ import json
 import re
 from typing import Any
 
-from src.common import logger
-from src.engines.base import BaseModel
+from .llm_base import ollama_host
+from ... import logger
+from ..base import BaseModel
 
 _KIND_SET = {"headline", "item", "stat", "quote"}
 
@@ -54,6 +56,12 @@ class DirectorEngine(BaseModel):
     """
 
     _RECLAIM_AFTER_INFER = False
+
+    @staticmethod
+    def _make_llm(host: str, model: str = ""):
+        """LLM 工厂(独立方法:host 注入 + 测试可替换)。"""
+        from .llm_general import LLMGeneralEngine
+        return LLMGeneralEngine(model=model or None, host=host)
 
     def _load_impl(self, device_id: str | None = None) -> None:
         self.model = "director"
@@ -111,8 +119,6 @@ class DirectorEngine(BaseModel):
         返回 {"segments": [{"spec": SlideEngine入参, "narration": 口播稿, "fly_out": bool}, ...]}——
         首段 cover、末段 outro(fly_out=False),中间逐条;spec 已注入 brand/date/index/image/source。
         """
-        from .llm_general_engine import LLMGeneralEngine
-
         brand = str(input_data.get("brand") or "").strip()
         date = str(input_data.get("date") or "").strip()
         episode = input_data.get("episode") or ""
@@ -122,11 +128,12 @@ class DirectorEngine(BaseModel):
 
         raw = ""
         try:
-            with LLMGeneralEngine() as llm:
+            with self._make_llm(str(input_data.get("ollama_host") or ollama_host()),
+                                str(input_data.get("llm_general_model") or "")) as llm:
                 raw = str(llm.infer(system=_SYSTEM, prompt=self._prompt(items, episode)) or "")
         except Exception as exc:  # noqa: BLE001
             logger.warning("DirectorEngine: LLM 编排失败,走兜底 err=%s", exc,
-                           layer="MODEL", component="DirectorEngine")
+                           layer="ENGINES", component="DirectorEngine")
         plan = _safe_json(raw)
 
         # 逐条对齐校验:kind 白名单、按 i 匹配素材、缺失即兜底;stat 的 data 只信素材 numbers
@@ -180,8 +187,9 @@ class DirectorEngine(BaseModel):
             segments.append({"narration": narration, "fly_out": True, "spec": spec})
 
         # 收尾段不走 LLM:完全由前序数据 + 确定性轮换文案构建(按日期轮换,同日稳定)
+        # 注:简介已不放原文链接(只列标题+来源名),片尾文案不得再指向"简介链接"
         _OUTRO_LINES = ("点赞关注,明天同一时间见", "关注不迷路,每天三分钟看懂前沿",
-                        "喜欢就点个赞,我们明天见", "更多细节见简介原文链接,明天见")
+                        "喜欢就点个赞,我们明天见", "更多详情见本期简介,明天见")
         outro_line = _OUTRO_LINES[sum(ord(c) for c in date) % len(_OUTRO_LINES)] if date else _OUTRO_LINES[0]
         sources = list(dict.fromkeys(str(it.get("source") or "").strip() for it in items if it.get("source")))
         segments.append({
@@ -192,5 +200,5 @@ class DirectorEngine(BaseModel):
         })
 
         logger.info("DirectorEngine: 编排完成 条目=%d 片段=%d 卡型=%s", n, len(segments),
-                    [seg["spec"]["kind"] for seg in segments], layer="MODEL", component="DirectorEngine")
+                    [seg["spec"]["kind"] for seg in segments], layer="ENGINES", component="DirectorEngine")
         return {"segments": segments}
