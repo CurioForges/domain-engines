@@ -331,6 +331,18 @@ class YouTubeIngest:
         """登录态被 SABR-only 实验封锁的症状:全部格式无直链 → 格式选择器空手而归。"""
         return "Requested format is not available" in str(exc)
 
+    @staticmethod
+    def _is_forbidden(exc: Exception) -> bool:
+        """媒体直链被 CDN 拒(HTTP 403 Forbidden):格式已解析、拉流阶段才被拒(故非 SABR)。
+        登录态/POT 绑定的 googlevideo 直链失效,匿名会话另拿一套直链常可绕过。"""
+        s = str(exc)
+        return "HTTP Error 403" in s or "403: Forbidden" in s
+
+    @classmethod
+    def _should_retry_anon(cls, exc: Exception) -> bool:
+        """登录态失败可用匿名会话重试的两类症状:SABR 封锁(无直链)或 403(直链被拒)。"""
+        return cls._is_sabr_lockout(exc) or cls._is_forbidden(exc)
+
     def _has_cookies(self) -> bool:
         cfg = self._cfg
         return bool(cfg.cookie_text or cfg.cookie_file or cfg.cookies_from_browser)
@@ -347,8 +359,8 @@ class YouTubeIngest:
                 with yt_dlp.YoutubeDL(opts) as ydl:  # type: ignore[arg-type]
                     info = ydl.extract_info(url, download=False)
         except Exception as exc:
-            if self._is_sabr_lockout(exc) and self._has_cookies():
-                logger.warning("登录态被 SABR-only 实验封锁(格式全无直链),回退匿名会话重试 url=%s",
+            if self._should_retry_anon(exc) and self._has_cookies():
+                logger.warning("登录态提取失败(SABR 封锁或直链 403),回退匿名会话重试 url=%s",
                                url, layer=_LAYER, component=self._component)
                 opts = {**self._base_opts(no_cookies=True), "skip_download": True}
                 with yt_dlp.YoutubeDL(opts) as ydl:  # type: ignore[arg-type]
@@ -404,11 +416,11 @@ class YouTubeIngest:
             with self._cookie_session() as ck:
                 _dl(self._base_opts(cookie_override=ck))
         except Exception as exc:
-            if self._is_sabr_lockout(exc) and self._has_cookies():
-                # 登录态被 SABR-only 实验封锁 → 匿名会话重下(实测匿名反而全格式含 4K)。
-                # info_dict 来自登录态提取,其格式无直链,匿名重试须重新提取 → 置 None。
-                logger.warning("登录态被 SABR-only 实验封锁,匿名会话重下 url=%s",
-                               url, layer=_LAYER, component=self._component)
+            if self._should_retry_anon(exc) and self._has_cookies():
+                # 登录态被 SABR 封锁 或 直链拉流 403 → 匿名会话重下(实测匿名反而全格式含 4K)。
+                # info_dict 来自登录态提取,其格式可能无直链/已失效,匿名重试须重新提取 → 置 None。
+                logger.warning("登录态下载失败(SABR 封锁或直链 403),匿名会话重下 url=%s err=%s",
+                               url, exc, layer=_LAYER, component=self._component)
                 info_dict = None
                 _dl(self._base_opts(no_cookies=True))
             else:
