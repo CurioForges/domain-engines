@@ -213,7 +213,8 @@ class YouTubeIngest:
             "format_sort": ["lang"],
         }
         # cookie 取值优先级:cookie_text(物化的临时文件)> cookie_file > 浏览器直取;
-        # no_cookies=匿名会话(SABR-only 账号实验回退:登录态全 client 无直链,匿名反而全格式)
+        # no_cookies=匿名会话——**主路径**(带 POT,不背账号绑定的 SABR/403 风控);
+        # 登录态是兜底(cookie 路径),只在匿名失败=年龄限制/需登录时才走
         if no_cookies:
             pass
         elif cookie_override:
@@ -326,23 +327,6 @@ class YouTubeIngest:
 
     # ---- 三件套 -----------------------------------------------------------
 
-    @staticmethod
-    def _is_sabr_lockout(exc: Exception) -> bool:
-        """登录态被 SABR-only 实验封锁的症状:全部格式无直链 → 格式选择器空手而归。"""
-        return "Requested format is not available" in str(exc)
-
-    @staticmethod
-    def _is_forbidden(exc: Exception) -> bool:
-        """媒体直链被 CDN 拒(HTTP 403 Forbidden):格式已解析、拉流阶段才被拒(故非 SABR)。
-        登录态/POT 绑定的 googlevideo 直链失效,匿名会话另拿一套直链常可绕过。"""
-        s = str(exc)
-        return "HTTP Error 403" in s or "403: Forbidden" in s
-
-    @classmethod
-    def _should_retry_anon(cls, exc: Exception) -> bool:
-        """登录态失败可用匿名会话重试的两类症状:SABR 封锁(无直链)或 403(直链被拒)。"""
-        return cls._is_sabr_lockout(exc) or cls._is_forbidden(exc)
-
     def _has_cookies(self) -> bool:
         cfg = self._cfg
         return bool(cfg.cookie_text or cfg.cookie_file or cfg.cookies_from_browser)
@@ -350,21 +334,21 @@ class YouTubeIngest:
     def fetch_metadata(self, url: str) -> YouTubeVideoMetadata:
         """仅拉元数据,不下载音视频。返回常用字段见 :class:`YouTubeVideoMetadata`(详尽键见 ``raw``)。
 
-        登录态撞 SABR-only 实验(格式全无直链)时自动回退匿名会话重试——实测(2026-07-17):
-        账号被圈进实验后带 cookie 全 client 0 可下格式,匿名反而全格式(含 4K)。"""
+        匿名会话(带 POT)优先——账号绑定的 SABR/403 风控不落到匿名,实测(2026-07-17)
+        匿名+默认 client 反而全格式含 4K;仅当匿名失败(年龄限制/需登录)才回退 cookie。"""
         logger.debug("yt-dlp extract_info url=%s", url, layer=_LAYER, component=self._component)
         try:
-            with self._cookie_session() as ck:
-                opts = {**self._base_opts(cookie_override=ck), "skip_download": True}
-                with yt_dlp.YoutubeDL(opts) as ydl:  # type: ignore[arg-type]
-                    info = ydl.extract_info(url, download=False)
+            opts = {**self._base_opts(no_cookies=True), "skip_download": True}
+            with yt_dlp.YoutubeDL(opts) as ydl:  # type: ignore[arg-type]
+                info = ydl.extract_info(url, download=False)
         except Exception as exc:
-            if self._should_retry_anon(exc) and self._has_cookies():
-                logger.warning("登录态提取失败(SABR 封锁或直链 403),回退匿名会话重试 url=%s",
-                               url, layer=_LAYER, component=self._component)
-                opts = {**self._base_opts(no_cookies=True), "skip_download": True}
-                with yt_dlp.YoutubeDL(opts) as ydl:  # type: ignore[arg-type]
-                    info = ydl.extract_info(url, download=False)
+            if self._has_cookies():
+                logger.warning("匿名会话提取失败,回退登录态 cookie 重试 url=%s err=%s",
+                               url, exc, layer=_LAYER, component=self._component)
+                with self._cookie_session() as ck:
+                    opts = {**self._base_opts(cookie_override=ck), "skip_download": True}
+                    with yt_dlp.YoutubeDL(opts) as ydl:  # type: ignore[arg-type]
+                        info = ydl.extract_info(url, download=False)
             else:
                 _log_ytdlp_cookie_troubleshoot(exc)
                 _log_ytdlp_format_troubleshoot(exc)
@@ -413,16 +397,16 @@ class YouTubeIngest:
                     ydl.download([url])
 
         try:
-            with self._cookie_session() as ck:
-                _dl(self._base_opts(cookie_override=ck))
+            _dl(self._base_opts(no_cookies=True))          # 匿名优先:带 POT 的稳定路径,不背账号风控
         except Exception as exc:
-            if self._should_retry_anon(exc) and self._has_cookies():
-                # 登录态被 SABR 封锁 或 直链拉流 403 → 匿名会话重下(实测匿名反而全格式含 4K)。
-                # info_dict 来自登录态提取,其格式可能无直链/已失效,匿名重试须重新提取 → 置 None。
-                logger.warning("登录态下载失败(SABR 封锁或直链 403),匿名会话重下 url=%s err=%s",
+            if self._has_cookies():
+                # 匿名失败(多为年龄限制/需登录/私有)→ 登录态 cookie 兜底重下。
+                # 匿名 info_dict 的格式无法复用于登录态提取 → 置 None 重新提取。
+                logger.warning("匿名会话下载失败,回退登录态 cookie 重下 url=%s err=%s",
                                url, exc, layer=_LAYER, component=self._component)
                 info_dict = None
-                _dl(self._base_opts(no_cookies=True))
+                with self._cookie_session() as ck:
+                    _dl(self._base_opts(cookie_override=ck))
             else:
                 _log_ytdlp_cookie_troubleshoot(exc)
                 _log_ytdlp_format_troubleshoot(exc)
