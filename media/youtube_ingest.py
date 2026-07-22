@@ -33,6 +33,10 @@ _LAYER = "ENGINES"
 
 # 进度回调:frac ∈ [0,1] + 人读消息。与 news_collect 同型,由调用方转任务进度→前端。
 ProgressCb = Callable[[float, str], None]
+# 按需 cookie 刷新器(域注入):接 video_url,返回新鲜 Netscape cookie 文本。仅在下载走到
+# 登录兜底级时才被引擎调用——引擎只依赖这个 Callable,不 import 任何域,保持纯净可移植
+# (与 ProgressCb 同模式:cookie 的实际获取归 platform_adapters 域,引擎只认回调)。
+CookieRefresher = Callable[[str], str]
 
 
 @dataclass(frozen=True)
@@ -47,12 +51,36 @@ class IngestConfig:
     cookie_text: str | None = None                 # Netscape cookies 文本本体(库为真相源;引擎每次调用落瞬态临时文件喂 yt-dlp、用完即删)
     cookie_file: str | None = None                 # 或指向已有 cookies.txt 路径(裸用/兜底);cookie_text 优先
     cookies_from_browser: tuple[str, ...] | None = None  # 或直取浏览器(如 ("firefox",));三者按 text>file>browser 取
-    format_spec: str | None = None                 # yt-dlp 画质表达式;空=bestvideo*+bestaudio/best
     merge_format: str | None = None                # 合流封装;空=mp4
     extractor_args: dict[str, Any] | None = None   # yt-dlp 提取器高级参数
     js_runtime_node: str | None = None             # node 可执行路径(YouTube 有时需 JS 运行时)
     remote_components: tuple[str, ...] | None = None
     pot_base_url: str | None = None                # bgutil POT 供给器 base_url;非空则注入 extractor_args
+    cookie_refresher: "CookieRefresher | None" = None  # 域注入:登录兜底级按需刷 cookie(不做即 None)
+
+
+# ── 采集目标:画质区间 **1080–1440p**(1080 是下限最低可用,1440 是上限不取 4K),
+#    区间内尽可能高。画质逻辑写死、不做配置——尽最大可能拿到 1080–1440p。──
+_MERGE_FORMAT = "mp4"
+_FMT_TARGET = "bestvideo[height>=1080][height<=1440]+bestaudio/best[height>=1080][height<=1440]"  # 达标:1080–1440 中最高
+_FMT_BEST_EFFORT = "bestvideo[height<=1440]+bestaudio/best[height<=1440]/best"                    # 降级:无区间格式时取 ≤1440 最高(实在没有再绝对最高)
+
+# 下载/提取策略阶梯:每级 =(匿名?, player_client)。按"可用性 × 成本"排序,命中即止;
+# cookie 级(匿名?=False)在无 cookie 时自动跳过。
+#
+# player_client 是"减法"——钉了就只从这几个 client 取数据。所以升级=**广撒网**(列更多
+# client 撑大格式池),绝不"钉一小撮"把默认那套(含实测下成 1080p 的 android_vr)反而缩窄。
+# None=yt-dlp 版本策展的默认集(当前匿名 = android_vr+web_safari,免 POT、已验证直出 1080p)。
+_STRATEGIES: tuple[tuple[bool, tuple[str, ...] | None], ...] = (
+    (True,  None),                                              # 匿名·默认(最快,已验证 1080p)
+    (True,  ("android_vr", "web_safari", "tv", "ios", "mweb")), # 匿名·广撒网(比默认更宽,多凑直链)
+    (False, None),                                              # 登录·默认(解锁年龄限制/需登录内容)
+)
+
+
+def _strat_name(no_cookies: bool, pc: tuple[str, ...] | None) -> str:
+    """策略的人读名(日志用),如「匿名·默认」「登录·web+tv+web_safari」。"""
+    return f"{'匿名' if no_cookies else '登录'}·{'默认' if not pc else '+'.join(pc)}"
 
 
 class _YtDlpLogger:
@@ -93,9 +121,9 @@ def _log_ytdlp_format_troubleshoot(exc: BaseException) -> None:
     if "requested format is not available" not in str(exc).lower():
         return
     logger.warning(
-        "yt-dlp 报告「没有可用格式」:请检查 Cookie / JS 运行时(EJS) / PO Token;"
-        "见 https://github.com/yt-dlp/yt-dlp/wiki/EJS 与 PO-Token-Guide;"
-        "可显式设置 format_spec、extractor_args 调优。",
+        "yt-dlp 报告「没有可用格式」(可能源本身无 1080p,或策略阶梯全被拒):"
+        "请检查 Cookie / JS 运行时(EJS) / PO Token;"
+        "见 https://github.com/yt-dlp/yt-dlp/wiki/EJS 与 PO-Token-Guide。",
         layer=_LAYER, component=_COMPONENT)
 
 
@@ -163,9 +191,9 @@ class YouTubeIngest:
     """视频采集三件套:``fetch_metadata`` / ``download``(视频) / ``download_cover``(封面),
     以及一次拿齐的 ``ingest``。
 
-    默认注入高质量下载策略 ``bestvideo*+bestaudio/best`` 并优先合并为 ``mp4``;仅在显式
-    配置 ``format_spec`` / ``merge_format`` 时覆盖。始终 ``quiet`` / ``no_warnings`` 防刷屏
-    (不改格式与合并策略)。全部运行时配置(cookie/画质/pot 等)收敛进一个
+    画质:1080p 是**下限**、目标=1080–1440p 中尽可能高(不做配置)。下载走两遍策略阶梯,
+    尽最大可能拿到 1080–1440p,拿不到才降级取绝对最高可用;合并为 ``mp4``。始终 ``quiet`` / ``no_warnings`` 防刷屏。
+    其余运行时配置(cookie/pot/node 等)收敛进一个
     :class:`IngestConfig` 由调用方(platform_adapters 域)解析后传入——引擎不读库、不碰
     存储枢纽、不 import 任何域,始终可裸取移植(层纪律 + 可移植性的充要条件)。
     """
@@ -178,17 +206,18 @@ class YouTubeIngest:
     # ---- yt-dlp 选项与进度 -------------------------------------------------
 
     @contextlib.contextmanager
-    def _cookie_session(self):
-        """把 cookie_text 落进 0600 临时文件供 yt-dlp,用完即删——磁盘无常驻 cookie 文件。
+    def _cookie_session(self, text: str | None = None):
+        """把 cookie 文本落进 0600 临时文件供 yt-dlp,用完即删——磁盘无常驻 cookie 文件。
 
-        yield 一个 cookiefile 路径(cookie_text 存在时的临时文件;否则 None,由 _base_opts
-        回退到 cookie_file/browser)。cookie 本体真相源在库,这里只是喂 CLI 的瞬态物化。"""
-        if not self._cfg.cookie_text:
+        text 显式给定(登录级按需刷来的新鲜 cookie)则用它,否则回退实例的 cookie_text;
+        都没有则 yield None(由 _base_opts 回退到 cookie_file/browser)。本体真相源在库。"""
+        text = text or self._cfg.cookie_text
+        if not text:
             yield None
             return
         fd, path = tempfile.mkstemp(prefix="ytck_", suffix=".txt")
         try:
-            os.write(fd, self._cfg.cookie_text.encode("utf-8"))
+            os.write(fd, text.encode("utf-8"))
             os.close(fd)
             os.chmod(path, 0o600)
             yield path
@@ -197,7 +226,8 @@ class YouTubeIngest:
                 os.unlink(path)
 
     def _base_opts(self, cookie_override: str | None = None, *,
-                   no_cookies: bool = False) -> dict[str, Any]:
+                   no_cookies: bool = False,
+                   player_client: tuple[str, ...] | None = None) -> dict[str, Any]:
         cfg = self._cfg
         opts: dict[str, Any] = {
             "quiet": True,
@@ -213,8 +243,7 @@ class YouTubeIngest:
             "format_sort": ["lang"],
         }
         # cookie 取值优先级:cookie_text(物化的临时文件)> cookie_file > 浏览器直取;
-        # no_cookies=匿名会话——**主路径**(带 POT,不背账号绑定的 SABR/403 风控);
-        # 登录态是兜底(cookie 路径),只在匿名失败=年龄限制/需登录时才走
+        # no_cookies=匿名会话(策略阶梯主路径,不带账号态);cookie 会话是阶梯的兜底级
         if no_cookies:
             pass
         elif cookie_override:
@@ -225,13 +254,10 @@ class YouTubeIngest:
             opts["cookiesfrombrowser"] = tuple(cfg.cookies_from_browser)
         # bgutil POT 供给器:base_url 折进 extractor_args(yt-dlp 机制,归引擎侧翻译)
         extractor_args = dict(cfg.extractor_args or {})
-        # player_client 钉子只用于**登录态**:多路并列(web 保底不 403 + tv/web_safari 补
-        # 高画质)是为登录会话的 SABR/403 行为调的(三组对照坐实)。**匿名会话不钉**——
-        # 让 yt-dlp 用它随版本策展的默认组合(实测 2026-07-17:匿名+默认=全格式含 4K,
-        # 匿名+钉子反而报 DRM)。调用方可经 extractor_args 覆盖。
-        if not no_cookies:
-            extractor_args.setdefault("youtube", {}).setdefault(
-                "player_client", ["web", "tv", "web_safari"])
+        # player_client 由策略阶梯显式给定(None=yt-dlp 默认组合,不钉)。钉哪组是"最大化
+        # 下载可用性"的旋钮之一:web 保底不 403 + tv/web_safari 补高画质,匿名默认组合免 POT。
+        if player_client:
+            extractor_args.setdefault("youtube", {})["player_client"] = list(player_client)
         if cfg.pot_base_url:
             extractor_args.setdefault("youtubepot-bgutilhttp", {})["base_url"] = [cfg.pot_base_url]
         if extractor_args:
@@ -259,12 +285,11 @@ class YouTubeIngest:
         return f"{YouTubeIngest._fmt_bytes(int(v))}/s"
 
     def _make_progress_hook(self, progress: ProgressCb | None,
-                            progress_state: dict[str, Any]) -> Any:
-        """yt-dlp progress_hooks → 可选 progress(frac, msg) 回调。
+                            progress_state: dict[str, Any], key: str) -> Any:
+        """yt-dlp progress_hooks → ①`logger.progress` 临时进度行(SSE 实时、不落库,前端按
+        key 原地刷)②可选 `progress(frac, msg)` 回调(给调用方接任务进度条)。
 
-        每 0.5s 至多上抛一次(防回调风暴);无回调则纯静默(不往总线刷屏,进度显示是
-        调用方/前端的事)。同时把 info_dict 与产出文件名回填 progress_state 供下载后取用。
-        """
+        每 0.5s 至多上抛一次(防刷屏)。同时把 info_dict 与产出文件名回填 progress_state。"""
         last = {"ts": 0.0}
 
         def _hook(d: dict[str, Any]) -> None:
@@ -277,16 +302,17 @@ class YouTubeIngest:
                 if now - last["ts"] < 0.5:
                     return
                 last["ts"] = now
-                if progress is None:
-                    return
                 downloaded = int(d.get("downloaded_bytes") or 0)
                 total = int(d.get("total_bytes") or d.get("total_bytes_estimate") or 0)
                 frac = (downloaded / total) if total > 0 else 0.0
                 total_disp = self._fmt_bytes(total) if total > 0 else "?"
                 msg = (f"下载中 {frac * 100:5.1f}% {self._fmt_bytes(downloaded)}/{total_disp} "
                        f"速度 {self._fmt_speed(d.get('speed'))}")
-                with contextlib.suppress(Exception):
-                    progress(min(frac, 0.999), msg)
+                logger.progress(msg, layer=_LAYER, component=self._component,
+                                key=key, frac=min(frac, 0.999))
+                if progress is not None:
+                    with contextlib.suppress(Exception):
+                        progress(min(frac, 0.999), msg)
             elif status == "finished":
                 progress_state["finished_filename"] = str(d.get("filename") or "")
 
@@ -328,96 +354,131 @@ class YouTubeIngest:
     # ---- 三件套 -----------------------------------------------------------
 
     def _has_cookies(self) -> bool:
+        # 登录兜底级可用的条件:静态 cookie 三选一,或域注入了按需刷新器(用时才刷)
         cfg = self._cfg
-        return bool(cfg.cookie_text or cfg.cookie_file or cfg.cookies_from_browser)
+        return bool(cfg.cookie_text or cfg.cookie_file or cfg.cookies_from_browser
+                    or cfg.cookie_refresher)
+
+    def _iter_strategies(self):
+        """产出适用的策略 (匿名?, player_client);无 cookie 能力时自动跳过登录级。"""
+        for no_cookies, pc in _STRATEGIES:
+            if not no_cookies and not self._has_cookies():
+                continue
+            yield no_cookies, pc
+
+    def _run_session(self, no_cookies, player_client, extra, run, url):
+        """在指定会话/参数下执行 run(opts);cookie 级临时物化 cookie 喂 yt-dlp、用完即删。
+
+        登录兜底级(no_cookies=False)才是**按需刷 cookie** 的唯一时机:域注入了刷新器就
+        此刻拿 url 刷一次(尽力,失败回退库中已有);匿名两级绝不碰 cookie/刷新。"""
+        if no_cookies:
+            return run({**self._base_opts(no_cookies=True, player_client=player_client), **extra})
+        fresh: str | None = None
+        if self._cfg.cookie_refresher is not None:
+            logger.info("走登录兜底级 → 按需刷新 cookie url=%s", url,
+                        layer=_LAYER, component=self._component)
+            try:
+                fresh = self._cfg.cookie_refresher(url) or None
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("按需刷新 cookie 失败,沿用库中已有 err=%s", exc,
+                               layer=_LAYER, component=self._component)
+        with self._cookie_session(fresh) as ck:
+            return run({**self._base_opts(cookie_override=ck, player_client=player_client), **extra})
 
     def fetch_metadata(self, url: str) -> YouTubeVideoMetadata:
         """仅拉元数据,不下载音视频。返回常用字段见 :class:`YouTubeVideoMetadata`(详尽键见 ``raw``)。
 
-        匿名会话(带 POT)优先——账号绑定的 SABR/403 风控不落到匿名,实测(2026-07-17)
-        匿名+默认 client 反而全格式含 4K;仅当匿名失败(年龄限制/需登录)才回退 cookie。"""
+        走与下载同一套策略阶梯(匿名默认 → 匿名广撒网 → 登录默认),逐级试到提取成功。"""
         logger.debug("yt-dlp extract_info url=%s", url, layer=_LAYER, component=self._component)
-        try:
-            opts = {**self._base_opts(no_cookies=True), "skip_download": True}
+
+        def _extract(opts: dict[str, Any]) -> Any:
             with yt_dlp.YoutubeDL(opts) as ydl:  # type: ignore[arg-type]
-                info = ydl.extract_info(url, download=False)
-        except Exception as exc:
-            if self._has_cookies():
-                logger.warning("匿名会话提取失败,回退登录态 cookie 重试 url=%s err=%s",
-                               url, exc, layer=_LAYER, component=self._component)
-                with self._cookie_session() as ck:
-                    opts = {**self._base_opts(cookie_override=ck), "skip_download": True}
-                    with yt_dlp.YoutubeDL(opts) as ydl:  # type: ignore[arg-type]
-                        info = ydl.extract_info(url, download=False)
-            else:
-                _log_ytdlp_cookie_troubleshoot(exc)
-                _log_ytdlp_format_troubleshoot(exc)
-                raise
-        if not isinstance(info, dict):
-            raise RuntimeError("yt-dlp returned non-dict info")
-        return YouTubeVideoMetadata.from_ytdlp(info)
+                return ydl.extract_info(url, download=False)
+
+        last_exc: Exception | None = None
+        for no_cookies, pc in self._iter_strategies():
+            try:
+                info = self._run_session(no_cookies, pc, {"skip_download": True}, _extract, url)
+                if isinstance(info, dict):
+                    return YouTubeVideoMetadata.from_ytdlp(info)
+                last_exc = RuntimeError("yt-dlp returned non-dict info")
+            except Exception as exc:
+                last_exc = exc
+                logger.info("提取策略未命中 [%s] err=%s", _strat_name(no_cookies, pc), exc,
+                            layer=_LAYER, component=self._component)
+        if last_exc is not None:
+            _log_ytdlp_cookie_troubleshoot(last_exc)
+            _log_ytdlp_format_troubleshoot(last_exc)
+            raise last_exc
+        raise RuntimeError("yt-dlp 提取失败:无可用策略")
 
     def download(
         self,
         url: str,
         output_path: Path,
         *,
-        format_spec: str | None = None,
         merge_format: str | None = None,
-        info_dict: dict[str, Any] | None = None,
         progress: ProgressCb | None = None,
     ) -> Path:
         """下载视频到指定路径(含扩展名,如 ``out/video.mp4``)。
 
-        format_spec/merge_format 非空则覆盖实例值;均空则用内置默认(bestvideo*+bestaudio,mp4)。
-        info_dict 由 ``fetch_metadata().raw`` 提供时跳过 yt-dlp 内部 extract_info,
-        避免重复解析 m3u8/DASH 的超时延迟。分钟级操作,打 start/finish 配对行。
+        目标:1080–1440p 中尽可能高(1080p 是下限,不是必须相等)。两遍策略阶梯——第一遍
+        逐级要 1080–1440p 的最高档(命中即止),全灭再放宽一遍取绝对最高可用(降级,标记低于下限)。
+        分钟级操作,打 start/finish 配对行。
         """
-        fs = (format_spec if format_spec is not None else self._cfg.format_spec) or "bestvideo*+bestaudio/best"
-        mf = (merge_format if merge_format is not None else self._cfg.merge_format) or "mp4"
+        mf = (merge_format if merge_format is not None else self._cfg.merge_format) or _MERGE_FORMAT
         out = Path(output_path)
         out.parent.mkdir(parents=True, exist_ok=True)
         stem_pattern = str(out.with_suffix(""))
         progress_state: dict[str, Any] = {}
+        prog_key = out.name           # 临时进度行的稳定 key(前端按它原地刷新);= video_id.mp4
         t0 = time.time()
-        logger.info("yt-dlp 开始下载 %s format=%s", out.name, fs,
+        logger.info("yt-dlp 开始下载 %s 目标=1080–1440p", out.name,
                     layer=_LAYER, component=self._component, phase="start")
-        def _dl(base: dict[str, Any]) -> None:
-            opts: dict[str, Any] = {
-                **base,
-                "outtmpl": {"default": stem_pattern + ".%(ext)s"},
-                "format": fs,
-                "merge_output_format": mf,
-                "progress_hooks": [self._make_progress_hook(progress, progress_state)],
-            }
-            with yt_dlp.YoutubeDL(opts) as ydl:  # type: ignore[arg-type]
-                if info_dict is not None:
-                    ydl.process_ie_result(dict(info_dict), download=True)
-                else:
-                    ydl.download([url])
 
+        def _dl_for(fs: str):
+            def _run(opts: dict[str, Any]) -> None:
+                opts = {**opts, "outtmpl": {"default": stem_pattern + ".%(ext)s"},
+                        "format": fs, "merge_output_format": mf,
+                        "progress_hooks": [
+                            self._make_progress_hook(progress, progress_state, prog_key)]}
+                with yt_dlp.YoutubeDL(opts) as ydl:  # type: ignore[arg-type]
+                    ydl.download([url])
+            return _run
+
+        last_exc: Exception | None = None
         try:
-            _dl(self._base_opts(no_cookies=True))          # 匿名优先:带 POT 的稳定路径,不背账号风控
-        except Exception as exc:
-            if self._has_cookies():
-                # 匿名失败(多为年龄限制/需登录/私有)→ 登录态 cookie 兜底重下。
-                # 匿名 info_dict 的格式无法复用于登录态提取 → 置 None 重新提取。
-                logger.warning("匿名会话下载失败,回退登录态 cookie 重下 url=%s err=%s",
-                               url, exc, layer=_LAYER, component=self._component)
-                info_dict = None
-                with self._cookie_session() as ck:
-                    _dl(self._base_opts(cookie_override=ck))
-            else:
-                _log_ytdlp_cookie_troubleshoot(exc)
-                _log_ytdlp_format_troubleshoot(exc)
-                raise
-        resolved = self._resolve_output(out)
-        quality = self._probe_media_quality(resolved)
-        size_disp = self._fmt_bytes(resolved.stat().st_size) if resolved.exists() else "?"
-        logger.info("yt-dlp 下载完成 file=%s size=%s quality=%s 耗时=%.1fs",
-                    resolved.name, size_disp, quality, time.time() - t0,
-                    layer=_LAYER, component=self._component, phase="finish")
-        return resolved
+            # 第一遍逐策略要 1080–1440p 最高档;全灭再第二遍放宽降级取绝对最高可用(有总比没有)
+            for fs, strict in ((_FMT_TARGET, True), (_FMT_BEST_EFFORT, False)):
+                for no_cookies, pc in self._iter_strategies():
+                    try:
+                        self._run_session(no_cookies, pc, {}, _dl_for(fs), url)
+                    except Exception as exc:
+                        last_exc = exc
+                        logger.info("下载策略未命中 [%s%s] err=%s", _strat_name(no_cookies, pc),
+                                    "" if strict else "·降级", exc,
+                                    layer=_LAYER, component=self._component)
+                        continue
+                    resolved = self._resolve_output(out)
+                    quality = self._probe_media_quality(resolved)
+                    size_disp = self._fmt_bytes(resolved.stat().st_size) if resolved.exists() else "?"
+                    if not strict:
+                        logger.warning("未取到 1080–1440p,降级取绝对最高可用 file=%s quality=%s",
+                                       resolved.name, quality,
+                                       layer=_LAYER, component=self._component)
+                    logger.info("yt-dlp 下载完成 file=%s size=%s quality=%s 策略=%s 耗时=%.1fs",
+                                resolved.name, size_disp, quality, _strat_name(no_cookies, pc),
+                                time.time() - t0,
+                                layer=_LAYER, component=self._component, phase="finish")
+                    return resolved
+            if last_exc is not None:
+                _log_ytdlp_cookie_troubleshoot(last_exc)
+                _log_ytdlp_format_troubleshoot(last_exc)
+                raise last_exc
+            raise RuntimeError("yt-dlp 下载失败:无可用策略")
+        finally:
+            # 无论成败,清掉前端那条 live 进度行(黑匣子只留 start/finish 两条持久行)
+            logger.progress("", layer=_LAYER, component=self._component, key=prog_key, done=True)
 
     @staticmethod
     def _resolve_output(out: Path) -> Path:
@@ -479,13 +540,11 @@ class YouTubeIngest:
         *,
         video_stem: str | None = None,
         cover_stem: str = "cover",
-        format_spec: str | None = None,
         merge_format: str | None = None,
         progress: ProgressCb | None = None,
     ) -> tuple[YouTubeVideoMetadata, Path, Path | None]:
-        """一体化采集:取元数据 → 下视频 → 下封面,一次拿齐三件套。
+        """一体化采集:取元数据 → 下视频(目标 1080p)→ 下封面,一次拿齐三件套。
 
-        复用 ``fetch_metadata`` 的 info_dict 传给 ``download``,避免 yt-dlp 重复 extract_info。
         封面失败不致命(``cover_path=None``,调用方可截帧兜底)。
         Returns: ``(meta, video_path, cover_path | None)``。
         """
@@ -493,9 +552,7 @@ class YouTubeIngest:
         meta = self.fetch_metadata(url)
         stem = video_stem or meta.video_id or "video"
         video_path = self.download(
-            url, out_dir / f"{stem}.mp4",
-            format_spec=format_spec, merge_format=merge_format,
-            info_dict=meta.raw, progress=progress)
+            url, out_dir / f"{stem}.mp4", merge_format=merge_format, progress=progress)
         cover_path = (self.download_cover(meta.thumbnail_url, out_dir / f"{cover_stem}.jpg")
                       if meta.thumbnail_url else None)
         return meta, video_path, cover_path
