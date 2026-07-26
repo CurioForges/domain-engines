@@ -29,6 +29,13 @@ class TranslationEngine(LLMBaseEngine):
     _MAX_SCRIPT_RETRY = 3
     _MAX_OMISSION_RETRY = 2
     _MIN_SPLIT_CHARS = 60  # 低于此长度不做拆分翻译
+    # 时长感知翻译:超短源句(口播时长短)若译文过长,配音塞不进画面——视频最多慢放到
+    # BGM_MAX_RATIO=2× + TTS 最多压 _TTS_MAX_RATIO=1.2×,合计 ~2.4× 上限。给 CJK 目标的
+    # 短句注入字数预算,提示精简,避免"源 0.88s / 译文 3.48s"这类塞不下的错位。
+    _CJK_CPS: float = 4.5          # CJK 配音口播速率(字/秒,实测 IndexTTS ~4.5-5)
+    _FIT_STRETCH: float = 2.0      # 目标"配音时长/源时长"上限(留 margin,物理上限 ~2.4)
+    _SHORT_LINE_SEC: float = 3.0   # 仅对 ≤ 此源时长的短句施加预算(长句自然译文本就塞得下)
+    _MIN_CHARS: int = 6            # 预算下限,别把句子逼到无法达意
     # 译文尾部带有省略号（模型未翻译完即截断）时触发重试
     _OMISSION_SUFFIX_RE = regex.compile(r"(?:\.{2,}|\u2026+)\s*$")
     _LANG_TO_SCRIPTS: dict[str, tuple[str, ...]] = {
@@ -72,6 +79,10 @@ class TranslationEngine(LLMBaseEngine):
             "• A <speaker>ID</speaker> tag may precede the source: it marks WHO is speaking, "
               "to keep dialogue consistent (tone, turn-taking across lines). "
               "Use it only as context — NEVER output the speaker ID or tag. Translate ONLY the <source> content.",
+            "• A <max_chars>N</max_chars> tag may precede the source: this line is very SHORT in the "
+              "original speech, so the dub must stay in sync with the picture. Keep the translation within "
+              "about N characters — be terse, drop filler/politeness padding, use the shortest natural "
+              "phrasing — but NEVER omit the core meaning. Output the tag itself is forbidden.",
             "• Complete coverage: no omissions, no ellipsis unless in source.",
             "• Preserve tone, humor, style, irony — translate jokes as-is.",
             "• Preserve factual content exactly.",
@@ -315,19 +326,28 @@ class TranslationEngine(LLMBaseEngine):
         sep = "" if self._is_cjk_target(self._target_language) else " "
         return (result1.strip() + sep + result2.strip()).strip()
 
-    def _build_user_message(self, text: str, speaker: str = "") -> str:
-        """构造包含当前句相关术语的 user 消息体，可选说话人标注。
+    def _char_budget(self, src_dur: float | None) -> int | None:
+        """CJK 短句的译文字数预算:源口播时长 × 速率 × 可拉伸倍数。非 CJK/长句返回 None。"""
+        if not src_dur or src_dur <= 0 or src_dur > self._SHORT_LINE_SEC:
+            return None
+        if not self._is_cjk_target(self._target_language):
+            return None
+        return max(self._MIN_CHARS, round(src_dur * self._CJK_CPS * self._FIT_STRETCH))
 
-        说话人标注以 <speaker> 标签置于 <source> 之外，仅作对话上下文，
-        模型不应将其当作待译正文。
+    def _build_user_message(self, text: str, speaker: str = "", max_chars: int | None = None) -> str:
+        """构造包含当前句相关术语的 user 消息体，可选说话人标注 + 字数预算。
+
+        说话人标注以 <speaker>、字数预算以 <max_chars> 标签置于 <source> 之外，
+        仅作上下文/约束，模型不应将其当作待译正文。
         """
         text_lower = text.lower()
         relevant = {k: v for k, v in self._glossary.items() if k.lower() in text_lower}
         spk_block = f"<speaker>{speaker}</speaker>\n" if speaker else ""
+        cap_block = f"<max_chars>{max_chars}</max_chars>\n" if max_chars else ""
         if relevant:
             terms_lines = "\n".join(f"{k} :: {v}" for k, v in relevant.items())
-            return f"<terms>\n{terms_lines}\n</terms>\n{spk_block}<source>\n{text}\n</source>"
-        return f"{spk_block}<source>\n{text}\n</source>"
+            return f"<terms>\n{terms_lines}\n</terms>\n{spk_block}{cap_block}<source>\n{text}\n</source>"
+        return f"{spk_block}{cap_block}<source>\n{text}\n</source>"
 
     def _build_history_messages(self) -> list[dict[str, str]]:
         """把最近上下文拼为带说话人标注的 few-shot 对话消息。"""
@@ -345,20 +365,23 @@ class TranslationEngine(LLMBaseEngine):
         self,
         text: str,
         speaker: str = "",
+        src_dur: float | None = None,
     ) -> str:
         """执行翻译推理，自动注入带说话人标注的历史上下文。
 
         Args:
             text:    原始文本
             speaker: 说话人标签（如 SPEAKER_00），为空时不标注
+            src_dur: 源句口播时长(秒)；CJK 短句据此算字数预算,提示精简以合口型
 
         Returns:
             译文文本
         """
+        max_chars = self._char_budget(src_dur)
         local_messages = [
             {"role": "system", "content": self._system_prompt},
             *self._build_history_messages(),
-            {"role": "user", "content": self._build_user_message(text, speaker)},
+            {"role": "user", "content": self._build_user_message(text, speaker, max_chars)},
         ]
 
         local_result = super()._infer_impl(local_messages)
@@ -386,7 +409,7 @@ class TranslationEngine(LLMBaseEngine):
             omission_messages = [
                 {"role": "system", "content": retry_system},
                 *self._build_history_messages(),
-                {"role": "user", "content": self._build_user_message(text)},
+                {"role": "user", "content": self._build_user_message(text, speaker, max_chars)},
             ]
             local_result = super()._infer_impl(omission_messages)
             assert isinstance(local_result, str)
