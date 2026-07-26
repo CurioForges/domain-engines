@@ -19,7 +19,10 @@ class WhisperEngine(BaseModel):
     """openai-whisper 全文件单次推理 ASR 引擎。"""
     HEAVY_INFERENCE = True   # 载权重上 GPU:仅管线上下文可用(base 闸 + 纪律测试对拍)
 
-    _MODEL_NAME = "large-v3-turbo"
+    # large-v3(非 turbo):turbo 为速度牺牲鲁棒性,易把难段(口音/语速/背景音)判为 no_speech
+    # 跳过、或吐幻觉——实录一条 15min 视频丢了 653-684s 一整段(job f44f8326)。full 版更稳,
+    # ASR 在整条管线里占比极小(~1/60),慢一两倍可接受。
+    _MODEL_NAME = "large-v3"
 
     def __init__(self, device_id: Optional[int] = None) -> None:
         super().__init__()
@@ -69,6 +72,11 @@ class WhisperEngine(BaseModel):
             language=language or None,
             word_timestamps=True,
             verbose=False,
+            # 抗幻觉/防漏转:condition_on_previous_text=False 切断"前段坏文本→后段跟着崩"的
+            # 幻觉传播(实录 681-684s 吐 'theалистoc IC2D' 乱码);temperature 元组=失败回退
+            # (compression/logprob 超阈自动升温重试,而非直接放弃整段)。
+            condition_on_previous_text=False,
+            temperature=(0.0, 0.2, 0.4, 0.6, 0.8, 1.0),
         )
 
         segments: list[dict] = []
