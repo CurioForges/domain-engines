@@ -124,6 +124,25 @@ class CoverEngine(BaseModel):
                            layer="ENGINES", component="CoverEngine")
             return default
 
+    # ── ②' Kontext 抹字得干净底(供 FireRed 只排版、不再兼擦字)────────────────────
+    def _erase_text(self, raw: Path):
+        """Kontext(int4)抹掉原封面文字 → 干净底 PIL。失败返回 None(回退原图,FireRed 兼擦字)。
+
+        干净底交给 FireRed 后,擦字负担卸掉、只需重构+排中文标题,叠印/乱码显著减少
+        (繁忙截图型封面仍受抹字物理极限影响,见 docs/cover-localization.md)。
+        """
+        from .text_erase import TextEraseEngine
+        try:
+            with TextEraseEngine() as te:
+                plate = te.infer(input_data=str(raw))["image"]
+                logger.info("CoverEngine: 抹字得干净底 %dx%d", plate.width, plate.height,
+                            layer="ENGINES", component="CoverEngine")
+                return plate
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("CoverEngine: 抹字失败,回退原图(FireRed 兼擦字)err=%s", exc,
+                           layer="ENGINES", component="CoverEngine")
+            return None
+
     # ── ③ FireRed 指令:擦原文 + 重构 + 自由排版主/副/辅 ─────────────────────────
     @staticmethod
     def _instruction(title: dict[str, str], ratio_label: str) -> str:
@@ -292,6 +311,10 @@ class CoverEngine(BaseModel):
                     title["main"], title["sub"], title["aux"], title["style"],
                     layer="ENGINES", component="CoverEngine")
 
+        # ②' 抹字:Kontext 抹掉原文字得干净底,FireRed 后续只排中文标题(不再兼擦字);失败回退原图
+        plate = self._erase_text(raw)
+        gen_src: Any = plate if plate is not None else str(raw)
+
         # ③ 生成 + ④ 四维加权质量评分重试(错字0.4/裁切0.3/重复0.2/视觉0.1,总分≥0.8 通过):
         #    OCR 主标题覆盖率→错字;文字框贴边→裁切;近重复行→叠印;视觉模型→糊烂/残缺/低对比。
         #    逐 seed 升级;FireRed/OCR/视觉模型分时加载省显存;各次推理用全新 generator 相互独立)
@@ -305,7 +328,7 @@ class CoverEngine(BaseModel):
                     instr = self._instruction(title, _RATIO_LABELS[key])
                     # 在「预算内最大安全尺寸」上生成(同比例、更高分辨率、防 O(n²) OOM),再缩回目标画幅
                     gen_size = self._img_size((w, h))
-                    cover = fr.infer(input_data=str(raw), instruction=instr, size=gen_size, seed=seed)["image"]
+                    cover = fr.infer(input_data=gen_src, instruction=instr, size=gen_size, seed=seed)["image"]
                     if cover.size != (w, h):
                         from PIL import Image
                         cover = cover.resize((w, h), Image.Resampling.LANCZOS)

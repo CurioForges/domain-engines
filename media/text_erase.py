@@ -1,0 +1,188 @@
+"""TextEraseEngine:封面文字抹除引擎(FLUX.1-Kontext-dev + Nunchaku SVDQuant INT4)。
+
+上下文编辑模型"看着原图"把画面里的文字抹掉、续画背景,得到干净底(供下游排中文标题)。
+选型见 docs/cover-localization.md:Kontext 抹字忠实(不像 Z-Image blend 幻觉、不像 FireRed
+搅乱码);Nunchaku INT4 是 Ada 原生快内核(比 bnb nf4 快 ~2×,8 步 ~26s、4 步 ~14s)。
+
+依赖不动锁死栈:nunchaku 是附加 CUDA 内核(有 torch2.5 现成 wheel,同 flash-attn),
+主栈 torch/transformers 版本零改动。
+
+双卡(2×16G,照 FireRedEditEngine):transformer(int4,极省)→ cuda:0;text_encoder(CLIP)
++ text_encoder_2(T5)+ vae → cuda:1;跨卡 forward 桥接。
+
+权重(经 HF 缓存 checkpoints/hf_cache/,基类 _ensure_model_cache_env 已导环境):
+  · 基座 black-forest-labs/FLUX.1-Kontext-dev(vae/text_encoder/scheduler,gated,需先接受许可)
+  · int4 transformer nunchaku-ai/nunchaku-flux.1-kontext-dev(svdq-int4_r32,Ada 用 int4 非 fp4)
+依赖:diffusers(FluxKontextPipeline)+ nunchaku;需 2 张 ≥16G CUDA 卡(sm_75+,int4 内核)。
+"""
+
+from __future__ import annotations
+
+import time
+from pathlib import Path
+from typing import Any, Optional
+
+from ..base import BaseModel
+from ... import logger
+
+
+class TextEraseEngine(BaseModel):
+    """封面文字抹除:Kontext 上下文编辑抹字 + 背景续画 → 干净底。双卡 int4。"""
+    HEAVY_INFERENCE = True   # 载权重上 GPU:仅管线上下文可用(base 闸 + 纪律测试对拍)
+
+    _BASE_REPO = "black-forest-labs/FLUX.1-Kontext-dev"          # 基座:vae/text_encoder/scheduler
+    _INT4_REPO = "nunchaku-ai/nunchaku-flux.1-kontext-dev"       # int4 transformer(SVDQuant)
+    _INT4_FILE = "svdq-int4_r32-flux.1-kontext-dev.safetensors"  # Ada 用 int4(fp4 是 Blackwell)
+
+    _DIT_DEVICE = "cuda:0"        # transformer(int4)
+    _TE_DEVICE = "cuda:1"         # text_encoder + text_encoder_2 + vae
+    _STEPS = 8                    # Kontext dev:8 步抹字已干净(4 步亦可,8 步稳)
+    _CFG = 2.5                    # guidance_scale
+    _ERASE_PROMPT = ("Remove all text, letters and captions from the image; "
+                     "keep everything else unchanged.")
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.device = self._DIT_DEVICE   # 固定,本引擎自管双卡
+
+    # ── 跨卡搬运(照 FireRedEditEngine)────────────────────────────────────────
+    @staticmethod
+    def _move(x: Any, dev: Optional[str]) -> Any:
+        """把嵌套结构里的张量搬到 dev(含 ModelOutput dict + VAE 高斯分布对象)。"""
+        import torch
+        from diffusers.models.autoencoders.vae import DiagonalGaussianDistribution
+        if dev is None or x is None:
+            return x
+        if torch.is_tensor(x):
+            return x.to(dev)
+        if isinstance(x, DiagonalGaussianDistribution):
+            for attr in ("parameters", "mean", "logvar", "std", "var"):
+                v = getattr(x, attr, None)
+                if torch.is_tensor(v):
+                    setattr(x, attr, v.to(dev))
+            return x
+        if isinstance(x, (list, tuple)):
+            return type(x)(TextEraseEngine._move(v, dev) for v in x)
+        if isinstance(x, dict):   # 含 ModelOutput(dict 子类):原地改、保留类型与 .pooler_output 等属性
+            for k in list(x.keys()):
+                x[k] = TextEraseEngine._move(x[k], dev)
+            return x
+        return x
+
+    def _wrap(self, module: Any, attr: str, in_dev: str, out: Optional[str] = None) -> None:
+        orig = getattr(module, attr)
+
+        def w(*a: Any, **k: Any):
+            r = orig(*self._move(a, in_dev), **self._move(k, in_dev))
+            return self._move(r, out) if out else r
+
+        setattr(module, attr, w)
+
+    # ── 加载 ──────────────────────────────────────────────────────────────────
+    def _load_impl(self, device_id: Optional[str] = None) -> None:
+        import gc
+
+        import torch
+        from huggingface_hub import hf_hub_download, snapshot_download
+        from diffusers import FluxKontextPipeline
+        from nunchaku import NunchakuFluxTransformer2dModel
+
+        # 权重须预先下到 checkpoints/hf_cache/(基座 gated,需先在 HF 接受许可下载);
+        # local_files_only 走缓存,不触发 gated 仓库的在线鉴权。
+        try:
+            base = snapshot_download(self._BASE_REPO, local_files_only=True)
+            ckpt = hf_hub_download(self._INT4_REPO, self._INT4_FILE, local_files_only=True)
+        except Exception as exc:  # noqa: BLE001
+            raise FileNotFoundError(
+                f"Kontext 抹字权重缺失(须预下载到 hf_cache):{self._BASE_REPO} + "
+                f"{self._INT4_REPO}/{self._INT4_FILE};原因={exc}") from exc
+
+        transformer = NunchakuFluxTransformer2dModel.from_pretrained(ckpt)
+        pipe = FluxKontextPipeline.from_pretrained(
+            base, transformer=transformer, torch_dtype=torch.bfloat16)
+
+        pipe.transformer.to(self._DIT_DEVICE)                       # int4 → cuda:0
+        pipe.text_encoder.to(self._TE_DEVICE)                       # CLIP → cuda:1
+        pipe.text_encoder_2.to(self._TE_DEVICE)                     # T5 → cuda:1
+        pipe.vae.to(self._TE_DEVICE)                                # VAE → cuda:1
+
+        _dev = torch.device(self._DIT_DEVICE)
+        pipe.__class__ = type(pipe.__class__.__name__, (pipe.__class__,),
+                              {"_execution_device": property(lambda _s: _dev)})
+        self._wrap(pipe.text_encoder, "forward", self._TE_DEVICE, out=self._DIT_DEVICE)
+        self._wrap(pipe.text_encoder_2, "forward", self._TE_DEVICE, out=self._DIT_DEVICE)
+        self._wrap(pipe.vae, "encode", self._TE_DEVICE, out=self._DIT_DEVICE)
+        self._wrap(pipe.vae, "decode", self._TE_DEVICE, out=self._DIT_DEVICE)
+        pipe.set_progress_bar_config(disable=True)
+
+        self.model = pipe
+        self._model_source = f"{self._BASE_REPO} + {self._INT4_FILE}"
+        # 权重已上卡:回收加载残留 CPU 内存
+        del transformer
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        try:
+            import ctypes
+            ctypes.CDLL("libc.so.6").malloc_trim(0)
+        except Exception:  # noqa: BLE001
+            pass
+        logger.info("TextEraseEngine: 就绪 DiT=%s TE/VAE=%s 步=%d cfg=%.1f",
+                    self._DIT_DEVICE, self._TE_DEVICE, self._STEPS, self._CFG,
+                    layer="ENGINES", component="TextEraseEngine")
+
+    def _release_resources(self) -> None:
+        import torch
+        self.model = None
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+    # ── 推理(图必需)───────────────────────────────────────────────────────────
+    def _infer_impl(  # type: ignore[override]
+        self,
+        input_data: Any,
+        output: str | Path | None = None,
+        prompt: Optional[str] = None,
+        size: Optional[tuple[int, int]] = None,
+        steps: Optional[int] = None,
+        seed: int = 0,
+    ) -> dict[str, Any]:
+        """抹除画面文字 → {"image": PIL[, "output": 路径]}。
+
+        input_data:图片路径或 PIL.Image;prompt:覆盖默认抹字指令;size:输出尺寸(默认=原图尺寸);
+        steps:覆盖默认步数(默认 8);seed:随机种。每次调用全新 generator,各次推理相互独立。
+        """
+        import torch
+        from PIL import Image
+        if self.model is None:
+            raise RuntimeError("TextEraseEngine 未加载(请在 with 上下文内调用)")
+
+        src = input_data if isinstance(input_data, Image.Image) else Image.open(Path(input_data))
+        src = src.convert("RGB")
+        out_size = size or src.size                     # 默认还原到原图尺寸
+        ssteps = self._STEPS if steps is None else int(steps)
+        instr = (prompt or self._ERASE_PROMPT).strip()
+
+        t0 = time.monotonic()
+        with torch.inference_mode():
+            res = self.model(
+                image=src, prompt=instr,
+                width=src.width, height=src.height,
+                num_inference_steps=ssteps, guidance_scale=self._CFG,
+                generator=torch.Generator(device="cpu").manual_seed(int(seed)))
+        img = res.images[0]
+        if img.size != tuple(out_size):
+            img = img.resize(tuple(out_size), Image.Resampling.LANCZOS)
+
+        result: dict[str, Any] = {"image": img}
+        if output:
+            out_path = Path(output)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            img.save(out_path, "JPEG", quality=95) if out_path.suffix.lower() in (".jpg", ".jpeg") \
+                else img.save(out_path)
+            result["output"] = out_path
+        logger.info("TextEraseEngine: 抹字完成 %dx%d 步=%d 耗时=%.1fs%s",
+                    out_size[0], out_size[1], ssteps, time.monotonic() - t0,
+                    f" → {Path(output).name}" if output else "",
+                    layer="ENGINES", component="TextEraseEngine")
+        return result
