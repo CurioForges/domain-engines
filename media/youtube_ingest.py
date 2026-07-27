@@ -59,10 +59,11 @@ class IngestConfig:
     cookie_refresher: "CookieRefresher | None" = None  # 域注入:登录兜底级按需刷 cookie(不做即 None)
 
 
-# ── 采集目标:画质区间 **1080–1440p**(1080 是下限最低可用,1440 是上限不取 4K),
-#    区间内尽可能高。画质逻辑写死、不做配置——尽最大可能拿到 1080–1440p。──
+# ── 采集目标:画质**上限 1440p**(不取 4K),区间内尽可能高。画质逻辑写死、不做配置。
+#    **不设高度下限**——超宽/竖屏视频高度可 <1080 但分辨率很高(如 2560×1066),下限会误杀:
+#    严格目标在所有策略上必然失败、白跑一整遍(含登录兜底)才降级,故只保留 ≤1440 上限。──
 _MERGE_FORMAT = "mp4"
-_FMT_TARGET = "bestvideo[height>=1080][height<=1440]+bestaudio/best[height>=1080][height<=1440]"  # 达标:1080–1440 中最高
+_FMT_TARGET = "bestvideo[height<=1440]+bestaudio/best[height<=1440]"  # 达标:≤1440 中最高(无下限,超宽/竖屏不误杀)
 _FMT_BEST_EFFORT = "bestvideo[height<=1440]+bestaudio/best[height<=1440]/best"                    # 降级:无区间格式时取 ≤1440 最高(实在没有再绝对最高)
 
 # 下载/提取策略阶梯:每级 =(匿名?, player_client)。按"可用性 × 成本"排序,命中即止;
@@ -191,8 +192,8 @@ class YouTubeIngest:
     """视频采集三件套:``fetch_metadata`` / ``download``(视频) / ``download_cover``(封面),
     以及一次拿齐的 ``ingest``。
 
-    画质:1080p 是**下限**、目标=1080–1440p 中尽可能高(不做配置)。下载走两遍策略阶梯,
-    尽最大可能拿到 1080–1440p,拿不到才降级取绝对最高可用;合并为 ``mp4``。始终 ``quiet`` / ``no_warnings`` 防刷屏。
+    画质:**上限 1440p**(不取 4K)、目标=≤1440p 中尽可能高(无高度下限,不做配置)。下载走两遍策略阶梯,
+    尽最大可能拿到 ≤1440p 最高档,拿不到才降级取绝对最高可用;合并为 ``mp4``。始终 ``quiet`` / ``no_warnings`` 防刷屏。
     其余运行时配置(cookie/pot/node 等)收敛进一个
     :class:`IngestConfig` 由调用方(platform_adapters 域)解析后传入——引擎不读库、不碰
     存储枢纽、不 import 任何域,始终可裸取移植(层纪律 + 可移植性的充要条件)。
@@ -422,8 +423,8 @@ class YouTubeIngest:
     ) -> Path:
         """下载视频到指定路径(含扩展名,如 ``out/video.mp4``)。
 
-        目标:1080–1440p 中尽可能高(1080p 是下限,不是必须相等)。两遍策略阶梯——第一遍
-        逐级要 1080–1440p 的最高档(命中即止),全灭再放宽一遍取绝对最高可用(降级,标记低于下限)。
+        目标:≤1440p 中尽可能高(只设上限、无高度下限——超宽/竖屏高度可 <1080 但分辨率高)。两遍策略阶梯——第一遍
+        逐级要 ≤1440p 的最高档(命中即止),全灭再放宽一遍取绝对最高可用(降级)。
         分钟级操作,打 start/finish 配对行。
         """
         mf = (merge_format if merge_format is not None else self._cfg.merge_format) or _MERGE_FORMAT
@@ -433,7 +434,7 @@ class YouTubeIngest:
         progress_state: dict[str, Any] = {}
         prog_key = out.name           # 临时进度行的稳定 key(前端按它原地刷新);= video_id.mp4
         t0 = time.time()
-        logger.info("yt-dlp 开始下载 %s 目标=1080–1440p", out.name,
+        logger.info("yt-dlp 开始下载 %s 目标=≤1440p 最高", out.name,
                     layer=_LAYER, component=self._component, phase="start")
 
         def _dl_for(fs: str):
@@ -448,7 +449,7 @@ class YouTubeIngest:
 
         last_exc: Exception | None = None
         try:
-            # 第一遍逐策略要 1080–1440p 最高档;全灭再第二遍放宽降级取绝对最高可用(有总比没有)
+            # 第一遍逐策略要 ≤1440p 最高档;全灭再第二遍放宽降级取绝对最高可用(有总比没有)
             for fs, strict in ((_FMT_TARGET, True), (_FMT_BEST_EFFORT, False)):
                 for no_cookies, pc in self._iter_strategies():
                     try:
@@ -463,7 +464,7 @@ class YouTubeIngest:
                     quality = self._probe_media_quality(resolved)
                     size_disp = self._fmt_bytes(resolved.stat().st_size) if resolved.exists() else "?"
                     if not strict:
-                        logger.warning("未取到 1080–1440p,降级取绝对最高可用 file=%s quality=%s",
+                        logger.warning("未取到 ≤1440p 可合并格式,降级取绝对最高可用 file=%s quality=%s",
                                        resolved.name, quality,
                                        layer=_LAYER, component=self._component)
                     logger.info("yt-dlp 下载完成 file=%s size=%s quality=%s 策略=%s 耗时=%.1fs",
