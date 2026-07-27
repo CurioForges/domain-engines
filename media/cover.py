@@ -143,9 +143,9 @@ class CoverEngine(BaseModel):
                            layer="ENGINES", component="CoverEngine")
             return None
 
-    # ── ③ FireRed 指令:擦原文 + 重构 + 自由排版主/副/辅 ─────────────────────────
+    # ── ③ FireRed 指令:重构 + 自由排版主/副/辅(erased=已抹字干净底则不再要求擦原文)──
     @staticmethod
-    def _instruction(title: dict[str, str], ratio_label: str) -> str:
+    def _instruction(title: dict[str, str], ratio_label: str, erased: bool = False) -> str:
         parts = [f"主标题为 {title['main']}"]
         if title.get("sub"):
             parts.append(f"副标题为 {title['sub']}")
@@ -155,7 +155,10 @@ class CoverEngine(BaseModel):
         style = title.get("style") or ""
         style_line = (f"整体视觉风格基调统一为:{style}(仅作背景与配色的整体基调,保持画面简洁);"
                       if style else "")
-        return (f"移除画面中所有原有文字;将画面重构为{ratio_label}画幅——"
+        # 抹字后干净底无原文可移,去掉"移除原文字"句(否则误导 FireRed 找字擦、可能伤画面);
+        # 回退原图(未抹字)时才保留该句,由 FireRed 兼擦字。
+        erase_clause = "" if erased else "移除画面中所有原有文字;"
+        return (f"{erase_clause}将画面重构为{ratio_label}画幅——"
                 "**重新排布构图而非裁切**:所有文字与画面主体必须完整落在画幅内、与画布边缘保留明显安全边距,"
                 "不得把原构图直接裁切塞入、不得让文字贴边或被画面边缘切断;"
                 f"{style_line}"
@@ -325,7 +328,7 @@ class CoverEngine(BaseModel):
                 break
             with FireRedEditEngine() as fr:
                 for key, ((w, h), suffix) in pending.items():
-                    instr = self._instruction(title, _RATIO_LABELS[key])
+                    instr = self._instruction(title, _RATIO_LABELS[key], erased=plate is not None)
                     # 在「预算内最大安全尺寸」上生成(同比例、更高分辨率、防 O(n²) OOM),再缩回目标画幅
                     gen_size = self._img_size((w, h))
                     cover = fr.infer(input_data=gen_src, instruction=instr, size=gen_size, seed=seed)["image"]
