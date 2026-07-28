@@ -51,14 +51,12 @@ class FfmpegTool:
 
     环境变量 ``FFMPEG_BIN_DIR``：含 ``ffmpeg`` / ``ffprobe`` 的目录；未设置则依赖系统 ``PATH``。
 
-    ``run`` 默认使用日志管理器的单行刷新机制显示已运行秒数；``show_progress=False`` 可关闭。
+    ``run`` 的 live 进度经 ``progress_key`` 走 ``logger.progress``(临时进度→SSE);
+    不做活性介入(卡死观察归哨兵、处置归 task 域)。日志只留开始+收口(在调用方引擎)。
     """
 
     _SPEED_MIN = 0.77  # 加速 23%
     _SPEED_MAX = 1.12  # 减速 12%
-    # 编码进度周期行默认关闭(0):动态计时显示是前端的事,日志只留开始+收口。
-    # 排障需要逐段观测时可临时调大(如 5.0)。
-    _PROGRESS_REFRESH_SEC: float = 0.0
 
     @staticmethod
     def _nvenc_quality_args(encoder: str) -> list[str]:
@@ -77,20 +75,35 @@ class FfmpegTool:
             return {}
 
     @staticmethod
+    def _parse_out_time(s: str) -> float | None:
+        """ffmpeg -progress 的 out_time('HH:MM:SS.ss')→ 秒;无法解析返回 None。"""
+        s = (s or "").strip()
+        if not s or s == "N/A":
+            return None
+        try:
+            h, m, sec = s.split(":")
+            return int(h) * 3600 + int(m) * 60 + float(sec)
+        except (ValueError, AttributeError):
+            return None
+
+    @staticmethod
     def run(
         ffmpeg_args: List[str],
         *,
-        show_progress: bool = True,
-        stall_timeout_sec: float = 120.0,
-        retries: int = 2,
+        progress_key: str = "",
+        progress_total: float = 0.0,
     ) -> dict:
         """执行 ffmpeg 命令，自动选择最优 GPU 设备。
 
+        只跑 ffmpeg + 发进度遥测,不做活性介入:ffmpeg 卡死的观察归哨兵(task-stall 告警)、
+        处置归 task/scheduler 域,不在这层杀进程重试。
+
         Args:
             ffmpeg_args:       ffmpeg 参数列表（不含前置 ``ffmpeg -y``）
-            show_progress:     是否单行刷新计时
-            stall_timeout_sec: 输出文件大小连续无增长超过此秒数则判定为停滞并 kill 重试
-            retries:           停滞后最多重试次数（0 = 不重试）
+            progress_key:      非空则发 logger.progress(临时进度→SSE)——供前端对长 ffmpeg
+                               (拼接/混音/合流)按 key 原地渲染进度条;为空则不发。
+            progress_total:    该操作预期总媒体时长(秒),配 progress_key 算 frac∈[0,1];
+                               为 0 则只发文本 live 行(无进度条)。
         """
         _ensure_ffmpeg_path()
         tool = FfmpegTool()
@@ -110,167 +123,114 @@ class FfmpegTool:
                 ffmpeg_args = (
                     ffmpeg_args[: enc_idx + 1] + ["-gpu", gpu_idx] + ffmpeg_args[enc_idx + 1 :]
                 )
-        refresh = max(0.0, float(FfmpegTool._PROGRESS_REFRESH_SEC)) if show_progress else 0.0
-        if refresh > 0:
+        # 调用方要 SSE 临时进度(progress_key)时,让 ffmpeg 吐 -progress 块供 stdout 解析上抛
+        if progress_key:
             cmd.extend(["-nostats", "-progress", "pipe:1"])
         cmd.extend(ffmpeg_args)
 
         progress_re = re.compile(r"(time=\S+.*?speed=\S+|frame=\s*\d+.*?speed=\S+)")
 
-        for attempt in range(retries + 1):
-            if out_path:
-                Path(out_path).unlink(missing_ok=True)
+        if out_path:
+            Path(out_path).unlink(missing_ok=True)
 
-            t0 = time.perf_counter()
-            stop_evt = threading.Event()
-            stall_detected = threading.Event()
-            hb: threading.Thread | None = None
-            stderr_chunks: list[str] = []
-            stdout_chunks: list[str] = []
-            progress_state = {"line": ""}
+        t0 = time.perf_counter()
+        stderr_chunks: list[str] = []
+        stdout_chunks: list[str] = []
+        progress_state = {"line": ""}
 
-            proc = subprocess.Popen(
-                cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                bufsize=1,
-            )
-            _slot = f"ffmpeg_{id(proc)}"
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+        )
 
-            def _read_stderr_stream() -> None:
-                if proc.stderr is None:
-                    return
-                pending = ""
-                while True:
-                    ch = proc.stderr.read(1)
-                    if not ch:
-                        break
-                    stderr_chunks.append(ch)
-                    if ch in ("\r", "\n"):
-                        text = pending.strip()
-                        pending = ""
-                        if not text:
-                            continue
-                        if m := progress_re.search(text):
-                            progress_state["line"] = m.group(1).strip()
-                        elif "Error" in text or "failed" in text.lower():
-                            progress_state["line"] = text
-                        continue
-                    pending += ch
-                if pending.strip():
+        def _read_stderr_stream() -> None:
+            if proc.stderr is None:
+                return
+            pending = ""
+            while True:
+                ch = proc.stderr.read(1)
+                if not ch:
+                    break
+                stderr_chunks.append(ch)
+                if ch in ("\r", "\n"):
                     text = pending.strip()
+                    pending = ""
+                    if not text:
+                        continue
                     if m := progress_re.search(text):
                         progress_state["line"] = m.group(1).strip()
                     elif "Error" in text or "failed" in text.lower():
                         progress_state["line"] = text
-
-            stderr_reader = threading.Thread(target=_read_stderr_stream, daemon=True)
-            stderr_reader.start()
-
-            def _read_stdout_progress() -> None:
-                if proc.stdout is None:
-                    return
-                while True:
-                    raw_line = proc.stdout.readline()
-                    if not raw_line:
-                        break
-                    stdout_chunks.append(raw_line)
-                    line = raw_line.strip()
-                    if not line or "=" not in line:
-                        continue
-                    key, _, val = line.partition("=")
-                    if key == "out_time" and val and val != "N/A":
-                        if "." in val:
-                            base, frac = val.rsplit(".", 1)
-                            val = f"{base}.{frac[:2]}"
-                        progress_state["out_time"] = val
-                    elif key == "speed" and val and val != "N/A":
-                        progress_state["speed_val"] = val
-                    elif key == "progress":
-                        t = progress_state.get("out_time", "")
-                        s = progress_state.get("speed_val", "")
-                        parts = []
-                        if t:
-                            parts.append(f"time={t}")
-                        if s:
-                            parts.append(f"speed={s}")
-                        if parts:
-                            progress_state["line"] = "  ".join(parts)
-
-            stdout_reader = threading.Thread(target=_read_stdout_progress, daemon=True)
-            stdout_reader.start()
-
-            def _progress_heartbeat() -> None:
-                last_sz = -1
-                last_sz_ts = time.perf_counter()
-                while True:
-                    if stop_evt.is_set():
-                        break
-                    elapsed = time.perf_counter() - t0
-                    local_line = progress_state.get("line", "").strip()
-                    size_part = ""
-                    if out_path:
-                        try:
-                            sz = Path(out_path).stat().st_size
-                            size_part = f" | {sz / 1_048_576:.2f} MB"
-                            if sz != last_sz:
-                                last_sz = sz
-                                last_sz_ts = time.perf_counter()
-                            elif stall_timeout_sec > 0 and last_sz >= 0:
-                                idle = time.perf_counter() - last_sz_ts
-                                if idle >= stall_timeout_sec:
-                                    stall_detected.set()
-                                    try:
-                                        proc.kill()
-                                    except Exception:
-                                        pass
-                                    break
-                        except OSError:
-                            pass
-                    msg = f"进行中 {elapsed:8.1f} 秒{size_part}"
-                    if local_line:
-                        msg = f"{msg} | {local_line}"
-                    try:
-                        logger.info(
-                            msg,
-                            layer="ENGINES",
-                            component="FfmpegTool",
-                            console_only=True,   # 心跳只留终端(新 logger 无刷新槽)
-                        )
-                    except Exception:
-                        pass
-                    if stop_evt.wait(refresh):
-                        break
-
-            if refresh > 0:
-                hb = threading.Thread(target=_progress_heartbeat, daemon=True)
-                hb.start()
-
-            try:
-                return_code = proc.wait()
-                stdout_reader.join(timeout=2.0)
-                stderr_reader.join(timeout=2.0)
-            finally:
-                stop_evt.set()
-                if hb is not None:
-                    hb.join(timeout=2.0)
-
-            if stall_detected.is_set():
-                if out_path:
-                    Path(out_path).unlink(missing_ok=True)
-                if attempt < retries:
-                    logger.warning(
-                        "ffmpeg 停滞 %.0fs 无输出增长，kill 后第 %d/%d 次重试",
-                        stall_timeout_sec, attempt + 1, retries,
-                        layer="ENGINES", component="FfmpegTool",
-                    )
                     continue
-                raise RuntimeError(f"ffmpeg 停滞重试 {retries} 次后放弃")
+                pending += ch
+            if pending.strip():
+                text = pending.strip()
+                if m := progress_re.search(text):
+                    progress_state["line"] = m.group(1).strip()
+                elif "Error" in text or "failed" in text.lower():
+                    progress_state["line"] = text
 
-            break  # 正常完成，退出重试循环
+        stderr_reader = threading.Thread(target=_read_stderr_stream, daemon=True)
+        stderr_reader.start()
+
+        def _read_stdout_progress() -> None:
+            if proc.stdout is None:
+                return
+            while True:
+                raw_line = proc.stdout.readline()
+                if not raw_line:
+                    break
+                stdout_chunks.append(raw_line)
+                line = raw_line.strip()
+                if not line or "=" not in line:
+                    continue
+                key, _, val = line.partition("=")
+                if key == "out_time" and val and val != "N/A":
+                    if "." in val:
+                        base, frac = val.rsplit(".", 1)
+                        val = f"{base}.{frac[:2]}"
+                    progress_state["out_time"] = val
+                elif key == "speed" and val and val != "N/A":
+                    progress_state["speed_val"] = val
+                elif key == "progress":
+                    t = progress_state.get("out_time", "")
+                    s = progress_state.get("speed_val", "")
+                    parts = []
+                    if t:
+                        parts.append(f"time={t}")
+                    if s:
+                        parts.append(f"speed={s}")
+                    if parts:
+                        progress_state["line"] = "  ".join(parts)
+                    # 每个 -progress 块 → 一条临时进度(SSE 实时、不落库,前端按 key 原地刷)。
+                    # 与 youtube_ingest 同姿势:在原生进度回调里直接发 logger.progress。
+                    if progress_key:
+                        done_sec = FfmpegTool._parse_out_time(t)
+                        frac = (max(0.0, min(1.0, done_sec / progress_total))
+                                if (progress_total > 0 and done_sec is not None) else None)
+                        pct = f"{frac * 100:.0f}% " if frac is not None else ""
+                        logger.progress(f"处理中 {pct}{progress_state.get('line', '')}".strip(),
+                                        layer="ENGINES", component="FfmpegTool",
+                                        key=progress_key, frac=frac)
+
+        stdout_reader = threading.Thread(target=_read_stdout_progress, daemon=True)
+        stdout_reader.start()
+
+        return_code = proc.wait()
+        stdout_reader.join(timeout=2.0)
+        stderr_reader.join(timeout=2.0)
+
+        if progress_key:   # 进程结束:清掉前端那条 live 进度行
+            try:
+                logger.progress("", layer="ENGINES", component="FfmpegTool",
+                                key=progress_key, done=True)
+            except Exception:
+                pass
 
         stdout_text = "".join(stdout_chunks)
 
@@ -283,20 +243,6 @@ class FfmpegTool:
         output_size = 0
         if out_path and Path(out_path).exists():
             output_size = Path(out_path).stat().st_size
-
-        if refresh > 0:
-            size_mb = output_size / 1_048_576
-            out_dur = FfmpegTool.get_duration(out_path) if out_path else 0.0
-            dur_str = f"  时长 {out_dur:.2f}s" if out_dur > 0 else ""
-            logger.info(
-                "执行完成，耗时 %.2f 秒  输出 %s  (%.2f MB)%s",
-                elapsed,
-                Path(out_path).name if out_path else "-",
-                size_mb,
-                dur_str,
-                layer="ENGINES",
-                component="FfmpegTool",
-            )
 
         merged = (stdout_text or "") + (stderr_text or "")
         parsed = tool._parse_output(merged)
@@ -738,7 +684,7 @@ class FfmpegTool:
                 # moov atom 前置，确保平台转码服务读文件头时能定位到完整时间轴
                 "-movflags", "+faststart",
                 str(output_path.resolve()),
-            ], show_progress=False)
+            ])
         finally:
             concat_txt.unlink(missing_ok=True)
             tmp0.unlink(missing_ok=True)

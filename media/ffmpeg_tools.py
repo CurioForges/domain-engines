@@ -45,9 +45,7 @@ class FfmpegTools:
     def measure_volume(path: Union[str, Path]) -> float:
         """测量音频文件的平均 RMS 电平（dBFS）。失败时返回 -30.0。"""
         result = FfmpegTool.run(
-            ["-i", str(path), "-af", "volumedetect", "-f", "null", "-"],
-            show_progress=False,
-        )
+            ["-i", str(path), "-af", "volumedetect", "-f", "null", "-"],        )
         m = re.search(
             r"mean_volume:\s*([-\d.]+)\s*dB",
             result["stdout"] + result["stderr"],
@@ -62,9 +60,7 @@ class FfmpegTools:
         且自动门控掉静音段，适合人声轨（含大量停顿）与配音总线的对齐比较。
         """
         result = FfmpegTool.run(
-            ["-i", str(path), "-af", "loudnorm=print_format=json", "-f", "null", "-"],
-            show_progress=False,
-        )
+            ["-i", str(path), "-af", "loudnorm=print_format=json", "-f", "null", "-"],        )
         merged = result["stdout"] + result["stderr"]
         m = re.search(r'"input_i"\s*:\s*"?(-?[\d.]+|-?inf)"?', merged)
         if not m:
@@ -92,9 +88,7 @@ class FfmpegTools:
                     f":d={FfmpegTools._SILENCE_MIN_DUR}"
                 ),
                 "-f", "null", "-",
-            ],
-            show_progress=False,
-        )
+            ],        )
         merged = result["stdout"] + result["stderr"]
         starts = [float(m) for m in re.findall(r"silence_start:\s*([\d.eE+\-]+)", merged)]
         ends   = [float(m) for m in re.findall(r"silence_end:\s*([\d.eE+\-]+)",   merged)]
@@ -131,10 +125,14 @@ class FfmpegTools:
         inputs: list[Path],
         filter_complex: str,
         output_path: Union[str, Path],
+        *,
+        progress_key: str = "",
+        progress_total: float = 0.0,
     ) -> dict:
         """按预构建的 filter_complex 混合多路音频（BGM + TTS）。
 
         filter_complex 可能超过命令行长度上限，改用 -filter_complex_script 写临时文件传入。
+        progress_key/progress_total:非空则发临时进度(SSE),供前端渲染这条长混音的进度条。
         """
         input_args: list[str] = []
         for p in inputs:
@@ -149,7 +147,7 @@ class FfmpegTools:
                 "-map", "[out]",
                 "-acodec", "pcm_s16le",
                 str(output_path),
-            ])
+            ], progress_key=progress_key, progress_total=progress_total)
         finally:
             try:
                 os.unlink(script_path)
@@ -160,8 +158,12 @@ class FfmpegTools:
     def concat_audio_segments(
         chunks: list[Path],
         output_path: Union[str, Path],
+        *,
+        progress_key: str = "",
+        progress_total: float = 0.0,
     ) -> dict:
-        """将多个音频片段拼接为一条完整音轨（pcm_s16le）。段间插入静音避免拼接缝突变。"""
+        """将多个音频片段拼接为一条完整音轨（pcm_s16le）。段间插入静音避免拼接缝突变。
+        progress_key/progress_total:非空则发临时进度(SSE)。"""
         inputs: list[str] = []
         for c in chunks:
             inputs += ["-i", str(c)]
@@ -174,7 +176,7 @@ class FfmpegTools:
             "-map", "[out]",
             "-acodec", "pcm_s16le",
             str(output_path),
-        ])
+        ], progress_key=progress_key, progress_total=progress_total)
 
     # ── 音频格式转换 ──────────────────────────────────────────────────────
 
@@ -300,25 +302,33 @@ class FfmpegTools:
     def concat_videos(
         concat_list_path: Union[str, Path],
         output_path: Union[str, Path],
+        *,
+        progress_key: str = "",
+        progress_total: float = 0.0,
     ) -> dict:
-        """通过 concat demuxer 无损拼接视频片段列表（stream copy）。"""
+        """通过 concat demuxer 无损拼接视频片段列表（stream copy）。
+        progress_key/progress_total:非空则发临时进度(SSE)。"""
         return FfmpegTool.run([
             "-fflags", "+genpts",
             "-f", "concat", "-safe", "0",
             "-i", str(concat_list_path),
             "-c:v", "copy",
             str(output_path),
-        ])
+        ], progress_key=progress_key, progress_total=progress_total)
 
     @staticmethod
     def mux_video_audio(
         video_path: Union[str, Path],
         audio_path: Union[str, Path],
         output_path: Union[str, Path],
+        *,
+        progress_key: str = "",
+        progress_total: float = 0.0,
     ) -> dict:
         """将视频轨与音频轨合流（视频 stream copy，音频编码为 AAC 192k）。
 
         音频末尾用 apad 补静音至视频时长，避免 -shortest 截掉片尾。
+        progress_key/progress_total:非空则发临时进度(SSE)。
         """
         return FfmpegTool.run([
             "-i", str(video_path),
@@ -329,7 +339,7 @@ class FfmpegTools:
             "-shortest",
             "-movflags", "+faststart",
             str(output_path),
-        ])
+        ], progress_key=progress_key, progress_total=progress_total)
 
     @staticmethod
     def stream_copy(
