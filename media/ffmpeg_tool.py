@@ -7,7 +7,7 @@ import subprocess
 import threading
 import time
 from pathlib import Path
-from typing import List, Optional, Union
+from typing import Callable, List, Optional, Union
 
 from ... import logger
 
@@ -92,6 +92,7 @@ class FfmpegTool:
         *,
         progress_key: str = "",
         progress_total: float = 0.0,
+        progress_cb: Optional[Callable[[float], None]] = None,
     ) -> dict:
         """执行 ffmpeg 命令，自动选择最优 GPU 设备。
 
@@ -104,6 +105,8 @@ class FfmpegTool:
                                (拼接/混音/合流)按 key 原地渲染进度条;为空则不发。
             progress_total:    该操作预期总媒体时长(秒),配 progress_key 算 frac∈[0,1];
                                为 0 则只发文本 live 行(无进度条)。
+            progress_cb:       非空则**不自发 logger.progress**,改把每次进度的"已完成媒体秒数"
+                               回调给调用方(供聚合,如双卡各压一半→合并成一条总进度条)。
         """
         _ensure_ffmpeg_path()
         tool = FfmpegTool()
@@ -123,8 +126,9 @@ class FfmpegTool:
                 ffmpeg_args = (
                     ffmpeg_args[: enc_idx + 1] + ["-gpu", gpu_idx] + ffmpeg_args[enc_idx + 1 :]
                 )
-        # 调用方要 SSE 临时进度(progress_key)时,让 ffmpeg 吐 -progress 块供 stdout 解析上抛
-        if progress_key:
+        # 调用方要 SSE 临时进度(progress_key)或要进度回调(progress_cb,供聚合)时,
+        # 让 ffmpeg 吐 -progress 块供 stdout 解析上抛
+        if progress_key or progress_cb:
             cmd.extend(["-nostats", "-progress", "pipe:1"])
         cmd.extend(ffmpeg_args)
 
@@ -207,10 +211,13 @@ class FfmpegTool:
                         parts.append(f"speed={s}")
                     if parts:
                         progress_state["line"] = "  ".join(parts)
-                    # 每个 -progress 块 → 一条临时进度(SSE 实时、不落库,前端按 key 原地刷)。
-                    # 与 youtube_ingest 同姿势:在原生进度回调里直接发 logger.progress。
-                    if progress_key:
-                        done_sec = FfmpegTool._parse_out_time(t)
+                    # 每个 -progress 块 → 进度回调(供聚合)或一条临时进度(SSE 实时、不落库,
+                    # 前端按 key 原地刷)。与 youtube_ingest 同姿势:在原生进度回调里直接处理。
+                    done_sec = FfmpegTool._parse_out_time(t)
+                    if progress_cb is not None:
+                        if done_sec is not None:
+                            progress_cb(done_sec)      # 交调用方聚合,本调用不自发 logger.progress
+                    elif progress_key:
                         frac = (max(0.0, min(1.0, done_sec / progress_total))
                                 if (progress_total > 0 and done_sec is not None) else None)
                         pct = f"{frac * 100:.0f}% " if frac is not None else ""
@@ -375,6 +382,8 @@ class FfmpegTool:
         input_path: Union[str, Path],
         output_path: Union[str, Path],
         gpu_id: Optional[int] = None,
+        *,
+        progress_key: str = "",
     ) -> dict:
         """GPU 重压缩：NVDEC 解码 → hevc_nvenc 编码，全程显存直通，无 CPU 回退。
 
@@ -385,6 +394,8 @@ class FfmpegTool:
             output_path: 压缩输出路径
             gpu_id:      固定到指定 GPU 单卡编码（不切分）。None 时：多卡自动对半双卡并行，
                          单卡走默认 GPU。两版视频并发压缩时各占一卡，传入 0/1 避免争抢。
+            progress_key: 非空则发临时进度(→SSE 进度条)。总时长本方法自测，调用方只给 key。
+                         双卡路径下两半自动聚合成一条总进度条。
         """
         inp = Path(input_path)
         if not inp.exists():
@@ -395,10 +406,12 @@ class FfmpegTool:
 
         # 未指定 GPU 且有多卡 → 对半切分双卡并行（单文件最快）
         if gpu_id is None and FfmpegTool._get_nvenc_gpu_count() >= 2:
-            return FfmpegTool._compress_dual_gpu(inp, Path(output_path))
+            return FfmpegTool._compress_dual_gpu(inp, Path(output_path),
+                                                 progress_key=progress_key)
 
         # 单卡编码：gpu_id 指定则固定到该卡，否则默认 0
         idx = gpu_id if gpu_id is not None else 0
+        total = FfmpegTool.get_duration(inp) if progress_key else 0.0
         return FfmpegTool.run(
             [
                 "-hwaccel", "cuda", "-hwaccel_device", str(idx), "-hwaccel_output_format", "cuda",
@@ -410,7 +423,8 @@ class FfmpegTool:
                 "-c:a", "copy", "-map_metadata", "0",
                 "-movflags", "+faststart",
                 str(output_path),
-            ]
+            ],
+            progress_key=progress_key, progress_total=total,
         )
 
     @staticmethod
@@ -605,8 +619,11 @@ class FfmpegTool:
         return 1
 
     @staticmethod
-    def _compress_dual_gpu(inp: Path, output_path: Path) -> dict:
-        """对半切分视频，两张 GPU 并行 hevc_nvenc 编码，stream copy concat 合并。"""
+    def _compress_dual_gpu(inp: Path, output_path: Path, *,
+                           progress_key: str = "") -> dict:
+        """对半切分视频，两张 GPU 并行 hevc_nvenc 编码，stream copy concat 合并。
+
+        progress_key 非空时:两半各报自身"已完成秒数",相加 / 总时长 = 一条统一进度条。"""
         import time as _time
         duration = FfmpegTool.get_duration(inp, strict=True)
         mid = duration / 2.0
@@ -626,6 +643,25 @@ class FfmpegTool:
         errors: list[BaseException | None] = [None, None]
         t_start = _time.perf_counter()
 
+        # 双卡进度聚合:两半各报"已完成秒数",相加 / 总时长 = 一条统一进度条(前端按 key 原地刷)
+        halves = [0.0, 0.0]
+        plock = threading.Lock()
+
+        def _emit_progress() -> None:
+            with plock:
+                done = halves[0] + halves[1]
+            frac = max(0.0, min(1.0, done / duration)) if duration > 0 else None
+            pct = f"{frac * 100:.0f}% " if frac is not None else ""
+            logger.progress(f"处理中 {pct}双卡压缩", layer="ENGINES",
+                            component="FfmpegTool", key=progress_key, frac=frac)
+
+        def _progress_cb(idx: int) -> Callable[[float], None]:
+            def _cb(done_sec: float) -> None:
+                with plock:
+                    halves[idx] = done_sec
+                _emit_progress()
+            return _cb
+
         # -bf 0 禁用 B 帧，确保 DTS==PTS，避免 stream copy concat 后出现时间戳跳变
         _codec = ["-c:v", "hevc_nvenc", "-preset", "p3", "-rc", "vbr", "-cq", "28", "-g", "60", "-bf", "0", "-tag:v", "hvc1"]
         # NVDEC 解码 → 帧留显存 → NVENC 编码，全程 GPU 直通，无 CPU 往返
@@ -641,6 +677,7 @@ class FfmpegTool:
                     + post_input
                     + _codec
                     + ["-gpu", str(idx), "-c:a", "copy", "-map_metadata", "0", str(out)],
+                    progress_cb=_progress_cb(idx) if progress_key else None,
                 )
                 elapsed = _time.perf_counter() - t0
                 size_mb = out.stat().st_size / 1_048_576 if out.exists() else 0
@@ -663,6 +700,10 @@ class FfmpegTool:
         t1_thread.start()
         t0_thread.join()
         t1_thread.join()
+
+        if progress_key:   # 两半都收尾(成功/失败),清掉聚合进度行(concat 很快,不再报)
+            logger.progress("", layer="ENGINES", component="FfmpegTool",
+                            key=progress_key, done=True)
 
         if errors[0] or errors[1]:
             for tmp in (tmp0, tmp1):
