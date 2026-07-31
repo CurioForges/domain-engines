@@ -363,7 +363,7 @@ class IndexTTSEngine(BaseModel):
         reference_audio: Path,
         output_dir: Path | None = None,
         emotion_audio: Path | None = None,
-        emo_alpha: float = 0.6,
+        emo_alpha: float = 1.0,
         **_kwargs,
     ) -> dict:
         if not isinstance(text, str) or not text.strip():
