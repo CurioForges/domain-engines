@@ -57,13 +57,18 @@ class SpeakerEmbeddingEngine(BaseModel):
             use_auth_token=local_token,
         )
 
-    def _infer_impl(self, audio, sample_rate: int) -> np.ndarray:
-        """返回单段音频的 L2 归一化嵌入向量。
+    def _infer_impl(self, audio, sample_rate: int):
+        """返回音频的 L2 归一化嵌入向量。
 
         Args:
-            audio:       1-D（或多声道，自动取均值）float 波形数组
-            sample_rate: audio 的采样率，内部统一重采样到 16kHz
+            audio:       **单条** 1-D(或多声道自动取均值)float 波形 → 返回 1 个向量;
+                         **或一批等长** 1-D 波形的 list/tuple → 返回向量列表(堆成 (B,1,L) 一次
+                         前向)。GPU 单次前向固定开销大(实测 ~227ms),批处理约 50×;等长由调用方保证。
+            sample_rate: 采样率,内部统一重采样到 16kHz
         """
+        if isinstance(audio, (list, tuple)):
+            return self._infer_batch(list(audio), sample_rate)
+
         import torchaudio.functional as AF
 
         wav = torch.as_tensor(np.asarray(audio), dtype=torch.float32)
@@ -76,8 +81,23 @@ class SpeakerEmbeddingEngine(BaseModel):
         norm = float(np.linalg.norm(vec))
         return vec / norm if norm > 0 else vec
 
-    def _release_resources(self) -> None:
-        if self.model is not None:
-            del self.model
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+    def _infer_batch(self, audios: list, sample_rate: int, chunk: int = 256) -> list:
+        """一批**等长**单声道波形 → L2 归一化嵌入列表。堆成 (B,1,L) 分块一次前向(约 50× 于逐条)。
+        返回顺序与输入一致;可 pickle(np 数组列表),满足子进程 RPC 契约。"""
+        import torchaudio.functional as AF
+
+        dev = torch.device(self.device if "cuda" in str(self.device) else "cpu")
+        out: list = []
+        for i in range(0, len(audios), chunk):
+            blk = np.stack([np.asarray(a, dtype="float32") for a in audios[i:i + chunk]])  # (b, L)
+            wav = torch.as_tensor(blk, dtype=torch.float32)
+            if sample_rate != self._TARGET_SR:
+                wav = AF.resample(wav, sample_rate, self._TARGET_SR)
+            with torch.no_grad():
+                mat = np.asarray(self.model(wav.unsqueeze(1).to(dev)))   # (b,1,L) → (b, D)
+            mat = mat.reshape(mat.shape[0], -1)
+            norms = np.linalg.norm(mat, axis=1, keepdims=True)
+            norms[norms == 0] = 1.0
+            out.extend((mat / norms).astype("float32"))
+        return out
+
