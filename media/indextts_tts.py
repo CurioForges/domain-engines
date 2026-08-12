@@ -16,18 +16,24 @@ from ..base import BaseModel
 
 
 class IndexTTSEngine(BaseModel):
-    """IndexTTS 2.0 声纹克隆引擎 - 中文语音合成（Bilibili）。
+    """IndexTTS 2.5 声纹克隆引擎 - 多语种语音合成（Bilibili）。
 
-    代码源：本簇 indextts/（git 子模块,已迁入新系统树;indextts.infer_v2.IndexTTS2）
-    支持双参考音频：spk_audio_prompt（声纹）+ emo_audio_prompt（语气）
+    代码源：本簇 indextts/（git 子模块,已迁入新系统树;indextts.infer_v2_5.IndexTTS2）
+    支持双参考音频：spk_audio_prompt（声纹）+ emo_audio_prompt（语气）；按 ``lang`` 指定合成语种。
 
-    下载模型权重：
-        huggingface-cli download IndexTeam/IndexTTS \\
-            --local-dir checkpoints/indextts/checkpoints
+    下载模型权重（ModelScope,避 HF LFS stall）：
+        modelscope download --model IndexTeam/IndexTTS-2.5 \\
+            --local_dir checkpoints/indextts-2.5
+    w2v-bert-2.0 / campplus / bigvgan 等辅助子模型由 infer_v2_5 首次加载时经
+    ``ensure_models_available()`` 自动补下到 ``<model_dir>/hf_cache/``（ModelScope 源）。
 
     模型目录由 config.toml [models].models_dir + _MODEL_DIR 决定。
     """
     HEAVY_INFERENCE = True   # 载权重上 GPU:仅管线上下文可用(base 闸 + 纪律测试对拍)
+
+    # 逐段回收保持基类默认(True):生产双卡并发跑上百任务验证过 True 稳定。曾误判
+    # "并发 empty_cache 竞态"而关掉——真凶是 map_concurrent 跨线程传引擎致 current-device
+    # 错卡(已在基类修:引擎在自己 worker 线程内加载)。empty_cache 只清空闲块不动在用显存。
 
     _MODEL_NAME = "IndexTTS"
 
@@ -39,17 +45,11 @@ class IndexTTSEngine(BaseModel):
     # 不用 __file__.parents[N] 数层级,免得文件在包内挪位置就错位(曾踩)。
     _REPO_DIR = (Path(__file__).parent / "indextts").resolve()
 
-    # 相对于 get_models_dir() 的模型权重目录
-    _MODEL_DIR = "indextts/checkpoints"
+    # 相对于 get_models_dir() 的模型权重目录（IndexTTS-2.5）
+    _MODEL_DIR = "indextts-2.5"
 
-    _INFERENCE_PARAMS = {
-        "top_p": 0.8,
-        "top_k": 30,
-        "temperature": 0.8,       # 降低随机性，减少 attention 回头复读
-        "repetition_penalty": 5.0,
-        "num_beams": 3,
-        "max_mel_tokens": 1200,   # 默认 600 (~6–8s)，长句触顶后模型易复读；扩至 ~20s
-    }
+    # 生成参数用 infer_v2_5 内建默认（repetition_penalty=10 / max_mel_tokens=1500 等,
+    # 针对 2.5 调过）。旧 2.0 手调档（rep_penalty=5 / max_mel=1200 治其复读）已随 2.0 弃用。
 
     _NORMALIZER_MODEL = "qwen3.5:4b"
 
@@ -126,24 +126,27 @@ class IndexTTSEngine(BaseModel):
         cfg_path = model_dir / "config.yaml"
         if not cfg_path.exists():
             raise FileNotFoundError(
-                f"IndexTTS 模型未找到: {model_dir}\n"
-                f"请下载模型权重：\n"
-                f"  huggingface-cli download IndexTeam/IndexTTS "
-                f"--local-dir {model_dir}"
+                f"IndexTTS-2.5 模型未找到: {model_dir}\n"
+                f"请下载模型权重（ModelScope,避 HF LFS stall）：\n"
+                f"  modelscope download --model IndexTeam/IndexTTS-2.5 "
+                f"--local_dir {model_dir}"
             )
 
-        # infer_v2 在模块级设置了相对路径的 HF_HUB_CACHE，需要覆盖为绝对路径。
+        from indextts.infer_v2_5 import IndexTTS2  # type: ignore # noqa: PLC0415
+
+        # infer_v2_5 在模块级把 HF_HUB_CACHE 设成相对路径（./checkpoints/hf_cache）,
+        # 须在 import 后覆盖为绝对路径,免随 CWD 漂移。
         hf_cache = get_models_dir() / "hf_cache"
         hf_cache.mkdir(parents=True, exist_ok=True)
         os.environ["HF_HUB_CACHE"] = str(hf_cache)
 
-        from indextts.infer_v2 import IndexTTS2  # type: ignore # noqa: PLC0415
-
+        # 首次加载:w2v-bert-2.0 / campplus / bigvgan 若缺,infer_v2_5 经
+        # ensure_models_available() 自动补下到 model_dir/hf_cache（ModelScope 源）。
         with self._quiet_wetext_loggers():
             self.model = IndexTTS2(
                 cfg_path=str(cfg_path),
                 model_dir=str(model_dir),
-                use_fp16=False,
+                use_bf16=True,
                 device=self.device,
             )
 
@@ -364,6 +367,7 @@ class IndexTTSEngine(BaseModel):
         output_dir: Path | None = None,
         emotion_audio: Path | None = None,
         emo_alpha: float = 1.0,
+        lang: str = "zh",
         **_kwargs,
     ) -> dict:
         if not isinstance(text, str) or not text.strip():
@@ -397,9 +401,9 @@ class IndexTTSEngine(BaseModel):
                 spk_audio_prompt=str(ref_path),
                 text=text,
                 output_path=str(output_path),
+                lang=lang,
                 emo_audio_prompt=emo_path,
                 emo_alpha=emo_alpha if emo_path else 1.0,
-                **self._INFERENCE_PARAMS,
             )
 
         self._infer_progress_hint = "修整静音"
@@ -448,7 +452,9 @@ class IndexTTSEngine(BaseModel):
         shutil.move(str(tmp), str(path))
 
     def _release_resources(self) -> None:
-        if self.model is not None:
+        # getattr 兜底:__init__ 若在 super().__init__() 前抛错,self.model 未设,
+        # __del__→release→此处不能因 AttributeError 再抛(否则 __del__ 噪音刷屏)。
+        if getattr(self, "model", None) is not None:
             del self.model
         if torch.cuda.is_available():
             torch.cuda.empty_cache()

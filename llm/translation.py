@@ -27,8 +27,6 @@ class TranslationEngine(LLMBaseEngine):
     # 保留最近 N 组译文对作为 few-shot 上下文，避免长会话污染。
     _CONTEXT_SIZE = 6
     _MAX_SCRIPT_RETRY = 3
-    _MAX_OMISSION_RETRY = 2
-    _MIN_SPLIT_CHARS = 60  # 低于此长度不做拆分翻译
     # 时长感知翻译:超短源句(口播时长短)若译文过长,配音塞不进画面——视频最多慢放到
     # BGM_MAX_RATIO=2× + TTS 最多压 _TTS_MAX_RATIO=1.2×,合计 ~2.4× 上限。给 CJK 目标的
     # 短句注入字数预算,提示精简,避免"源 0.88s / 译文 3.48s"这类塞不下的错位。
@@ -36,8 +34,6 @@ class TranslationEngine(LLMBaseEngine):
     _FIT_STRETCH: float = 2.0      # 目标"配音时长/源时长"上限(留 margin,物理上限 ~2.4)
     _SHORT_LINE_SEC: float = 3.0   # 仅对 ≤ 此源时长的短句施加预算(长句自然译文本就塞得下)
     _MIN_CHARS: int = 6            # 预算下限,别把句子逼到无法达意
-    # 译文尾部带有省略号（模型未翻译完即截断）时触发重试
-    _OMISSION_SUFFIX_RE = regex.compile(r"(?:\.{2,}|\u2026+)\s*$")
     _LANG_TO_SCRIPTS: dict[str, tuple[str, ...]] = {
         "zh": ("Han",),
         "ja": ("Han", "Hiragana", "Katakana"),
@@ -248,84 +244,6 @@ class TranslationEngine(LLMBaseEngine):
             },
         ]
 
-    @staticmethod
-    def _find_split_point(text: str, src_lang: str = "en") -> int:
-        """在文本中间区域找最佳语义断点。
-
-        优先使用 SplitPredictor（spaCy 依存句法评分），
-        不可用时降级为符号匹配（句号 > 连接词 > 逗号 > 空格）。
-        """
-        from .split_predictor import get_predictor
-
-        words_list = text.split()
-        predictor = get_predictor(src_lang)
-        if predictor and len(words_list) >= 4:
-            min_keep = max(1, len(words_list) // 5)
-            best_idx = predictor.best_split_index(
-                [{"word": w} for w in words_list], min_keep=min_keep
-            )
-            if best_idx is not None:
-                # 在原文中定位第 best_idx 个词结尾后的字符位置
-                pos = 0
-                for i, word in enumerate(words_list):
-                    word_pos = text.find(word, pos)
-                    if word_pos == -1:
-                        break
-                    pos = word_pos + len(word)
-                    if i == best_idx:
-                        while pos < len(text) and text[pos].isspace():
-                            pos += 1
-                        if 0 < pos < len(text):
-                            return pos
-                        break
-
-        # 降级：符号匹配
-        mid = len(text) // 2
-        lo = max(len(text) // 5, 1)
-        hi = min(len(text) * 4 // 5, len(text) - 1)
-        for pat in [
-            r"[.!?;]\s+",
-            r",\s+(?:and|but|so|because|however|although|while|when|since|though)\s",
-            r",\s+",
-            r"\s+",
-        ]:
-            candidates = [m.end() for m in regex.finditer(pat, text) if lo <= m.end() <= hi]
-            if candidates:
-                return min(candidates, key=lambda p: abs(p - mid))
-        return mid
-
-    def _split_and_translate(self, text: str) -> str:
-        """将原文在语义断点处拆成两半分别翻译后拼接，用于省略截断兜底。"""
-        split_pos = self._find_split_point(text)
-        part1 = text[:split_pos].strip()
-        part2 = text[split_pos:].strip()
-        if not part1 or not part2:
-            return text  # 拆分无效，返回原文
-        logger.warning(
-            "省略截断重试耗尽，执行语义拆分翻译 src_len=%d split=%d",
-            len(text), split_pos,
-            layer="ENGINES", component="TranslationEngine",
-        )
-        history = self._build_history_messages()
-        result1 = super()._infer_impl([
-            {"role": "system", "content": self._system_prompt},
-            *history,
-            {"role": "user", "content": self._build_user_message(part1)},
-        ])
-        result2 = super()._infer_impl([
-            {"role": "system", "content": self._system_prompt},
-            *history,
-            {"role": "user", "content": self._build_user_message(part2)},
-        ])
-        assert isinstance(result1, str) and isinstance(result2, str)
-        # 若某半段仍截断，对其再做一次拆分（最多一层递归）
-        if self._OMISSION_SUFFIX_RE.search(result1) and len(part1) >= self._MIN_SPLIT_CHARS:
-            result1 = self._split_and_translate(part1)
-        if self._OMISSION_SUFFIX_RE.search(result2) and len(part2) >= self._MIN_SPLIT_CHARS:
-            result2 = self._split_and_translate(part2)
-        sep = "" if self._is_cjk_target(self._target_language) else " "
-        return (result1.strip() + sep + result2.strip()).strip()
-
     def _char_budget(self, src_dur: float | None) -> int | None:
         """CJK 短句的译文字数预算:源口播时长 × 速率 × 可拉伸倍数。非 CJK/长句返回 None。"""
         if not src_dur or src_dur <= 0 or src_dur > self._SHORT_LINE_SEC:
@@ -386,37 +304,6 @@ class TranslationEngine(LLMBaseEngine):
 
         local_result = super()._infer_impl(local_messages)
         assert isinstance(local_result, str)
-
-        # ── 省略号检测：模型用 ... / …… 截断译文时重试 ─────────────────────────
-        omission_retry = 0
-        while omission_retry < self._MAX_OMISSION_RETRY and self._OMISSION_SUFFIX_RE.search(local_result):
-            logger.warning(
-                "译文尾部含省略号，疑似翻译截断，触发重试 target=%s suffix=%s",
-                self._target_language,
-                local_result[-10:].strip(),
-                layer="ENGINES",
-                component="TranslationEngine",
-            )
-            omission_retry += 1
-            # 重新发送原始请求，系统提示中追加明确禁止尾部省略号的约束；
-            # 不将上一次不完整的译文放入 assistant 消息，避免模型重复生成上下文历史。
-            retry_system = (
-                self._system_prompt
-                + "\nCRITICAL (omission retry): Do NOT end your translation with ellipsis (…, ...). "
-                  "Translate the COMPLETE source sentence — every word, to the very end. "
-                  "If the sentence feels long, keep going until you reach the final word."
-            )
-            omission_messages = [
-                {"role": "system", "content": retry_system},
-                *self._build_history_messages(),
-                {"role": "user", "content": self._build_user_message(text, speaker, max_chars)},
-            ]
-            local_result = super()._infer_impl(omission_messages)
-            assert isinstance(local_result, str)
-
-        # 重试耗尽后仍有省略号 → 语义拆分分段翻译
-        if self._OMISSION_SUFFIX_RE.search(local_result) and len(text) >= self._MIN_SPLIT_CHARS:
-            local_result = self._split_and_translate(text)
 
         # ── 字符集校验 + 重试 ──────────────────────────────────────────────────
         local_retry = 0
