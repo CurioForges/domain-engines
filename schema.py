@@ -19,7 +19,12 @@ DOMAIN = "engines"
 
 
 class EngineSettings(Record):
-    """全局引擎运行时设置(**非密钥**;所有用到该资源的引擎共用的部署事实)。"""
+    """全局引擎运行时设置(部署事实;所有用到该资源的引擎共用)。
+
+    **多为非密钥**(端点/模型名),但 ``term_cloud_api_key`` 是**密钥例外**:为满足"前端直接
+    配置云端凭据"随 model/base_url 同处入库——store.db 因此须当密钥文件对待(与
+    ``platform_adapters.Cookies`` 同例,同一方代码/同信任边界故可接受)。前端设置页只回显、
+    不外泄该字段值。"""
 
     # ollama 推理服务端点(全部 LLM 引擎共用);默认取库内唯一兜底源(env→localhost)
     ollama_host: str = Field(default_factory=ollama_host)
@@ -27,6 +32,12 @@ class EngineSettings(Record):
     llm_general_model: str = "qwen3.6:27b"          # 主力大模型(翻译/术语/选题/编排)
     vision_model: str = "gemma4:12b"                # 视觉校验(封面乱码检查)
     embedding_model: str = "qwen3-embedding:0.6b"   # 向量嵌入(资讯聚类)
+    # 术语云端翻译引擎(B 路线:带上下文译新术语,接更大规模外部模型保绝对准确)——前端可配,
+    # 三者空任一 = B 停用(仅 C+A 生效)。base_url 用 OpenAI 兼容端点。
+    term_cloud_base_url: str = ""                   # 如 https://api.provider.com/v1
+    term_cloud_model: str = ""                      # 云端高级模型名
+    term_cloud_api_key: str = ""                    # ⚠ 密钥例外入库(见类注)
+    term_cloud_temperature: float = 0.0             # 术语翻译求确定性,默认 0
 
 
 TABLES = {
