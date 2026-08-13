@@ -18,19 +18,24 @@ def get_speech_timestamps(audio_path: Path, sampling_rate: int = 16000) -> list[
     失败时返回空列表，调用方应将空列表视为"无 VAD 数据"而非"无人声"，
     保持降级行为（不过滤任何段）。
     """
+    # 进度走 SSE 实时(logger.progress:不落 hub_logs、不进控制台;key 前端原地刷同一行、
+    # done=True 清行)。VAD 被多个步骤反复调用,完成行若落库=黑匣子噪音;结果由返回值驱动,
+    # 无需持久。仅**失败**留 warning 进黑匣子(失败要留档)。
     try:
         from silero_vad import load_silero_vad, read_audio, get_speech_timestamps as _get_ts  # type: ignore[import]
+        logger.progress("VAD 分析中: %s" % Path(audio_path).name,
+                        layer="ENGINES", component="VAD", key="vad")
         model = load_silero_vad()
         wav = read_audio(str(audio_path), sampling_rate=sampling_rate)
         ts = _get_ts(wav, model, sampling_rate=sampling_rate, return_seconds=True)
         intervals = [(float(t["start"]), float(t["end"])) for t in ts]
-        logger.info(
-            "VAD 完成: %d 段人声 总时长 %.1fs",
-            len(intervals), sum(e - s for s, e in intervals),
-            layer="ENGINES",
-        )
+        logger.progress(
+            "VAD 完成: %d 段人声 总时长 %.1fs" % (
+                len(intervals), sum(e - s for s, e in intervals)),
+            layer="ENGINES", component="VAD", key="vad", frac=1.0, done=True)
         return intervals
     except Exception as exc:
+        logger.progress("", layer="ENGINES", component="VAD", key="vad", done=True)   # 清 live 行
         logger.warning("silero-vad 不可用，跳过 VAD 过滤 err=%s", exc, layer="ENGINES")
         return []
 

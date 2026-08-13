@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import abc
 import contextlib
+import contextvars
 import gc
 import io
 import logging
@@ -41,7 +42,7 @@ import uuid
 from contextlib import nullcontext
 from enum import Enum
 from pathlib import Path
-from typing import Any, Generic, Iterator, Optional, Self, TypeVar
+from typing import Any, Callable, Generic, Iterator, Optional, Self, Sequence, TypeVar
 
 from .. import logger
 
@@ -179,6 +180,29 @@ def _heavy_gate_open() -> bool:
     return _heavy_gate_depth > 0
 
 
+# 环境取消探针:子进程模式 infer 等结果时轮询它,命中即强杀子进程并抛出调用方指定的异常。
+# 存 (check, exc):check 无参返回 bool;exc 是命中时抛的异常类。管线 runner 注册
+# (ctx取消, JobCancelled),使基类无需 import scheduler 域即能让取消被 runner 正确归类为 cancelled。
+# contextvar:asyncio.to_thread 会把上下文拷进执行线程,故 runner 线程内注册、同线程的 infer 可见。
+_CANCEL_CTX: "contextvars.ContextVar" = contextvars.ContextVar("_engine_cancel", default=None)
+
+
+@contextlib.contextmanager
+def cancellation_scope(check: Callable[[], bool], exc: type = RuntimeError):
+    """注册环境取消探针(见 _CANCEL_CTX)。``check`` 命中时,子进程模式的 infer 强杀子进程并抛 ``exc``。"""
+    token = _CANCEL_CTX.set((check, exc))
+    try:
+        yield
+    finally:
+        _CANCEL_CTX.reset(token)
+
+
+def _current_cancel():
+    """返回当前环境 (check, exc);未注册则 (None, None)。"""
+    v = _CANCEL_CTX.get()
+    return v if v else (None, None)
+
+
 def _summarize_infer_result(result: Any) -> str:
     """推理结果的日志摘要(与原版同构)。"""
     try:
@@ -219,6 +243,16 @@ class BaseModel(Generic[_R], abc.ABC):
     # 标记须与静态识别(import 推理框架)一致——test_import_discipline 对拍执法。
     HEAVY_INFERENCE: bool = False
 
+    # 单实例峰值显存需求(GB,跨其占用的所有卡合计);0=未声明/轻量,不约束并发。
+    # 用途:map_concurrent 据此判能否 per-card 复制多实例——若 > 单卡容量,该实例已属
+    # 模型并行(自管多卡,如 TextErase/FireRedEdit),无法在同一批卡上复制 → 显式拒绝并发。
+    VRAM_GB: float = 0.0
+
+    # 单次推理是否在独立子进程里跑(故障隔离 + 完美显存回收)。None=取 HEAVY_INFERENCE
+    # (重引擎默认走子进程,轻引擎进程内)。IPC 不友好的重引擎(张量返回/自带多卡子进程池)
+    # 显式置 False 留进程内。子进程内的实例标 _in_worker=True 走进程内路径防递归 spawn。
+    SUBPROCESS_INFER: Optional[bool] = None
+
     _LOAD_LOCKS_GUARD = threading.Lock()
     _CLASS_LOAD_LOCKS: dict[type, threading.RLock] = {}
     _DEVICE_LOAD_LOCKS: dict[str, threading.RLock] = {}
@@ -237,6 +271,15 @@ class BaseModel(Generic[_R], abc.ABC):
         self._model_cache_path: str | None = None
         self._is_loaded = False
         self._infer_progress_hint: str = ""
+        self._in_worker: bool = False   # True=本实例已在子进程内(map_concurrent/RPC worker),走进程内路径
+        # 单次推理子进程模式的句柄/队列/锁/线程(None=未起/进程内;Any 因跨进程构件无静态类型)
+        self._sp_proc: Any = None
+        self._sp_req_q: Any = None
+        self._sp_res_q: Any = None
+        self._sp_log_q: Any = None
+        self._sp_lock: Any = None
+        self._sp_stop_log: Any = None
+        self._sp_log_thread: Any = None
 
     # ── 环境与资源 ───────────────────────────────────────────────────────────
 
@@ -408,29 +451,35 @@ class BaseModel(Generic[_R], abc.ABC):
         """子类实现实际加载。必须赋值 self.model 并置推理模式。"""
 
     def __enter__(self) -> Self:
-        if not self._is_loaded:
-            if (self.HEAVY_INFERENCE and not _heavy_gate_open()
-                    and os.environ.get("GCP_ALLOW_HEAVY_OUTSIDE_PIPELINE") != "1"):
-                raise RuntimeError(
-                    f"{type(self).__name__} 是重推理引擎(载权重上 GPU),只准在 task 管线"
-                    "上下文内使用(heavy_inference_scope)——域服务/handler 直调会与运行中"
-                    "的任务抢显卡。手工排障可显式设 GCP_ALLOW_HEAVY_OUTSIDE_PIPELINE=1 放行")
-            try:
-                _install_output_proxies()
-                BaseModel._ensure_model_cache_env()
-                device = (self._get_best_device()
-                          if self.device in (None, "", "auto") else self.device)
-                with type(self)._get_class_load_lock():
-                    with BaseModel._get_device_load_lock(str(device)):
-                        self.device = str(device)
-                        # stdout 抑制窗口在 load() 内只包 _load_impl:
-                        # 开始/收口两行日志必须到终端(此前包整个 load 把它们也吞了)
-                        with BaseModel._quiet_third_party_loggers():
-                            self.load(device_id=self.device)
-                self._is_loaded = True
-            except Exception as e:
-                self._release_resources()
-                raise RuntimeError(f"Model load failed: {e}") from e
+        if self._is_loaded:
+            return self
+        if (self.HEAVY_INFERENCE and not _heavy_gate_open()
+                and os.environ.get("GCP_ALLOW_HEAVY_OUTSIDE_PIPELINE") != "1"):
+            raise RuntimeError(
+                f"{type(self).__name__} 是重推理引擎(载权重上 GPU),只准在 task 管线"
+                "上下文内使用(heavy_inference_scope)——域服务/handler 直调会与运行中"
+                "的任务抢显卡。手工排障可显式设 GCP_ALLOW_HEAVY_OUTSIDE_PIPELINE=1 放行")
+        # 重引擎单次推理在**独立子进程**里跑(故障隔离 + 完美显存回收);已在子进程内
+        # (_in_worker:map_concurrent worker / 本模式 RPC 子进程)则进程内直载,防递归 spawn。
+        if self._subprocess_enabled() and not self._in_worker:
+            self._enter_subprocess()
+            return self
+        try:
+            _install_output_proxies()
+            BaseModel._ensure_model_cache_env()
+            device = (self._get_best_device()
+                      if self.device in (None, "", "auto") else self.device)
+            with type(self)._get_class_load_lock():
+                with BaseModel._get_device_load_lock(str(device)):
+                    self.device = str(device)
+                    # stdout 抑制窗口在 load() 内只包 _load_impl:
+                    # 开始/收口两行日志必须到终端(此前包整个 load 把它们也吞了)
+                    with BaseModel._quiet_third_party_loggers():
+                        self.load(device_id=self.device)
+            self._is_loaded = True
+        except Exception as e:
+            self._release_resources()
+            raise RuntimeError(f"Model load failed: {e}") from e
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb) -> bool:
@@ -444,12 +493,322 @@ class BaseModel(Generic[_R], abc.ABC):
         self.release()
 
     def release(self) -> None:
-        """幂等释放(与原版一致):清资源 → 归零状态 → 统一回收内存。"""
+        """幂等释放(与原版一致):清资源 → 归零状态 → 统一回收内存。
+
+        子进程模式:杀子进程即整块回收其显存(不必逐资源清),父进程只拆队列/线程。
+        """
+        if self._sp_proc is not None:
+            self._sp_teardown()
+            self._is_loaded = False
+            return
         if self._is_loaded:
             self._release_resources()
             self._is_loaded = False
             self.model = None
             self._reclaim_memory()
+
+    # ── 单次推理子进程模式(重引擎:故障隔离 + 完美回收)────────────────────────────
+    def _subprocess_enabled(self) -> bool:
+        """本引擎单次推理是否走子进程。SUBPROCESS_INFER 未声明(None)则取 HEAVY_INFERENCE。"""
+        v = self.SUBPROCESS_INFER
+        return self.HEAVY_INFERENCE if v is None else bool(v)
+
+    def _enter_subprocess(self) -> None:
+        """spawn 一个常驻子进程:把**未加载的 self**(cloudpickle)送进去在那边载模型,
+        之后 infer() 走 RPC。子进程原生崩溃只隔离在子进程,父进程(task-worker)存活。"""
+        import multiprocessing as _mp
+        import queue as _queue
+
+        import cloudpickle
+
+        mpctx = _mp.get_context("spawn")   # CUDA 必须 spawn
+        req_q, res_q, log_q, ready_q = mpctx.Queue(), mpctx.Queue(), mpctx.Queue(), mpctx.Queue()
+
+        self._in_worker = True                     # 子进程副本标记为"在 worker 内"→ 那边 __enter__ 进程内直载
+        try:
+            blob = cloudpickle.dumps(self)         # 此刻 self 无队列/未加载,可 pickle
+        except Exception as e:                     # 显式失败(铁律#4):点名不可序列化,别抛裸 PicklingError
+            self._in_worker = False
+            raise RuntimeError(
+                f"{type(self).__name__} 无法送进子进程:实例不可 pickle({e})。重引擎 __init__ "
+                "只应存轻量配置,勿在其中建锁/文件句柄/CUDA handle 等不可序列化对象") from e
+        self._in_worker = False
+
+        proc = mpctx.Process(target=_mp_rpc_worker,
+                             args=(blob, req_q, res_q, log_q, ready_q), daemon=False)
+        proc.start()
+        self._sp_proc = proc
+        self._sp_req_q, self._sp_res_q, self._sp_log_q = req_q, res_q, log_q
+        # 单 worker 顺序处理:同实例多线程并发 infer 时,请求→响应须成对不交叉(否则结果错配)。
+        # 契约(base doc:无状态则同实例可多线程 infer)靠此锁在子进程模式下续存——并发调用串行化。
+        self._sp_lock = threading.Lock()
+
+        # 日志中继线程:排空 log_q → reinject 回主进程(保真 + 落库 + SSE),复用 map_concurrent 的构件
+        self._sp_stop_log = threading.Event()
+
+        def _drain() -> None:
+            while not self._sp_stop_log.is_set():
+                try:
+                    rec = log_q.get(timeout=0.2)
+                except _queue.Empty:
+                    continue
+                if rec is None:
+                    break
+                with contextlib.suppress(Exception):
+                    logger.reinject(rec)
+            with contextlib.suppress(Exception):
+                while True:
+                    rec = log_q.get_nowait()
+                    if rec is None:
+                        break
+                    logger.reinject(rec)
+
+        self._sp_log_thread = threading.Thread(target=_drain, daemon=True)
+        self._sp_log_thread.start()
+
+        # 等子进程载模型就绪(或加载即崩)。载 FLUX 可 ~30s,故轮询 liveness 而非死等。
+        while True:
+            try:
+                ok, err = ready_q.get(timeout=0.5)
+                break
+            except _queue.Empty:
+                if not proc.is_alive():
+                    rc = proc.exitcode
+                    self._sp_teardown()
+                    raise RuntimeError(
+                        f"{type(self).__name__} 子进程加载即崩 rc={rc}(原生故障已隔离,task-worker 存活)")
+        if not ok:
+            self._sp_teardown()
+            raise RuntimeError(f"{type(self).__name__} 子进程加载失败: {err}")
+        self._is_loaded = True
+
+    def _rpc_infer(self, args: tuple, kwargs: dict, quiet: bool, suppress_logs: bool,
+                   cancelled: Optional[Callable[[], bool]] = None) -> Any:
+        """把一次 infer 的参数送进子进程执行、取回结果(start/finish 日志在子进程内打、经队列中继)。
+
+        锁串行化:单 worker 顺序处理,同实例多线程并发 infer 时请求→响应须成对,否则跨线程结果错配。
+        取消:显式 ``cancelled`` 优先,否则用环境探针(cancellation_scope);命中即**强杀子进程**并抛
+        环境指定异常(管线里=JobCancelled)——这才让"取消/卡死一个原生调用"真正可中断(进程内做不到)。
+        """
+        import queue as _queue
+        if cancelled is not None:
+            check, cexc = cancelled, RuntimeError
+        else:
+            check, cexc = _current_cancel()
+        with self._sp_lock:
+            self._sp_req_q.put((args, kwargs, quiet, suppress_logs))
+            while True:
+                try:
+                    ok, payload = self._sp_res_q.get(timeout=0.5)
+                    break
+                except _queue.Empty:
+                    if not self._sp_proc.is_alive():
+                        rc = self._sp_proc.exitcode
+                        self._sp_teardown()
+                        self._is_loaded = False
+                        raise RuntimeError(
+                            f"{type(self).__name__} 推理子进程意外退出 rc={rc}"
+                            "(原生崩溃已隔离,task-worker 存活,任务可重试)")
+                    if check is not None and check():        # 任务取消/卡死:强杀子进程,立即脱身
+                        self._sp_teardown(force=True)         # 子进程正忙/卡死,直接 terminate 不等优雅退出
+                        self._is_loaded = False
+                        raise (cexc or RuntimeError)(
+                            f"{type(self).__name__} 推理已取消,子进程已强杀")
+            if not ok:
+                repr_exc, tb = payload
+                raise RuntimeError(f"{type(self).__name__} 子进程推理失败: {repr_exc}\n{tb}")
+            return payload
+
+    def _sp_teardown(self, force: bool = False) -> None:
+        """拆子进程:优雅(哨兵→join)或强杀(force=True,取消/卡死时直接 terminate);
+        停日志线程;清队列/句柄(幂等)。"""
+        import contextlib as _c
+        proc = self._sp_proc
+        if proc is None:
+            return
+        if force:
+            with _c.suppress(Exception):
+                proc.terminate()                  # 子进程正忙/卡死:不等优雅退出,直接杀
+        else:
+            with _c.suppress(Exception):
+                if proc.is_alive():
+                    self._sp_req_q.put(None)      # 请求循环退出哨兵(空闲子进程即刻退出)
+            with _c.suppress(Exception):
+                proc.join(timeout=10)
+        with _c.suppress(Exception):
+            if proc.is_alive():
+                proc.terminate()
+                proc.join(timeout=5)
+        # 停日志中继
+        with _c.suppress(Exception):
+            self._sp_stop_log.set()
+            self._sp_log_q.put(None)
+        with _c.suppress(Exception):
+            self._sp_log_thread.join(timeout=3)
+        # mp.Queue 有后台 feeder 线程:未排空即 join 会挂 → cancel 掉
+        for _q in (self._sp_req_q, self._sp_res_q, self._sp_log_q):
+            if _q is None:
+                continue
+            with _c.suppress(Exception):
+                _q.cancel_join_thread()
+        self._sp_proc = None
+        self._sp_req_q = self._sp_res_q = self._sp_log_q = None
+
+    # ── 批量并发(纯进程级:每卡一独立子进程,IPC 全焊进基类,调用方无感)────────────────
+    @classmethod
+    def map_concurrent(
+        cls,
+        items: Sequence[Any],
+        work: Optional[Callable[[Self, Any], Any]] = None,
+        *,
+        max_cards: Optional[int] = None,
+        cancelled: Callable[[], bool] = lambda: False,
+        on_progress: Optional[Callable[[int, int], None]] = None,
+        **init_kwargs: Any,
+    ) -> list:
+        """批量并发:每卡一**独立子进程**(spawn),抢占式取 item、跑 ``work(engine, item)``,
+        按 ``items`` 原序返回 ``[work 返回值]``。单次推理仍走 ``with cls() as e: e.infer(...)``。
+
+        **纯进程级**:各卡进程有独立 CUDA 上下文 + Triton/Python 全局态 → 从根上免疫
+        "跨线程 current-device / Triton 并发编译 / forward-hook 串台"这类线程竞态,任何引擎
+        都能真多卡并行(不再有 ``_CONCURRENT_SAFE`` 之说)。``work=None`` 走默认(见 _mp_default_work)。
+
+        **IPC 全部由基类承担、调用方无感**:
+        · ``work`` 用 **cloudpickle** 序列化 → 调用方照常写捕获上下文的闭包(``lambda engine,
+          item: ...``),无需改顶层函数;
+        · item / 返回值经队列自动跨进程传递(须可 pickle——普通 dict/list/str/数组均可);
+        · 子进程生命周期日志经队列中继回主进程 ``logger.reinject``(保真 layer/component/phase + 落库 + SSE);
+        · 加载**跨进程串行化**(mp 锁),避免各进程同时解包权重撑爆 tmpfs、或同时抢显存(载完即放锁、推理并行);
+        · ``cancelled`` / ``on_progress`` 在主进程轮询/回调(照常传闭包,不跨进程);
+        · 重引擎闸在子进程内开 ``heavy_inference_scope``;异常经队列回传、在主进程抛出。
+
+        **唯一约束**(进程内存隔离的硬事实,非本类可绕):``work`` 要把每项结果 **return** 出来
+        (基类原序交回),别指望"在 worker 里原地改共享对象"——那改的是子进程副本、传不回来。
+        ``cls.__init__`` 须接受 ``device_id``;``item``/返回值须可 pickle。
+
+        **显存闸**:子类声明 ``VRAM_GB``(单实例峰值)后,若 > 单卡容量即模型并行的单实例引擎
+        (自管多卡),无法 per-card 复制 → 本方法**抛 RuntimeError 拒绝并发**,须改用单次 ``infer()``。
+        """
+        import multiprocessing as _mp
+        import queue as _queue
+
+        import cloudpickle
+
+        n = len(items)
+        if n == 0:
+            return []
+
+        try:
+            import torch
+            ngpu = torch.cuda.device_count() if torch.cuda.is_available() else 0
+        except Exception:  # noqa: BLE001
+            ngpu = 0
+        k = ngpu if max_cards is None else min(max_cards, ngpu)
+        k = max(1, k)
+        device_ids: list[Optional[int]] = list(range(k)) if ngpu else [None]
+
+        # 显存闸:单实例峰值显存 > 单卡容量 = 模型并行的单实例引擎(自管多卡,如 TextErase/
+        # FireRedEdit)——各实例已吃掉多张卡,无法在同一批卡上 per-card 复制多实例。显式拒绝
+        # 并发(铁律#4:前置条件缺失就抛清晰错,不静默兜底),令调用方走单次 infer()。
+        if ngpu and cls.VRAM_GB > 0:
+            import torch   # ngpu>0 已保证可导入;显式再导让静态检查确定其绑定
+            cap_gb = min(
+                torch.cuda.get_device_properties(d).total_memory for d in device_ids
+            ) / (1024 ** 3)
+            if cls.VRAM_GB > cap_gb:
+                raise RuntimeError(
+                    f"{cls.__name__} 单实例显存需求 {cls.VRAM_GB:.0f}G > 单卡容量 {cap_gb:.0f}G"
+                    f"(模型并行·自管多卡),不支持并发复制;"
+                    f"请用 `with {cls.__name__}() as e: e.infer(...)` 单实例调用")
+
+        work_blob = cloudpickle.dumps(work)   # 闭包也能送进子进程(标准 pickle 送不了 lambda)
+        mpctx = _mp.get_context("spawn")       # CUDA 必须 spawn(fork 带不动 CUDA 上下文)
+        task_q = mpctx.Queue()
+        for pair in enumerate(items):
+            task_q.put(pair)
+        result_q = mpctx.Queue()
+        log_q = mpctx.Queue()
+        cancel_evt = mpctx.Event()
+        load_lock = mpctx.Lock()   # 跨进程加载串行:防各进程同时解包权重撑爆 tmpfs + 同时抢显存
+
+        procs = [mpctx.Process(
+            target=_mp_worker,
+            args=(cls, d, init_kwargs, work_blob, task_q, result_q, log_q, cancel_evt, load_lock),
+            daemon=False) for d in device_ids]
+        for p in procs:
+            p.start()
+
+        # 日志中继线程:排空 log_q → reinject 回主进程(保真 layer/component/phase + 落库 + SSE)
+        stop_log = threading.Event()
+
+        def _drain_logs() -> None:
+            while not stop_log.is_set():
+                try:
+                    rec = log_q.get(timeout=0.2)
+                except _queue.Empty:
+                    continue
+                if rec is not None:
+                    with contextlib.suppress(Exception):
+                        logger.reinject(rec)
+            while True:                       # 收尾再排空一次,别落下已入队的行
+                try:
+                    rec = log_q.get_nowait()
+                except _queue.Empty:
+                    break
+                if rec is not None:
+                    with contextlib.suppress(Exception):
+                        logger.reinject(rec)
+
+        log_thread = threading.Thread(target=_drain_logs, daemon=True)
+        log_thread.start()
+
+        results: list[Any] = [None] * n
+        first_error: Optional[tuple] = None
+        collected = 0
+        try:
+            while collected < n:
+                if cancelled() and not cancel_evt.is_set():
+                    cancel_evt.set()
+                try:
+                    idx, ok, payload = result_q.get(timeout=0.5)
+                except _queue.Empty:
+                    if not any(p.is_alive() for p in procs):
+                        break   # 进程都退了仍没凑齐:防死等(worker 崩溃/被杀)
+                    continue
+                if idx == -1:                          # worker 加载/进入失败
+                    first_error = first_error or payload
+                    cancel_evt.set()
+                    continue
+                collected += 1
+                if ok:
+                    results[idx] = payload
+                else:
+                    first_error = first_error or payload
+                    cancel_evt.set()
+                if on_progress is not None:
+                    with contextlib.suppress(Exception):
+                        on_progress(collected, n)
+        finally:
+            for p in procs:
+                p.join(timeout=30)
+            for p in procs:
+                if p.is_alive():
+                    p.terminate()
+            stop_log.set()
+            log_thread.join(timeout=5)
+            # mp.Queue 有后台 feeder 线程:若 worker 死于加载/异常、未排空 task_q,
+            # 残留缓冲会让本进程退出时卡在 feeder join 上(实录:worker load 失败即挂)。
+            # cancel_join_thread 令 feeder 不阻塞退出;成功路径队列已排空,此调用无害。
+            for _q in (task_q, result_q, log_q):
+                with contextlib.suppress(Exception):
+                    _q.cancel_join_thread()
+                with contextlib.suppress(Exception):
+                    _q.close()
+
+        if first_error is not None:
+            msg, tb = first_error if isinstance(first_error, tuple) else (str(first_error), "")
+            raise RuntimeError(f"map_concurrent 子进程失败: {msg}\n{tb}")
+        return results
 
     def _release_resources(self) -> None:
         """子类重写:del self.model / empty_cache 等。基类管状态标记。"""
@@ -500,17 +859,27 @@ class BaseModel(Generic[_R], abc.ABC):
                 parts.append(f"{k}=<{type(v).__name__}>")
         return " ".join(parts)
 
-    def infer(self, *args: Any, suppress_logs: bool = True, **kwargs: Any) -> _R:
+    def infer(self, *args: Any, suppress_logs: bool = True, quiet: bool = False,
+              cancelled: Optional[Callable[[], bool]] = None, **kwargs: Any) -> _R:
         """统一推理入口:开始行(执行什么+在哪)+ 带计时/摘要的收口行,两条,
-        无心跳;推理后按 _RECLAIM_AFTER_INFER 回收缓存。"""
+        无心跳;推理后按 _RECLAIM_AFTER_INFER 回收缓存。
+
+        ``quiet=True``:跳过逐次 start/finish 生命周期行——供**紧循环批量调用**(如 S03
+        声纹纠错逐段算嵌入,几十上百次 ×0.05s)用,避免刷爆 hub_logs;调用方自行发
+        一条 ``logger.progress`` live 进度 + 一条汇总即可。回收/上下文等行为不变。"""
         if not self._is_loaded:
             raise RuntimeError("Model is not loaded. Use 'with' statement.")
+        # 子进程模式:参数送子进程内跑真 infer(其 start/finish 日志经队列中继回来);
+        # 子进程内本身(_in_worker)则直跑,不再转发(否则递归)。
+        if self._sp_proc is not None and not self._in_worker:
+            return self._rpc_infer(args, kwargs, quiet, suppress_logs, cancelled)
         eng = self.__class__.__name__
         desc = self._describe_infer(args, kwargs)
         op_id = uuid.uuid4().hex[:8]   # 与收口行精确配对(结构化 phase,不猜文本)
-        logger.info("执行开始%s @ %s",
-                    f":{desc}" if desc else "", self.device or "cpu",
-                    layer="ENGINES", component=eng, phase=f"infer:start:{op_id}")
+        if not quiet:
+            logger.info("执行开始%s @ %s",
+                        f":{desc}" if desc else "", self.device or "cpu",
+                        layer="ENGINES", component=eng, phase=f"infer:start:{op_id}")
         t0 = time.perf_counter()
         summary = "result=<none>"
         try:
@@ -535,8 +904,9 @@ class BaseModel(Generic[_R], abc.ABC):
         finally:
             self._infer_progress_hint = ""
             elapsed = time.perf_counter() - t0
-            logger.info("执行完成,耗时 %.2f 秒 %s", elapsed, summary,
-                        layer="ENGINES", component=eng, phase=f"infer:finish:{op_id}")
+            if not quiet:
+                logger.info("执行完成,耗时 %.2f 秒 %s", elapsed, summary,
+                            layer="ENGINES", component=eng, phase=f"infer:finish:{op_id}")
             if self._RECLAIM_AFTER_INFER:
                 with contextlib.suppress(Exception):
                     self._reclaim_memory()
@@ -544,3 +914,137 @@ class BaseModel(Generic[_R], abc.ABC):
     @abc.abstractmethod
     def _infer_impl(self, *args: Any, **kwargs: Any) -> _R:
         """具体推理逻辑。【强制】无状态:禁改 self,仅局部变量。"""
+
+
+# ── 进程级并发的模块级构件(须 top-level 才可被 spawn 子进程 import/pickle)──────────
+
+def _mp_default_work(engine: "BaseModel", item: Any) -> Any:
+    """默认 work:直接调 engine.infer。item 为 dict→关键字、tuple/list→位置、否则单参。"""
+    if isinstance(item, dict):
+        return engine.infer(**item)
+    if isinstance(item, (tuple, list)):
+        return engine.infer(*item)
+    return engine.infer(item)
+
+
+class _MpQueueLogHandler(logging.Handler):
+    """子进程日志 handler:把记录压成 dict 投进 mp 队列,主进程排空后 ``logger.reinject``。
+    只转普通记录,跳过 ``console_only``(心跳刷屏行,不该落库/入流)。"""
+
+    def __init__(self, q: Any) -> None:
+        super().__init__()
+        self._q = q
+
+    def emit(self, record: logging.LogRecord) -> None:
+        if getattr(record, "console_only", False):
+            return
+        try:
+            self._q.put({
+                "ts": record.created,
+                "level": record.levelname,
+                "layer": getattr(record, "layer", "") or "",
+                "component": getattr(record, "component", "") or "",
+                "message": record.getMessage(),
+                "phase": getattr(record, "phase", "") or "",
+            })
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _mp_worker(cls: type, device_id: Optional[int], init_kwargs: dict,
+               work_blob: bytes, task_q: Any, result_q: Any,
+               log_q: Any, cancel_evt: Any, load_lock: Any) -> None:
+    """spawn 子进程入口:独占一张卡,抢占式取 item、跑 ``work(engine, item)``,结果回传。
+
+    进程隔离 = 各有自己的 CUDA 上下文 + Triton/Python 全局态,免疫线程级竞态。
+    ``work`` 经 cloudpickle 传入(支持闭包);加载在 ``load_lock`` 下跨进程串行(载完即放锁,
+    推理并行);日志摘掉本进程控制台、改经 mp 队列中继回主进程(避免双份 + 保真落库/SSE)。
+    """
+    import queue as _queue
+    import traceback
+
+    import cloudpickle
+
+    # 日志:摘子进程控制台(父进程 reinject 会再进控制台/库/流,别双份),装队列转发
+    with contextlib.suppress(Exception):
+        logger.detach_console()
+    root = logging.getLogger(logger.ROOT)
+    root.addHandler(_MpQueueLogHandler(log_q))
+    root.setLevel(logging.INFO)
+
+    work = cloudpickle.loads(work_blob)
+    wf = work if work is not None else _mp_default_work
+    engine = None
+    try:
+        if device_id is not None and device_id >= 0:
+            with contextlib.suppress(Exception):
+                import torch
+                torch.cuda.set_device(device_id)
+        # 子进程专为本批推理而生,父进程本在管线上下文内 → 开重引擎闸放行
+        with heavy_inference_scope():
+            # 加载跨进程串行(防同时解包权重撑爆 tmpfs + 同时抢显存);载完即放锁,推理并行
+            with load_lock:
+                engine = cls(device_id=device_id, **init_kwargs)   # type: ignore[call-arg]
+                engine._in_worker = True   # 已在子进程内:__enter__/infer 走进程内路径,不嵌套 spawn
+                engine.__enter__()
+            try:
+                while not cancel_evt.is_set():
+                    try:
+                        idx, item = task_q.get_nowait()
+                    except _queue.Empty:
+                        break
+                    try:
+                        result_q.put((idx, True, wf(engine, item)))
+                    except Exception as exc:  # noqa: BLE001
+                        result_q.put((idx, False, (repr(exc), traceback.format_exc())))
+            finally:
+                engine.release()
+    except Exception as exc:  # noqa: BLE001 —— 加载/进入失败:报全局错误标记
+        result_q.put((-1, False, (repr(exc), traceback.format_exc())))
+
+
+def _mp_rpc_worker(self_blob: bytes, req_q: Any, res_q: Any,
+                   log_q: Any, ready_q: Any) -> None:
+    """单次推理子进程入口:载入送来的(未加载)引擎实例,常驻服务 infer 请求。
+
+    与 _mp_worker(批量)的区别:这里是**一个常驻实例 + RPC 循环**——模型每 context 只载一次、
+    多次 infer 复用。实例已在父进程标 _in_worker=True → 这里 __enter__/infer 走进程内路径
+    (不再嵌套 spawn)。原生崩溃(SIGABRT)直接带走本子进程,父进程从 res_q 超时+liveness 侦测到、
+    抛干净错误,task-worker 存活。
+    """
+    import traceback
+
+    import cloudpickle
+
+    # 日志:摘子进程控制台(父进程 reinject 再进控制台/库/流,别双份),装队列转发
+    with contextlib.suppress(Exception):
+        logger.detach_console()
+    root = logging.getLogger(logger.ROOT)
+    root.addHandler(_MpQueueLogHandler(log_q))
+    root.setLevel(logging.INFO)
+
+    engine = None
+    try:
+        engine = cloudpickle.loads(self_blob)
+        engine._in_worker = True                 # 双保险:进程内路径,不嵌套 spawn
+        # 父进程本在管线上下文内(重引擎闸已开)→ 子进程内也开闸放行
+        with heavy_inference_scope():
+            engine.__enter__()                   # 在本子进程内载模型上 GPU
+            ready_q.put((True, None))            # 通知父进程:就绪
+            while True:
+                req = req_q.get()                # 阻塞等下一次推理请求
+                if req is None:                  # 退出哨兵
+                    break
+                args, kwargs, quiet, suppress_logs = req
+                try:
+                    out = engine.infer(*args, suppress_logs=suppress_logs, quiet=quiet, **kwargs)
+                    res_q.put((True, out))
+                except Exception as exc:  # noqa: BLE001
+                    res_q.put((False, (repr(exc), traceback.format_exc())))
+    except Exception as exc:  # noqa: BLE001 —— 加载/进入失败:经 ready_q 报错
+        with contextlib.suppress(Exception):
+            ready_q.put((False, f"{exc!r}\n{traceback.format_exc()}"))
+    finally:
+        if engine is not None:
+            with contextlib.suppress(Exception):
+                engine.release()

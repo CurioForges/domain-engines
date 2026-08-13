@@ -166,14 +166,3 @@ class SpeakerEngine(BaseModel):
     def _merge_short_segments(self, segments: list[dict]) -> list[dict]:
         return segments
 
-    def _release_resources(self) -> None:
-        """释放 Pyannote 模型资源。
-
-        按基类规则，执行框架特定的清理操作。
-        基类已处理 _is_loaded 状态标记，无需在此重置。
-        """
-        if self.model is not None:
-            del self.model
-
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()

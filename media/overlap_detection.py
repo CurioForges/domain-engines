@@ -124,8 +124,3 @@ class OverlapDetectionEngine(BaseModel):
     def _get_inference_context(self):
         return torch.no_grad()
 
-    def _release_resources(self) -> None:
-        if self.model is not None:
-            del self.model
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()

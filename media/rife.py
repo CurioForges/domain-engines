@@ -32,6 +32,7 @@ class RifeEngine(BaseModel):
     权重：checkpoints/rife/flownet.pkl
     """
     HEAVY_INFERENCE = True   # 载权重上 GPU:仅管线上下文可用(base 闸 + 纪律测试对拍)
+    SUBPROCESS_INFER = False # 留进程内:自带 24-worker 多卡子进程池,再套一层 spawn 会子进程嵌套 spawn
 
     # _INFER_PROGRESS_REFRESH_SEC = 0.0  # 自带 stdout 帧进度；不写 stderr 单行计时
     _MODEL_NAME   = "rife-v4"
@@ -449,7 +450,8 @@ class RifeEngine(BaseModel):
         local_pending: dict[int, Future[list[np.ndarray]]] = {}
         local_submitted = 0
         local_last_reported = 0
-        local_last_report_ts = 0.0   # 降级普通行后的时间节流(旧刷新槽为原地覆盖,无此需要)
+        local_last_report_ts = 0.0   # SSE 进度扇出的时间节流锚(见 _report_progress 的 1s 门:
+        #                              logger.progress 有订阅者时每帧都 fanout,80fps 不限流会刷爆慢订阅队列)
         local_start_time = time.perf_counter()
 
         def _report_progress(force: bool = False) -> None:
@@ -459,8 +461,8 @@ class RifeEngine(BaseModel):
             if not force and (local_written_idx - local_last_reported) < 1:
                 return
             _now = time.perf_counter()
-            if not force and _now - local_last_report_ts < 5.0:
-                return
+            if not force and _now - local_last_report_ts < 1.0:
+                return   # live 进度走 SSE(廉价、无持久),1s 节流够顺滑又不刷爆
             local_last_report_ts = _now
             local_last_reported = local_written_idx
             local_pct = min(100.0, (local_written_idx / target_count) * 100.0)
@@ -481,19 +483,23 @@ class RifeEngine(BaseModel):
                 local_write_pct = (local_write_s / local_prof_total) * 100.0
             else:
                 local_read_pct = local_infer_pct = local_write_pct = 0.0
-            # 与其他重型引擎同规:推理期间不产 INFO 行(卡片交给基类 infer:start/finish
-            # 配对,前端原地计时收口);周期进度降 DEBUG 供排障,仅收尾汇总一行 INFO。
-            (logger.info if force else logger.debug)(
+            _msg = (
                 "%d/%d frames (%5.1f%%)"
                 " | elapsed: %6.1fs | speed: %5.1f fps | eta: %6.1fs"
                 " | prof r/i/w=%4.1f/%4.1f/%4.1f%%"
-                " | pairs=%d skipped=%d",
-                local_written_idx, target_count, local_pct,
-                local_elapsed, local_fps, local_eta,
-                local_read_pct, local_infer_pct, local_write_pct,
-                local_pairs, local_rife_skipped,
-                layer="ENGINES", component="RifeEngine",
+                " | pairs=%d skipped=%d" % (
+                    local_written_idx, target_count, local_pct,
+                    local_elapsed, local_fps, local_eta,
+                    local_read_pct, local_infer_pct, local_write_pct,
+                    local_pairs, local_rife_skipped)
             )
+            # 与其他重型引擎同规:推理期间不产 INFO 行(卡片交给基类 infer:start/finish 配对)。
+            # 周期进度走 **logger.progress**(SSE 实时扇出:不落 hub_logs、不进控制台;前端按
+            # key 原地刷同一行 + frac 进度条),done=force 收尾清行;仅收尾再补一条 INFO 汇总入库。
+            logger.progress(_msg, layer="ENGINES", component="RifeEngine",
+                            key="rife_interp", frac=local_pct / 100.0, done=force)
+            if force:
+                logger.info("%s", _msg, layer="ENGINES", component="RifeEngine")
 
         def _refresh_worker_scale() -> None:
             nonlocal local_max_pending
@@ -817,9 +823,7 @@ class RifeEngine(BaseModel):
         return cv2.cvtColor(local_out, cv2.COLOR_RGB2BGR)
 
     def _release_resources(self) -> None:
-        self.model = None
+        # 额外:清多卡 worker 槽的模型引用(基类兜底 self.model 与显存回收)
         if hasattr(self, "_worker_slots"):
             for local_slot in self._worker_slots:
                 local_slot.model = None
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()

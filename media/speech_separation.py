@@ -25,6 +25,10 @@ class SpeechSeparationEngine(BaseModel):
     """MossFormer2_SS_16K 语音分离引擎，固定输出 2 条说话人音轨。"""
     HEAVY_INFERENCE = True   # 载权重上 GPU:仅管线上下文可用(base 闸 + 纪律测试对拍)
 
+    # 注:clearvoice/MossFormer2 内部有张量未跟 device_id 走,**同进程多线程双卡**会
+    # "tensors on cuda:0 and cuda:1"。故不可线程并发——map_concurrent 已改**纯进程级**
+    # (每卡独立进程,current-device 各自独立),此坑不再触发,无需特殊标记。
+
     _MODEL_NAME  = "MossFormer2_SS_16K"
     _SAMPLE_RATE = 16000
 
@@ -99,8 +103,3 @@ class SpeechSeparationEngine(BaseModel):
     def _get_inference_context(self):
         return torch.no_grad()
 
-    def _release_resources(self) -> None:
-        if self.model is not None:
-            del self.model
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()

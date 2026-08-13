@@ -26,6 +26,8 @@ from ... import logger
 class FireRedEditEngine(BaseModel):
     """FireRed-Image-Edit-1.1 指令编辑:按明确指令就地把封面英文换中文、保设计。双卡 Q4 GGUF + Covercraft。"""
     HEAVY_INFERENCE = True   # 载权重上 GPU:仅管线上下文可用(base 闸 + 纪律测试对拍)
+    VRAM_GB = 20.0           # transformer Q4 GGUF(~13G)+ text_encoder 8bit + vae:单实例峰值跨双卡合计
+                             # > 单卡 16G → 模型并行·自管双卡,map_concurrent 拒绝并发(仅单实例 infer)
 
     _BASE_REPO = "Qwen/Qwen-Image-Edit-2511"          # 复用基座(vae/text_encoder/tokenizer/processor/scheduler)
     _CFG_REPO = "FireRedTeam/FireRed-Image-Edit-1.1"  # 仅取 transformer/config.json(与 GGUF 匹配)
@@ -143,12 +145,6 @@ class FireRedEditEngine(BaseModel):
         logger.info("FireRedEditEngine: 就绪 DiT=%s TE/VAE=%s LoRA=Lightning cfg=%.1f 步=%d",
                     self._DIT_DEVICE, self._TE_DEVICE, self._CFG, self._STEPS,
                     layer="ENGINES", component="FireRedEditEngine")
-
-    def _release_resources(self) -> None:
-        import torch
-        self.model = None
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
 
     def _infer_impl(  # type: ignore[override]
         self,

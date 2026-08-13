@@ -19,6 +19,10 @@ class WhisperEngine(BaseModel):
     """openai-whisper 全文件单次推理 ASR 引擎。"""
     HEAVY_INFERENCE = True   # 载权重上 GPU:仅管线上下文可用(base 闸 + 纪律测试对拍)
 
+    # 注:word_timestamps 用 forward hook 捕获 QK 做对齐(whisper/timing.py),**同进程多线程
+    # 并发会串台**('NoneType' object is not subscriptable)。故不可线程并发——map_concurrent
+    # 已改**纯进程级**(每卡独立进程,天然隔离),此坑不再触发,无需特殊标记。
+
     # large-v3(非 turbo):turbo 为速度牺牲鲁棒性,易把难段(口音/语速/背景音)判为 no_speech
     # 跳过、或吐幻觉——实录一条 15min 视频丢了 653-684s 一整段(job f44f8326)。full 版更稳,
     # ASR 在整条管线里占比极小(~1/60),慢一两倍可接受。
@@ -30,18 +34,29 @@ class WhisperEngine(BaseModel):
         if device_id is not None:
             self.device = f"cuda:{device_id}" if device_id >= 0 else "cpu"
 
+    def _get_inference_context(self):  # type: ignore[override]
+        """把推理钉在模型所在卡:openai-whisper 用 Triton kernel,按 current_device 发核,
+        模型在 cuda:1 而当前卡是 cuda:0(默认)时 → Triton "cpu tensor" 错。
+        原 bare "cuda"(恒 cuda:0)恰好躲过;honor 自动选卡后须显式钉卡。"""
+        from contextlib import nullcontext
+        if self.device and "cuda" in str(self.device):
+            import torch
+            return torch.cuda.device(self.device)
+        return nullcontext()
+
     # ── 加载 ──────────────────────────────────────────────────────────────────
 
     def _load_impl(self, device_id: Optional[str] = None) -> None:
         import whisper
 
+        # 带设备索引(cuda:0/cuda:1/cpu),真正 honor 自动选卡——原为 bare "cuda",
+        # whisper 会恒落 current device(cuda:0),无视 _get_best_device 选到的卡。
         local_device = str(device_id if device_id is not None else self.device)
-        device_type = "cuda" if "cuda" in local_device else "cpu"
 
         download_root = str((models_dir() / "hf_cache").resolve())
         self.model = whisper.load_model(
             self._MODEL_NAME,
-            device=device_type,
+            device=local_device,
             download_root=download_root,
         )
         self._model_source     = self._MODEL_NAME
@@ -53,8 +68,12 @@ class WhisperEngine(BaseModel):
         self,
         input_data: Union[str, Path],
         language:   Optional[str] = None,
+        key_phrases: Optional[list[str]] = None,
     ) -> dict:
         """全文件单次 ASR 推理，含 tempo 拉伸与时间戳还原。
+
+        key_phrases=元数据抽出的主体专名(见 asr_context),给则作 initial_prompt 偏置
+        识别器拼对生造/冷门专名(Whisper 原生上下文偏置手段)。
 
         Returns:
             {"text": str, "segments": list[dict]}
@@ -67,11 +86,18 @@ class WhisperEngine(BaseModel):
 
         audio = whisper.load_audio(str(local_path))          # float32, 16kHz
 
+        # 专名偏置:key_phrases 作 initial_prompt,让解码偏向这些拼写(仅注入词表,
+        # 不产出为转录内容;Whisper prompt 上限约 224 token,拼成简短串即可)。
+        initial_prompt = None
+        if key_phrases:
+            initial_prompt = "Terms: " + ", ".join(key_phrases)
+
         result = self.model.transcribe(
             audio,
             language=language or None,
             word_timestamps=True,
             verbose=False,
+            initial_prompt=initial_prompt,
             # 抗幻觉/防漏转:condition_on_previous_text=False 切断"前段坏文本→后段跟着崩"的
             # 幻觉传播(实录 681-684s 吐 'theалистoc IC2D' 乱码);temperature 元组=失败回退
             # (compression/logprob 超阈自动升温重试,而非直接放弃整段)。
@@ -112,12 +138,3 @@ class WhisperEngine(BaseModel):
 
     # ── 资源释放 ──────────────────────────────────────────────────────────────
 
-    def _release_resources(self) -> None:
-        if self.model is not None:
-            del self.model
-        try:
-            import torch
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
-        except Exception:
-            pass

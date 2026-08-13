@@ -124,6 +124,3 @@ class PaddleOCREngine(BaseModel):
         regions.sort(key=lambda r: r["area"], reverse=True)
         return {"regions": regions}
 
-    def _release_resources(self) -> None:
-        if self.model is not None:
-            del self.model

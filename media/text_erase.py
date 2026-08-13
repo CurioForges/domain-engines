@@ -29,6 +29,8 @@ from ... import logger
 class TextEraseEngine(BaseModel):
     """封面文字抹除:Kontext 上下文编辑抹字 + 背景续画 → 干净底。双卡 int4。"""
     HEAVY_INFERENCE = True   # 载权重上 GPU:仅管线上下文可用(base 闸 + 纪律测试对拍)
+    VRAM_GB = 20.0           # int4 transformer(cuda:0)+ T5/CLIP/vae(cuda:1):单实例峰值跨双卡合计
+                             # > 单卡 16G → 模型并行·自管双卡,map_concurrent 拒绝并发(仅单实例 infer)
 
     _BASE_REPO = "black-forest-labs/FLUX.1-Kontext-dev"          # 基座:vae/text_encoder/scheduler
     _INT4_REPO = "nunchaku-ai/nunchaku-flux.1-kontext-dev"       # int4 transformer(SVDQuant)
@@ -130,12 +132,6 @@ class TextEraseEngine(BaseModel):
         logger.info("TextEraseEngine: 就绪 DiT=%s TE/VAE=%s 步=%d cfg=%.1f",
                     self._DIT_DEVICE, self._TE_DEVICE, self._STEPS, self._CFG,
                     layer="ENGINES", component="TextEraseEngine")
-
-    def _release_resources(self) -> None:
-        import torch
-        self.model = None
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
 
     # ── 推理(图必需)───────────────────────────────────────────────────────────
     def _infer_impl(  # type: ignore[override]

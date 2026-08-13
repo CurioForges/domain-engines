@@ -154,6 +154,38 @@ class IndexTTSEngine(BaseModel):
         self._model_cache_path = str(model_dir.resolve())
 
 
+    def _trim_leading_silence(self, path: Path, top_db: float = 35.0) -> None:
+        """裁掉句首静音(对称于 ``_trim_trailing_silence``)。
+
+        IndexTTS 生成常在句首留 ~0.3s 静音;不裁则:① 配音整体后移,与字幕/画面失同步;
+        ② S06 对齐把这段死气当有效时长,虚增 r=tts/src → 逼出多余视频变速/RIFE。
+        留 30ms 余量,避免切掉起音的软起始。在 ``_add_breath_sound`` 之前调用,不动呼吸声。
+        """
+        audio, sr = torchaudio.load(str(path))
+        frame_len = max(1, int(sr * 0.01))  # 10ms frames
+        n_frames = audio.shape[1] // frame_len
+        if n_frames == 0:
+            return
+
+        frames = audio[:, :n_frames * frame_len].reshape(audio.shape[0], n_frames, frame_len)
+        rms = frames.float().pow(2).mean(dim=-1).sqrt().max(dim=0).values  # [n_frames]
+
+        ref = rms.max().item()
+        if ref == 0:
+            return
+
+        threshold = ref * (10 ** (-top_db / 20))
+        nonsilent = (rms > threshold).nonzero(as_tuple=False)
+        if len(nonsilent) == 0:
+            return
+
+        first_frame = nonsilent[0].item()
+        start = max(first_frame - 3, 0) * frame_len  # 30ms buffer
+        if start <= 0:
+            return
+
+        torchaudio.save(str(path), audio[:, start:], sr)
+
     def _trim_trailing_silence(self, path: Path, top_db: float = 35.0) -> None:
         """Trim trailing silence from audio file in-place."""
         audio, sr = torchaudio.load(str(path))
@@ -407,6 +439,7 @@ class IndexTTSEngine(BaseModel):
             )
 
         self._infer_progress_hint = "修整静音"
+        self._trim_leading_silence(output_path)
         self._trim_trailing_silence(output_path)
         self._trim_trailing_noise(output_path)
         self._infer_progress_hint = "语速校正"

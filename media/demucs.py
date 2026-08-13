@@ -1,29 +1,21 @@
-"""Demucs 音频源分离引擎(htdemucs,双卡切分并行 + 交叠淡化拼接)。
-(自 src/engines/demucs_engine.py 移植,业务逻辑零改动,仅换 logger/base import、
-layer 归一 ENGINES。)
+"""Demucs 音频源分离引擎(htdemucs)。
+
+引擎**只管单段单卡推理**(``_infer_impl``:一条音频 → 各 stem wav),不负责任务拆分。多卡提速的
+纯切分/拼接原语在 units 层(``units/audio_split.py`` 的 ``split_audio`` / ``merge_stems``,不碰引擎),
+"切段→并发跑引擎→拼回"的编排在步骤层(S01)。旧的"引擎内部 ThreadPoolExecutor + peer 模型 +
+盲切中点"双卡逻辑已移除,并发统一走基类 ``map_concurrent``。
 """
 from ..base import BaseModel
-from typing import Any, Union, Optional
+from typing import Union, Optional
 from pathlib import Path
-import threading
 import torch
 import soundfile as sf
 # demucs 包(及其依赖 dora)在 import 时调 logging.config.dictConfig,会关停全进程
 # logging handler——延迟到载入/推理时导入(sink 已另有免疫,此举兼为启动减重)。
 
-# 全局锁：防止多 job 并发时各自借用对方的卡，导致 4 份模型同时在显存
-_DUAL_GPU_LOCK = threading.Lock()
 
 class DemucsEngine(BaseModel[dict[str, str]]):
-    """Demucs 模型引擎 - 音频源分离。
-
-    完全由引擎控制：
-    - 模型选择 (htdemucs)
-    - 推理参数（自动检测采样率）
-    - 设备管理（自动选最优GPU）
-
-    用户只需：传入音频 → 获取输出
-    """
+    """Demucs 模型引擎 - 音频源分离(单段单卡;多卡提速编排见 units/audio_split.py)。"""
     HEAVY_INFERENCE = True   # 载权重上 GPU:仅管线上下文可用(base 闸 + 纪律测试对拍)
 
     # 内部配置（外部不可改动，但可控制质量）
@@ -128,273 +120,55 @@ class DemucsEngine(BaseModel[dict[str, str]]):
         # Demucs 预训练权重实际落在 torch hub 的 checkpoints 子目录。
         self._model_cache_path = str(local_ckpt_dir if local_ckpt_dir.exists() else local_torch_hub_dir)
 
-    def _infer_impl(self, input_data: Union[str, Path, torch.Tensor], output_dir: Union[str, Path, None] = None, sample_rate: Optional[int] = None) -> Union[dict[str, Any], dict[str, str]]:
-        """执行 Demucs 模型推理。支持文件路径和张量两种输入。
+    def _infer_impl(
+        self,
+        input_data: Union[str, Path],
+        output_dir: Union[str, Path, None] = None,
+        sample_rate: Optional[int] = None,
+    ) -> dict[str, str]:
+        """对**一段**音频做 htdemucs 分离,各 stem 落 wav,返回 ``{stem: 路径}``。
 
-        按基类规则，必须保持无状态：
-        - 禁止修改 self.xxx 属性
-        - 仅使用局部变量存储中间结果
-        - 通过参数接收输入，通过 return 返回结果
-
-        Args:
-            input_data: 输入数据，可以是：
-                - 音频文件路径（str 或 Path）-> 返回输出文件路径
-                - torch.Tensor 张量（channels, samples）-> 返回张量字典
-            output_dir: 输出目录（仅在输入为文件路径时有效）。
-                       如不指定，将在输入文件同目录创建 {file}_stems 文件夹
-            sample_rate: 采样率（仅在输入为张量时有效），默认 16000 Hz
-
-        Returns:
-            - 若输入为文件路径：dict[str, str]，键为音轨名，值为输出文件路径
-            - 若输入为张量：dict[str, torch.Tensor]，键为音轨名，值为输出张量
+        无状态、单段单卡;切分/拼接原语在 units/audio_split.py、编排在 S01,引擎只推理不管拆分。
         """
-        # 检查输入类型并分别处理
-        if isinstance(input_data, (str, Path)):
-            return self._infer_tensor(input_data, output_dir, sample_rate, save_files=True)
-        elif isinstance(input_data, torch.Tensor):
-            return self._infer_tensor(input_data, output_dir, sample_rate, save_files=False)
-        else:
-            raise TypeError(f"Unsupported input type: {type(input_data)}")
-
-    def _infer_tensor(self, waveform: Union[str, Path, torch.Tensor], output_dir: Union[str, Path, None] = None, sample_rate: Optional[int] = None, save_files: bool = False) -> dict:
-        """执行张量推理的内部方法。
-
-        Args:
-            waveform: 输入音频张量或文件路径
-            output_dir: 输出目录（可选）
-            sample_rate: 采样率（文件输入时自动检测，张量输入默认16000）
-            save_files: 是否保存为文件
-
-        Returns:
-            推理结果
-        """
-        # 如果是文件路径，先加载音频
-        local_audio_path = None
-        if isinstance(waveform, (str, Path)):
-            local_audio_path = Path(waveform)
-            if not local_audio_path.exists():
-                raise FileNotFoundError(f"Audio file not found: {local_audio_path}")
-
-            # 加载音频
-            local_audio_data, local_file_sample_rate = sf.read(str(local_audio_path), dtype="float32")  # pyright: ignore[reportGeneralTypeIssues]
-            sample_rate = local_file_sample_rate
-
-            # 转换为 torch 张量，形状为 (channels, samples)
-            if local_audio_data.ndim == 1:
-                # 单声道转立体声
-                local_audio_tensor = torch.from_numpy(local_audio_data).unsqueeze(0).repeat(2, 1)
-            else:
-                # (samples, channels) -> (channels, samples)
-                local_audio_tensor = torch.from_numpy(local_audio_data.T)
-
-            # 自动重采样到引擎的最优采样率
-            if local_file_sample_rate != self._TARGET_SAMPLE_RATE:
-                # 重采样
-                local_audio_tensor = self._resample(
-                    local_audio_tensor,
-                    local_file_sample_rate,
-                    self._TARGET_SAMPLE_RATE
-                )
-                sample_rate = self._TARGET_SAMPLE_RATE
-
-            waveform = local_audio_tensor
-
-        # waveform 保留在 CPU；apply_model 逐块搬运，避免整段占满显存
-        # chunk_b 会在双卡路径里单独搬到 peer GPU
-        local_waveform = waveform.cpu()
-
-        # 确保输入格式正确：apply_model 需要 (batch, channels, samples)
-        if local_waveform.dim() == 1:
-            local_waveform = local_waveform.unsqueeze(0).unsqueeze(0)
-        elif local_waveform.dim() == 2:
-            local_waveform = local_waveform.unsqueeze(0)
-
-        # ≥ 60 分钟的超长音频：单卡也降低 shifts，避免积累 tensor 过大
-        audio_duration_sec = local_waveform.shape[-1] / (sample_rate or self._TARGET_SAMPLE_RATE)
-        total_shifts = 1 if audio_duration_sec >= 3600 else self._INFERENCE_PARAMS["shifts"]
-
         from demucs.apply import apply_model
 
-        _apply_kwargs = dict(
+        path = Path(input_data)
+        if not path.exists():
+            raise FileNotFoundError(f"Audio file not found: {path}")
+
+        audio, file_sr = sf.read(str(path), dtype="float32")
+        if audio.ndim == 1:
+            wav = torch.from_numpy(audio).unsqueeze(0).repeat(2, 1)   # 单声道 → 立体声
+        else:
+            wav = torch.from_numpy(audio.T)                           # (samples,ch) → (ch,samples)
+        sr = file_sr
+        if file_sr != self._TARGET_SAMPLE_RATE:
+            wav = self._resample(wav, file_sr, self._TARGET_SAMPLE_RATE)
+            sr = self._TARGET_SAMPLE_RATE
+
+        wav = wav.cpu()                                # apply_model 逐块搬 GPU,整段留 CPU 控显存
+        if wav.dim() == 1:
+            wav = wav.unsqueeze(0).unsqueeze(0)
+        elif wav.dim() == 2:
+            wav = wav.unsqueeze(0)                     # → (batch=1, ch, samples)
+
+        dur = wav.shape[-1] / sr
+        shifts = 1 if dur >= 3600 else self._INFERENCE_PARAMS["shifts"]   # 超长音频降 shifts 控 tensor
+        sources = apply_model(
+            self.model, wav, shifts=shifts, device=self.device,
             split=self._INFERENCE_PARAMS["split"],
             segment=self._INFERENCE_PARAMS["segment"],
             overlap=self._INFERENCE_PARAMS["overlap"],
             progress=self._INFERENCE_PARAMS["progress"],
-        )
+        ).squeeze(0)                                   # (sources, ch, samples)
 
-        # 双卡策略：按时间轴将音频切成两半，各送一张 GPU 并行推理，最后在交叠区交叉淡化拼接。
-        # 相比 shifts 切分（每张卡处理完整音频）：每张卡输出 tensor 减半，峰值内存与单卡相当。
-        from ... import logger as _logger
-
-        peer_device: str | None = None
-        n_cuda = torch.cuda.device_count() if torch.cuda.is_available() else 0
-        _logger.info(
-            "Demucs 设备检测: self.device=%s cuda_count=%d duration=%.1fs shifts=%d",
-            self.device, n_cuda, audio_duration_sec, total_shifts,
-            layer="ENGINES", component="DemucsEngine",
-        )
-        if n_cuda >= 2:
-            self_idx = int(self.device.split(":")[-1]) if ":" in self.device else 0
-            peer_idx = next(i for i in range(n_cuda) if i != self_idx)
-            peer_device = f"cuda:{peer_idx}"
-
-        if peer_device is not None and _DUAL_GPU_LOCK.acquire(blocking=False):
-            # 获得锁：同一时刻只有一个 job 使用双卡，避免 peer 模型重复占显存
-            try:
-                import demucs.pretrained
-                from concurrent.futures import ThreadPoolExecutor
-
-                # 按中点切分，两侧各延伸 half_ov 秒形成交叠区，总交叠 xfade = 2×half_ov
-                # chunk_a: [0, mid+half_ov)，chunk_b: [mid-half_ov, total)
-                # 共同区域: [mid-half_ov, mid+half_ov)，长度 xfade
-                total_samples = local_waveform.shape[-1]
-                mid = total_samples // 2
-                half_ov = min(int(self._TARGET_SAMPLE_RATE * 5), mid // 4)  # 每侧 5 秒
-                xfade = 2 * half_ov  # 交叠区总长（cross_a / cross_b 各覆盖这段）
-
-                chunk_a = local_waveform[:, :, : mid + half_ov].to(self.device)   # [0, mid+half_ov)，一次性搬到 cuda:0（~1GB）
-                chunk_b = local_waveform[:, :, mid - half_ov :].to(peer_device)  # [mid-half_ov, total)，一次性搬到 cuda:1（~1GB）
-
-                peer_model = None
-                peer_model = demucs.pretrained.get_model(self._MODEL_NAME).to(peer_device)
-                peer_model.eval()
-
-                _logger.info(
-                    "Demucs 双卡音频切分: %s[前半] + %s[后半] shifts=%d xfade=%.1fs",
-                    self.device, peer_device, total_shifts,
-                    xfade / self._TARGET_SAMPLE_RATE,
-                    layer="ENGINES", component="DemucsEngine",
-                )
-
-                def _run_chunk(model: "torch.nn.Module", chunk: "torch.Tensor", device: str) -> "torch.Tensor":
-                    return apply_model(model, chunk, shifts=total_shifts, device=device, **_apply_kwargs)
-
-                try:
-                    with ThreadPoolExecutor(max_workers=2) as _pool:
-                        _fa = _pool.submit(_run_chunk, self.model, chunk_a, self.device)
-                        _fb = _pool.submit(_run_chunk, peer_model, chunk_b, peer_device)
-                        result_a = _fa.result()                      # (1,src,ch,mid+ov) on cuda:0
-                        result_b = _fb.result().to(result_a.device)  # cuda:1 → cuda:0
-
-                    # 输入 chunk 和 peer 模型不再需要，立即释放腾出显存
-                    del chunk_a, chunk_b
-                    del peer_model
-                    peer_model = None
-                    torch.cuda.empty_cache()
-                    # cuda:0 此时：model(~0.5GB) + result_a(~4GB) + result_b(~4GB) ≈ 8.5GB
-
-                    dev = result_a.device
-                    _t = torch.linspace(0.0, 1.0, xfade, device=dev)
-                    fade_out = torch.cos(_t * (torch.pi / 2)).view(1, 1, 1, -1)
-                    fade_in  = torch.sin(_t * (torch.pi / 2)).view(1, 1, 1, -1)
-                    n_src = result_a.shape[1]
-                    n_ch  = result_a.shape[2]
-
-                    # CPU 预分配最终输出；逐 stem 拼接后立即搬 CPU，
-                    # 每次只在 cuda:0 持有一个 stem（~2GB），避免全量 cat 把峰值推到 17GB+
-                    local_sources = torch.zeros(1, n_src, n_ch, total_samples, dtype=result_a.dtype)
-                    for s in range(n_src):
-                        blend_s = (result_a[:, s:s+1, :, -xfade:] * fade_out +
-                                   result_b[:, s:s+1, :, :xfade]  * fade_in)
-                        stem_s = torch.cat([
-                            result_a[:, s:s+1, :, :-xfade],
-                            blend_s,
-                            result_b[:, s:s+1, :, xfade:],
-                        ], dim=-1)   # (1,1,ch,total) ~2GB on cuda:0
-                        local_sources[:, s:s+1, :, :] = stem_s.cpu()
-                        del blend_s, stem_s
-                    # 峰值：result_a(4) + result_b(4) + model(0.5) + stem_s(2) ≈ 10.5GB ✓
-
-                    del result_a, result_b
-                    torch.cuda.empty_cache()
-                except Exception as _dual_err:
-                    _logger.warning(
-                        "Demucs 双卡推理失败，退化为单卡: %s",
-                        _dual_err,
-                        layer="ENGINES", component="DemucsEngine",
-                    )
-                    # 先清干净显存（peer 模型 + OOM 碎片），再跑 fallback
-                    if peer_model is not None:
-                        del peer_model
-                        peer_model = None
-                    torch.cuda.empty_cache()
-                    local_sources = apply_model(
-                        self.model, local_waveform,
-                        shifts=total_shifts, device=self.device, **_apply_kwargs,
-                    )
-                finally:
-                    if peer_model is not None:
-                        del peer_model
-                    torch.cuda.empty_cache()
-            finally:
-                _DUAL_GPU_LOCK.release()
-        else:
-            if peer_device is not None:
-                _logger.info(
-                    "Demucs 双卡锁已被占用，降级为单卡: %s shifts=%d",
-                    self.device, total_shifts,
-                    layer="ENGINES", component="DemucsEngine",
-                )
-            else:
-                _logger.info(
-                    "Demucs 单卡模式: %s shifts=%d",
-                    self.device, total_shifts,
-                    layer="ENGINES", component="DemucsEngine",
-                )
-            local_sources = apply_model(
-                self.model, local_waveform,
-                shifts=total_shifts, device=self.device, **_apply_kwargs,
-            )
-
-        # 构建返回结果（仅使用局部变量）
-        local_stems = self.model.sources
-        local_result = {}
-
-        # local_sources 形状: (batch=1, sources, channels, samples)
-        # 移除 batch 维度
-        local_sources = local_sources.squeeze(0)
-
-        for i, stem in enumerate(local_stems):
-            local_result[stem] = local_sources[i].cpu().detach()
-
-        # 如果需要保存文件
-        if save_files and local_audio_path is not None:
-            # 确定输出目录
-            if output_dir is None:
-                local_output_dir = local_audio_path.parent / f"{local_audio_path.stem}_stems"
-            else:
-                local_output_dir = Path(output_dir)
-
-            local_output_dir.mkdir(parents=True, exist_ok=True)
-
-            # 保存结果文件
-            local_output_paths = {}
-            for stem_name, stem_audio in local_result.items():
-                local_output_path = local_output_dir / f"{local_audio_path.stem}_{stem_name}.wav"
-                # stem_audio 形状: (channels, samples)，需要转置为 (samples, channels)
-                local_audio_np = stem_audio.numpy()  # (channels, samples)
-                sf.write(str(local_output_path), local_audio_np.T, sample_rate)
-                if stem_name == "vocals":
-                    self._apply_vocals_gate(local_output_path)
-                local_output_paths[stem_name] = str(local_output_path)
-
-            return local_output_paths
-
-        # 返回张量结果（使用检测到的采样率或默认值）
-        if sample_rate is None:
-            sample_rate = 16000  # 张量输入的默认采样率
-        local_result["sample_rate"] = sample_rate
-        return local_result
-
-    def _release_resources(self) -> None:
-        """释放 Demucs 模型资源。
-
-        按基类规则，执行框架特定的清理操作。
-        基类已处理 _is_loaded 状态标记，无需在此重置。
-        """
-        if self.model is not None:
-            del self.model
-
-        # 清空 GPU 显存
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        out_dir = Path(output_dir) if output_dir else path.parent / f"{path.stem}_stems"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        result: dict[str, str] = {}
+        for i, stem in enumerate(self.model.sources):
+            op = out_dir / f"{path.stem}_{stem}.wav"
+            sf.write(str(op), sources[i].cpu().numpy().T, sr)         # (ch,samples) → (samples,ch)
+            if stem == "vocals":
+                self._apply_vocals_gate(op)
+            result[stem] = str(op)
+        return result
