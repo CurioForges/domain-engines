@@ -273,11 +273,16 @@ class FfmpegTools:
         output: Union[str, Path],
         span: tuple[float, float],
         speed: float,
+        *,
+        fps: float | None = None,
     ) -> dict:
         """截取视频片段并精确调速（setpts 变换 + h264_nvenc 重编码，无音轨）。
 
-        speed > 1: 加速（输出变短）；speed < 1: 减速（输出变长）。
-        输出时长 = (orig_end - orig_start) / speed。
+        speed > 1: 加速（输出变短）；speed < 1: 减速（输出变长）。输出时长 = (end - start) / speed。
+        ``fps`` 非空则强制 CFR@fps（-r/-fps_mode cfr），供多段 concat 帧率一致。
+
+        注：``-ss/-t`` 置于 ``-i`` **之前** = 限定**输入**读取区间（读满源段再 setpts 拉伸）;
+        若置于 ``-i`` 之后会当**输出**时长上限，把减速拉长的段截回源长 → 时长错、拼接漂移。
         """
         output = Path(output)
         output.parent.mkdir(parents=True, exist_ok=True)
@@ -287,16 +292,16 @@ class FfmpegTools:
         if duration <= 0:
             raise ValueError(f"extract_video_speed_segment: 无效区间 start={start} end={end}")
         pts_factor = f"{1.0 / speed:.8f}"
-        return FfmpegTool.run([
+        args = [
             "-hwaccel", "cuda",
-            "-ss", str(start),
-            "-i", str(source),
-            "-t", str(duration),
+            "-ss", str(start), "-t", str(duration), "-i", str(source),
             "-an",
             "-vf", f"setpts={pts_factor}*(PTS-STARTPTS)",
-            "-c:v", "h264_nvenc", "-preset", "fast", "-rc", "vbr", "-cq", "18",
-            str(output),
-        ])
+        ]
+        if fps:
+            args += ["-r", f"{fps}", "-fps_mode", "cfr"]
+        args += ["-c:v", "h264_nvenc", "-preset", "fast", "-rc", "vbr", "-cq", "18", str(output)]
+        return FfmpegTool.run(args)
 
     @staticmethod
     def concat_videos(
