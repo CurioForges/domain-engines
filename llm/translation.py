@@ -252,14 +252,20 @@ class TranslationEngine(LLMBaseEngine):
             return None
         return max(self._MIN_CHARS, round(src_dur * self._CJK_CPS * self._FIT_STRETCH))
 
-    def _build_user_message(self, text: str, speaker: str = "", max_chars: int | None = None) -> str:
+    def _build_user_message(self, text: str, speaker: str = "", max_chars: int | None = None,
+                            terms: dict[str, str] | None = None) -> str:
         """构造包含当前句相关术语的 user 消息体，可选说话人标注 + 字数预算。
 
         说话人标注以 <speaker>、字数预算以 <max_chars> 标签置于 <source> 之外，
         仅作上下文/约束，模型不应将其当作待译正文。
+        ``terms`` 非 None:调用方已给出**本句**术语(如 S04 逐句活取库匹配),直接用、不再过滤
+        内建 glossary;None 时回退过滤构造时的 glossary(向后兼容其他调用方)。
         """
-        text_lower = text.lower()
-        relevant = {k: v for k, v in self._glossary.items() if k.lower() in text_lower}
+        if terms is not None:
+            relevant = terms
+        else:
+            text_lower = text.lower()
+            relevant = {k: v for k, v in self._glossary.items() if k.lower() in text_lower}
         spk_block = f"<speaker>{speaker}</speaker>\n" if speaker else ""
         cap_block = f"<max_chars>{max_chars}</max_chars>\n" if max_chars else ""
         if relevant:
@@ -284,6 +290,7 @@ class TranslationEngine(LLMBaseEngine):
         text: str,
         speaker: str = "",
         src_dur: float | None = None,
+        terms: dict[str, str] | None = None,
     ) -> str:
         """执行翻译推理，自动注入带说话人标注的历史上下文。
 
@@ -299,7 +306,7 @@ class TranslationEngine(LLMBaseEngine):
         local_messages = [
             {"role": "system", "content": self._system_prompt},
             *self._build_history_messages(),
-            {"role": "user", "content": self._build_user_message(text, speaker, max_chars)},
+            {"role": "user", "content": self._build_user_message(text, speaker, max_chars, terms)},
         ]
 
         local_result = super()._infer_impl(local_messages)

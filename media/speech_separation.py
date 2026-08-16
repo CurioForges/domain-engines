@@ -91,10 +91,10 @@ class SpeechSeparationEngine(BaseModel):
             if not p.exists():
                 raise FileNotFoundError(f"SS: 分离输出不存在 {p}")
             track_paths.append(p)
-            logger.info(
-                "SS 轨道 s%d: %s", spk_idx, p.name,
-                layer="ENGINES", component="SpeechSeparationEngine",
-            )
+            # logger.info(
+            #     "SS 轨道 s%d: %s", spk_idx, p.name,
+            #     layer="ENGINES", component="SpeechSeparationEngine",
+            # )
 
         return {"tracks": track_paths, "sample_rate": self._SAMPLE_RATE}
 

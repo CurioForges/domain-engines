@@ -126,11 +126,11 @@ class WhisperEngine(BaseModel):
                 "compression_ratio": float(seg.get("compression_ratio", 0.0)),
             })
 
-        logger.info(
-            "ASR 完成 lang=%s segments=%d",
-            result.get("language", "?"), len(segments),
-            layer="ENGINES", component="WhisperEngine",
-        )
+        # logger.info(
+        #     "ASR 完成 lang=%s segments=%d",
+        #     result.get("language", "?"), len(segments),
+        #     layer="ENGINES", component="WhisperEngine",
+        # )
         return {
             "text":     (result.get("text") or "").strip(),
             "segments": segments,

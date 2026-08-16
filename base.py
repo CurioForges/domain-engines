@@ -679,7 +679,9 @@ class BaseModel(Generic[_R], abc.ABC):
         · item / 返回值经队列自动跨进程传递(须可 pickle——普通 dict/list/str/数组均可);
         · 子进程生命周期日志经队列中继回主进程 ``logger.reinject``(保真 layer/component/phase + 落库 + SSE);
         · 加载**跨进程串行化**(mp 锁),避免各进程同时解包权重撑爆 tmpfs、或同时抢显存(载完即放锁、推理并行);
-        · ``cancelled`` / ``on_progress`` 在主进程轮询/回调(照常传闭包,不跨进程);
+        · **内置聚合 live 进度**:每收一项发一条 ``logger.progress``(SSE 实时"批量并发 X/N",key 按
+          类名稳定、收口清行;不落 hub_logs)——所有批量调用自动带进度条,无需各接。``on_progress``
+          回调另留给需驱动**任务级**进度的调用方(如 S05→ctx.update);二者都在主进程,不跨进程;
         · 重引擎闸在子进程内开 ``heavy_inference_scope``;异常经队列回传、在主进程抛出。
 
         **唯一约束**(进程内存隔离的硬事实,非本类可绕):``work`` 要把每项结果 **return** 出来
@@ -785,10 +787,18 @@ class BaseModel(Generic[_R], abc.ABC):
                 else:
                     first_error = first_error or payload
                     cancel_evt.set()
+                # 内置聚合 live 进度(SSE 实时,不落 hub_logs):所有 map_concurrent 批量自动带进度条,
+                # 调用方无需各接一遍。key 按类名稳定 → 前端原地更新同一行。on_progress 回调另留给
+                # 需驱动任务级进度的调用方(如 S05→ctx.update)。
+                logger.progress(f"批量并发 {collected}/{n}", layer="ENGINES",
+                                component=cls.__name__, key=f"mapconc:{cls.__name__}",
+                                frac=collected / n)
                 if on_progress is not None:
                     with contextlib.suppress(Exception):
                         on_progress(collected, n)
         finally:
+            logger.progress("", layer="ENGINES", component=cls.__name__,
+                            key=f"mapconc:{cls.__name__}", done=True)   # 收口清除该 live 行
             for p in procs:
                 p.join(timeout=30)
             for p in procs:
