@@ -10,9 +10,11 @@
 
 from __future__ import annotations
 
+from typing import ClassVar
+
 from pydantic import Field
 
-from ..core.contracts import Record
+from ..core.contracts import Record, Setting
 from .llm.llm_base import ollama_host
 
 DOMAIN = "engines"
@@ -26,18 +28,20 @@ class EngineSettings(Record):
     ``platform_adapters.Cookies`` 同例,同一方代码/同信任边界故可接受)。前端设置页只回显、
     不外泄该字段值。"""
 
+    SECTION_LABEL: ClassVar[str] = "引擎(全局)"
+
     # ollama 推理服务端点(全部 LLM 引擎共用);默认取库内唯一兜底源(env→localhost)
-    ollama_host: str = Field(default_factory=ollama_host)
+    ollama_host: str = Setting(label="Ollama 地址", default_factory=ollama_host)
     # ollama 模型名(部署事实:机器上装了哪个档位;算法选型类模型名不在此,留代码)
-    llm_general_model: str = "qwen3.6:27b"          # 主力大模型(翻译/术语/选题/编排)
-    vision_model: str = "gemma4:12b"                # 视觉校验(封面乱码检查)
-    embedding_model: str = "qwen3-embedding:0.6b"   # 向量嵌入(资讯聚类)
+    llm_general_model: str = Setting("qwen3.6:27b", label="主力大模型(翻译/术语/编排)")
+    vision_model: str = Setting("gemma4:12b", label="视觉校验模型(封面)")
+    embedding_model: str = Setting("qwen3-embedding:0.6b", label="向量嵌入模型(聚类)")
     # 术语云端翻译引擎(B 路线:带上下文译新术语,接更大规模外部模型保绝对准确)——前端可配,
     # 三者空任一 = B 停用(仅 C+A 生效)。base_url 用 OpenAI 兼容端点。
-    term_cloud_base_url: str = ""                   # 如 https://api.provider.com/v1
-    term_cloud_model: str = ""                      # 云端高级模型名
-    term_cloud_api_key: str = ""                    # ⚠ 密钥例外入库(见类注)
-    term_cloud_temperature: float = 0.0             # 术语翻译求确定性,默认 0
+    term_cloud_base_url: str = Setting("", label="术语云端翻译 Base URL", help="OpenAI 兼容端点;与模型/Key 三者空任一则停用")
+    term_cloud_model: str = Setting("", label="术语云端模型名")
+    term_cloud_api_key: str = Setting("", label="术语云端 API Key", secret=True, help="⚠ 密钥例外入库")
+    term_cloud_temperature: float = Setting(0.0, label="术语翻译温度", help="求确定性,默认 0")
 
 
 TABLES = {
