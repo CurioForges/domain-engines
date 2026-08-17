@@ -298,7 +298,8 @@ class CoverEngine(BaseModel):
 
         input_data:必需的原始封面;context:可选视频简介+ASR(让标题贴合内容);**_ignored 吞历史多余参数。
         """
-        from .firered_edit import FireRedEditEngine
+        from .cover_image import FireRedDiffuseEngine, QwenImageTextEncodeEngine
+        from .cover_image._common import NEG
         from ..llm.llm_general import LLMGeneralEngine
         from .paddle_ocr import PaddleOCREngine
 
@@ -328,12 +329,17 @@ class CoverEngine(BaseModel):
         for attempt, seed in enumerate(_SEEDS):
             if not pending:
                 break
-            with FireRedEditEngine() as fr:
+            # ③a 编码:bf16 全精度 TE 独占卡(文字条件不失真)→ 各比例 embeds;引擎退出即回收显存
+            with QwenImageTextEncodeEngine() as te:
+                embeds = {key: te.infer(
+                    instruction=self._instruction(title, _RATIO_LABELS[key], erased=plate is not None),
+                    image=gen_src, negative=NEG) for key in pending}
+            # ③b 扩散:TE 已退,transformer/vae 独占显存 → 逐比例吃 embeds 出图
+            with FireRedDiffuseEngine() as diff:
                 for key, ((w, h), suffix) in pending.items():
-                    instr = self._instruction(title, _RATIO_LABELS[key], erased=plate is not None)
                     # 在「预算内最大安全尺寸」上生成(同比例、更高分辨率、防 O(n²) OOM),再缩回目标画幅
                     gen_size = self._img_size((w, h))
-                    cover = fr.infer(input_data=gen_src, instruction=instr, size=gen_size, seed=seed)["image"]
+                    cover = diff.infer(image=gen_src, size=gen_size, seed=seed, **embeds[key])["image"]
                     if cover.size != (w, h):
                         from PIL import Image
                         cover = cover.resize((w, h), Image.Resampling.LANCZOS)

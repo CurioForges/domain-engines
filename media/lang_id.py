@@ -86,6 +86,6 @@ class LangIdEngine(BaseModel):
             Path(tmp).unlink(missing_ok=True)
 
         lang = str(lang).strip().lower()
-        logger.info("AmberNet LID 完成 lang=%s", lang,
-                    layer="ENGINES", component="LangIdEngine")
+        # logger.info("AmberNet LID 完成 lang=%s", lang,
+        #             layer="ENGINES", component="LangIdEngine")
         return lang
