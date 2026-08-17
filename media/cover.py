@@ -334,18 +334,23 @@ class CoverEngine(BaseModel):
                 embeds = {key: te.infer(
                     instruction=self._instruction(title, _RATIO_LABELS[key], erased=plate is not None),
                     image=gen_src, negative=NEG) for key in pending}
-            # ③b 扩散:TE 已退,transformer/vae 独占显存 → 逐比例吃 embeds 出图
-            with FireRedDiffuseEngine() as diff:
-                for key, ((w, h), suffix) in pending.items():
-                    # 在「预算内最大安全尺寸」上生成(同比例、更高分辨率、防 O(n²) OOM),再缩回目标画幅
-                    gen_size = self._img_size((w, h))
-                    cover = diff.infer(image=gen_src, size=gen_size, seed=seed, **embeds[key])["image"]
-                    if cover.size != (w, h):
-                        from PIL import Image
-                        cover = cover.resize((w, h), Image.Resampling.LANCZOS)
-                    out_path = primary.with_stem(primary.stem + suffix) if suffix else primary
-                    cover.save(out_path, "JPEG", quality=95)
-                    outputs[key] = out_path
+            # ③b 扩散:两卡各一 worker 并行(resident 单卡 Q4+vae tiling;各比例像素≤预算→单卡装得下)。
+            #    map_concurrent 抢占式取比例、原序返回;各比例先在「预算内最大安全尺寸」生成再缩回目标画幅。
+            from PIL import Image
+            keys = list(pending.keys())
+            items = [{"key": k, "gen_size": self._img_size(pending[k][0]), "seed": seed} for k in keys]
+            _emb, _gsrc = embeds, gen_src                      # 闭包捕获 → cloudpickle 送进各卡子进程
+            covers = FireRedDiffuseEngine.map_concurrent(
+                items, work=lambda eng, it: eng.infer(
+                    image=_gsrc, size=it["gen_size"], seed=it["seed"], **_emb[it["key"]])["image"])
+            for it, cover in zip(items, covers):
+                key = it["key"]
+                (w, h), suffix = pending[key]
+                if cover.size != (w, h):
+                    cover = cover.resize((w, h), Image.Resampling.LANCZOS)
+                out_path = primary.with_stem(primary.stem + suffix) if suffix else primary
+                cover.save(out_path, "JPEG", quality=95)
+                outputs[key] = out_path
             # 四维质量评分:段一 OCR 一次测「错字/裁切/重复」(CPU),段二视觉模型测「视觉」(GPU);
             # 每维通过得满权重(错字0.4>裁切0.3>重复0.2>视觉0.1),总分≥_Q_PASS 通过,否则换 seed 重试
             dims: dict[str, dict[str, bool]] = {}
