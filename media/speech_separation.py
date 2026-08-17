@@ -47,6 +47,20 @@ class SpeechSeparationEngine(BaseModel):
             task="speech_separation",
             model_names=[self._MODEL_NAME],
         )
+        # ClearVoice 自己靠 `nvidia-smi`(get_free_gpu)选卡:systemd 服务 PATH 不含 WSL 的
+        # /usr/lib/wsl/lib 时找不到 nvidia-smi → 静默 return None → **退 CPU**(生产实测:GPU 0%、
+        # CPU 100%);且它挑"最空卡"不认基类/并发钉的卡。故此处**强制**每个 SpeechModel 到
+        # self.device(map_concurrent 每卡一 worker 钉的卡),绕开 nvidia-smi、钉正确的卡——
+        # 网络懒加载按 m.device 上卡、decode 也用 m.device 摆输入,内部 use_cuda 一并置 1。
+        dev_str = str(device_id) if device_id not in (None, "") else str(self.device)
+        if dev_str and dev_str != "cpu":
+            dev = torch.device(dev_str)
+            for m in getattr(self.model, "models", []):
+                m.device = dev
+                if getattr(m, "args", None) is not None:
+                    m.args.use_cuda = 1
+                if getattr(m, "model", None) is not None:   # 已急加载则一并搬卡(懒加载则 None,后续按 m.device 上卡)
+                    m.model.to(dev)
         self._model_source     = f"clearvoice/{self._MODEL_NAME}"
         self._model_cache_path = str((models_dir() / "hf_cache").resolve())
 

@@ -39,7 +39,7 @@ import sys
 import threading
 import time
 import uuid
-from contextlib import nullcontext
+from contextlib import AbstractContextManager, nullcontext
 from enum import Enum
 from pathlib import Path
 from typing import Any, Callable, Generic, Iterator, Optional, Self, Sequence, TypeVar
@@ -823,8 +823,12 @@ class BaseModel(Generic[_R], abc.ABC):
     def _release_resources(self) -> None:
         """子类重写:del self.model / empty_cache 等。基类管状态标记。"""
 
-    def _get_inference_context(self):
-        """PyTorch 子类可重写为 torch.no_grad();默认 nullcontext。"""
+    def _get_inference_context(self) -> AbstractContextManager:
+        """PyTorch 子类可重写为 torch.no_grad();默认 nullcontext。
+
+        返回类型注解成"任意上下文管理器"(而非默认实现的具体 nullcontext)——本方法是
+        多态扩展点,子类返回 torch.no_grad()/inference_mode() 均合规,不触发 override 类型告警。
+        """
         return nullcontext()
 
     def _format_infer_result_summary(self, result: Any, *, args: tuple,
