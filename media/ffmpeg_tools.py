@@ -276,6 +276,7 @@ class FfmpegTools:
         *,
         fps: float | None = None,
         frames: int | None = None,
+        gpu: int | None = None,
     ) -> dict:
         """截取视频片段并精确调速（setpts 变换 + h264_nvenc 重编码，无音轨）。
 
@@ -283,6 +284,8 @@ class FfmpegTools:
         ``fps`` 非空则强制 CFR@fps（-r/-fps_mode cfr），供多段 concat 帧率一致。
         ``frames`` 非空则 ``-frames:v`` 强制**精确输出帧数**（CFR 常溢出 1 帧,截到精确值）——
         配纯数学帧网格用:每段帧数确定 → 无累积漂移 → 各段互相独立 → 可并行编码。
+        ``gpu`` 非空则把 NVDEC 解码(``-hwaccel_device``)+ NVENC 编码(``-gpu``)钉到该卡——
+        多段并行时轮转分卡,两张卡的编解码器都吃满(单卡 nvenc 会话数有限,分卡近似线性提速)。
 
         注：``-ss/-t`` 置于 ``-i`` **之前** = 限定**输入**读取区间（读满源段再 setpts 拉伸）;
         若置于 ``-i`` 之后会当**输出**时长上限，把减速拉长的段截回源长 → 时长错、拼接漂移。
@@ -296,7 +299,10 @@ class FfmpegTools:
             raise ValueError(f"extract_video_speed_segment: 无效区间 start={start} end={end}")
         pts_factor = f"{1.0 / speed:.8f}"
         vf = f"setpts={pts_factor}*(PTS-STARTPTS)"
-        args = ["-hwaccel", "cuda", "-ss", str(start), "-t", str(duration), "-i", str(source), "-an"]
+        args = ["-hwaccel", "cuda"]
+        if gpu is not None and gpu >= 0:
+            args += ["-hwaccel_device", str(gpu)]        # NVDEC 解码钉卡
+        args += ["-ss", str(start), "-t", str(duration), "-i", str(source), "-an"]
         if frames:
             # 精确 N 帧配方:滤镜内 fps CFR(比 -r 确定)→ tpad 克隆末帧补欠(CFR 偶欠 1 帧,
             # -frames:v 只截不补)→ -frames:v 截到恰好 N。三者合力保证**恰好 N 帧**,零累积漂移。
@@ -307,7 +313,10 @@ class FfmpegTools:
             args += ["-vf", vf]
             if fps:
                 args += ["-r", f"{fps}", "-fps_mode", "cfr"]
-        args += ["-c:v", "h264_nvenc", "-preset", "fast", "-rc", "vbr", "-cq", "18", str(output)]
+        args += ["-c:v", "h264_nvenc", "-preset", "fast", "-rc", "vbr", "-cq", "18"]
+        if gpu is not None and gpu >= 0:
+            args += ["-gpu", str(gpu)]                   # NVENC 编码钉卡
+        args += [str(output)]
         return FfmpegTool.run(args)
 
     @staticmethod
