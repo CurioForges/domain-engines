@@ -136,6 +136,63 @@ def voice_ref_score(samples: np.ndarray, sr: int, *,
                                 level_sweet=level_sweet)["score"]
 
 
+def speech_rate(samples: np.ndarray, sr: int, *,
+                frame: float = 0.025, hop: float = 0.010,
+                min_syllable_gap: float = 0.12, prominence_db: float = 3.0,
+                voiced_floor_db: float = 25.0) -> float:
+    """估算语速(音节/秒),**无需 ASR**——能量包络的音节核峰计数 / 有声时长。
+
+    轻量版 De Jong-Wempe:逐帧 RMS(dB)→ 有声帧(峰值 -voiced_floor_db 内)→ 平滑包络上找显著
+    局部峰(相对邻谷突起 ≥ prominence_db、峰间距 ≥ min_syllable_gap≈上限语速)= 音节核。返回
+    峰数/有声秒。纯启发式(非精确测速,仅供参考选型偏好自然语速);太短/无声返回 0。"""
+    x = np.asarray(samples, dtype=np.float32)
+    if x.ndim > 1:
+        x = x.mean(axis=1)
+    if sr <= 0 or x.size < int(0.25 * sr):
+        return 0.0
+    win, hp = max(1, int(frame * sr)), max(1, int(hop * sr))
+    nf = 1 + (x.size - win) // hp
+    if nf < 5:
+        return 0.0
+    idx = np.arange(win)[None, :] + hp * np.arange(nf)[:, None]
+    rms = np.sqrt((x[idx] ** 2).mean(axis=1) + 1e-12)
+    db = 20.0 * np.log10(rms + 1e-9)
+    peak = float(db.max())
+    voiced = db >= (peak - voiced_floor_db)
+    voiced_sec = float(voiced.sum()) * (hp / sr)
+    if voiced_sec < 0.3:
+        return 0.0
+    env = np.convolve(db, np.ones(3) / 3.0, mode="same")            # 3 帧平滑
+    gap = max(1, int(min_syllable_gap * sr / hp))
+    loc = np.where((env[1:-1] > env[:-2]) & (env[1:-1] >= env[2:]))[0] + 1  # 局部极大候选
+    order = loc[np.argsort(env[loc])[::-1]]                          # 高峰优先(贪心保最小峰距)
+    taken = np.zeros(nf, dtype=bool)
+    count = 0
+    for k in order:
+        if not voiced[k]:
+            continue
+        lo, hi = max(0, k - gap), min(nf, k + gap + 1)
+        if env[k] - float(env[lo:hi].min()) < prominence_db:        # 突起不够 → 非音节核
+            continue
+        if taken[lo:hi].any():                                       # 距已选峰太近 → 跳
+            continue
+        taken[k] = True
+        count += 1
+    return count / max(voiced_sec, 1e-6)
+
+
+def speech_rate_score(rate: float, *, sweet: tuple[float, float] = (3.0, 7.0)) -> float:
+    """语速正常度 ∈[0,1]:落 sweet 带满分,偏离两侧线性/反比降;rate=0(测不出)→ 中性 0.5。"""
+    if rate <= 0:
+        return 0.5
+    lo, hi = sweet
+    if rate < lo:
+        return max(0.0, rate / lo)
+    if rate > hi:
+        return max(0.0, hi / rate)
+    return 1.0
+
+
 def score_span(audio_path: Union[str, Path], start_sec: float, dur_sec: float, *,
                max_sec: float = 10.0) -> float:
     """读取 audio_path 的 [start, start+min(dur,max_sec)] 区间(单声道化)并打分。
