@@ -40,6 +40,9 @@ class SingingDetectEngine(BaseModel[dict]):
     # (旋律演唱 speech≤0.43;说话/说唱 speech≥0.70——说唱=读歌词,判说话去配音是**正确**的)。
     SPEECH_MAX = 0.55
     _SR = 32000               # PANNs 采样率
+    # Cnn14 经多层 2× 下采样(mel 帧 →conv/pool ×5),输入过短会让特征图时间维塌成 0 → avg_pool2d
+    # 崩(RuntimeError: Output size is too small)。极短话语单元循环平铺到此长度再喂(1s 帧数充裕)。
+    _MIN_SAMPLES = _SR        # 最小安全输入长度(1 秒)
     _SUBDIR = "panns"
     _WEIGHT = "Cnn14_mAP=0.431.pth"
     _WEIGHT_URL = "https://zenodo.org/record/3987831/files/Cnn14_mAP%3D0.431.pth?download=1"
@@ -84,6 +87,12 @@ class SingingDetectEngine(BaseModel[dict]):
         else:
             y, _ = librosa.load(str(input_data), sr=self._SR, mono=True)
             y = y.astype("float32")
+
+        n = int(y.shape[0])
+        if n == 0:                        # 空段(不该发生:输入是 VAD 有声段)→ 中性默认判说话,不误当唱段丢配音
+            return {k: (1.0 if k == "speech" else 0.0) for k in _IDX} | {"is_singing": False}
+        if n < self._MIN_SAMPLES:         # 极短单元:循环平铺到最小长度(保谱内容,clipwise 全局池化下等价,不像补零稀释 speech 分)
+            y = np.tile(y, -(-self._MIN_SAMPLES // n))[: self._MIN_SAMPLES]
 
         with torch.no_grad():
             x = torch.from_numpy(y[None, :]).to(self.device)
