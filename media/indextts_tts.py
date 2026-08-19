@@ -145,7 +145,7 @@ class IndexTTSEngine(BaseModel):
             self.model = IndexTTS2(
                 cfg_path=str(cfg_path),
                 model_dir=str(model_dir),
-                use_bf16=True,
+                use_bf16=False,   # FP32:mel 全程全精度生成,保 ≤11kHz 高频齿音/泛音细节(bf16 会压)
                 device=self.device,
             )
 
