@@ -8,13 +8,30 @@ import ollama
 from ... import logger
 
 
-def ollama_host() -> str:
-    """ollama 端点的库内唯一兜底源:OLLAMA_HOST 环境变量(.env 可设)→ 本机 11434。
+# 引擎侧配置快照(engines_settings):调用点(runner 按 job / 装配)prime 一次,LLM 引擎构造时
+# **自读**(host/模型默认),不再每处手传——治"设置页填了但引擎不读"。空值忽略(保留兜底)。
+_ENGINE_CFG: dict = {}
 
-    权威取值链:engines_settings(前端可改,调用方 peek 后经构造参数注入)→ 本函数
-    (构造参数缺省时;保证引擎库单独拎走仍可用)。库内任何地方不得再写字面量端点。
-    """
-    return os.environ.get("OLLAMA_HOST", "").strip().rstrip("/") or "http://localhost:11434"
+
+def prime_engine_config(settings: dict) -> None:
+    """把 engines_settings 快照灌进引擎侧模块级配置(见 _ENGINE_CFG)。runner 在 task 进程按 job
+    peek 后调用 → 该进程内后续所有 LLM 引擎构造自读到前端设置(改设置下一轮 job 生效)。"""
+    if settings:
+        _ENGINE_CFG.update({k: v for k, v in settings.items() if v not in (None, "")})
+
+
+def configured_model(key: str, fallback: str) -> str:
+    """取 engines_settings 里某模型名(prime 进 _ENGINE_CFG),空则用 fallback(引擎类默认)。
+    供非 LLMBaseEngine 的引擎(如 CoverEngine 视觉校验)也自读设置,单一取值口。"""
+    return str(_ENGINE_CFG.get(key) or fallback)
+
+
+def ollama_host() -> str:
+    """ollama 端点唯一取值链:engines_settings(prime 进 _ENGINE_CFG)→ OLLAMA_HOST 环境(.env)
+    → 本机 11434。**统一**:所有 LLM 引擎经 __init__ 走这里,库内不得再写字面量端点。"""
+    return (str(_ENGINE_CFG.get("ollama_host") or "").strip().rstrip("/")
+            or os.environ.get("OLLAMA_HOST", "").strip().rstrip("/")
+            or "http://localhost:11434")
 
 
 class LLMBaseEngine(BaseModel):
@@ -29,6 +46,7 @@ class LLMBaseEngine(BaseModel):
 
     # 内部配置（外部不可改动）
     _MODEL_NAME = "qwen3.5:4b"
+    _CFG_MODEL_KEY: Optional[str] = None  # 非空=构造 model 缺省时从 engines_settings 该键自读(见 _ENGINE_CFG)
     _THINK = True  # 子类设为 False 可关闭 Qwen3 推理模式
     _OLLAMA_RETRY_ATTEMPTS = 3   # Ollama 500 瞬态错误最大重试次数
     _OLLAMA_RETRY_DELAY_S  = 2.0 # 每次重试前等待秒数
@@ -55,7 +73,9 @@ class LLMBaseEngine(BaseModel):
             host: Ollama 服务地址(调用方从 engines_settings 注入;空=库内兜底源)
         """
         super().__init__()
-        self.model_name = model if model else self._MODEL_NAME
+        # 模型取值链:显式 model 参数 > engines_settings(_CFG_MODEL_KEY 自读)> 类默认 _MODEL_NAME
+        self.model_name = (model or (_ENGINE_CFG.get(self._CFG_MODEL_KEY) if self._CFG_MODEL_KEY else None)
+                           or self._MODEL_NAME)
         self.device = "ollama"
         self._ollama_host = (host or ollama_host()).rstrip("/")
         # 运行时降级标志：_THINK=True 时尝试开启，若模型不支持则自动降为 False

@@ -33,9 +33,12 @@ class EngineSettings(Record):
     # ollama 推理服务端点(全部 LLM 引擎共用);默认取库内唯一兜底源(env→localhost)
     ollama_host: str = Setting(label="Ollama 地址", default_factory=ollama_host)
     # ollama 模型名(部署事实:机器上装了哪个档位;算法选型类模型名不在此,留代码)
-    llm_general_model: str = Setting("qwen3.6:27b", label="主力大模型(翻译/术语/编排)")
-    vision_model: str = Setting("gemma4:12b", label="视觉校验模型(封面)")
-    embedding_model: str = Setting("qwen3-embedding:0.6b", label="向量嵌入模型(聚类)")
+    llm_general_model: str = Setting("qwen3.6:27b", label="主力大模型(视频翻译·日报编排)",
+                                     help="TranslationEngine + 日报 curator/director 自读")
+    vision_model: str = Setting("gemma4:12b", label="通用/视觉模型(视频元数据·封面)",
+                                help="LLMGeneralEngine(元数据/编排)+ 封面标题与乱码视觉校验 自读")
+    embedding_model: str = Setting("qwen3-embedding:0.6b", label="向量嵌入模型(日报聚类)",
+                                   help="仅日报 news_collect 聚类用")
     # 术语云端翻译引擎(B 路线:带上下文译新术语,接更大规模外部模型保绝对准确)——前端可配,
     # 三者空任一 = B 停用(仅 C+A 生效)。base_url 用 OpenAI 兼容端点。
     term_cloud_base_url: str = Setting("", label="术语云端翻译 Base URL", help="OpenAI 兼容端点;与模型/Key 三者空任一则停用")

@@ -23,6 +23,7 @@ from typing import Any
 
 from ... import logger
 from ..base import BaseModel
+from ..llm.llm_base import configured_model
 
 # (key, (W, H)=封面输出尺寸, 文件名后缀)
 _RATIOS: list[tuple[str, tuple[int, int], str]] = [
@@ -53,9 +54,9 @@ class CoverEngine(BaseModel):
     _RECLAIM_AFTER_INFER = False   # 子引擎各自 with 生命周期内已回收
 
     def __init__(self, vision_model: str = "") -> None:
-        """vision_model:乱码校验视觉模型(调用方从 engines_settings 注入;空=类默认)。"""
+        """vision_model:乱码校验视觉模型。显式参数 > engines_settings 自读 > 类默认 _VISION。"""
         super().__init__()
-        self._vision = vision_model or _VISION
+        self._vision = vision_model or configured_model("vision_model", _VISION)
 
     def _load_impl(self, device_id: str | None = None) -> None:
         self.model = "cover"

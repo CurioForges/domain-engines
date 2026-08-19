@@ -10,7 +10,8 @@ class LLMGeneralEngine(LLMBaseEngine):
     """
 
     # _MODEL_NAME = "gemma4:31b"
-    _MODEL_NAME = "qwen3.6:27b"
+    _MODEL_NAME = "qwen3.6:27b"          # 类默认(engines_settings 未配时兜底)
+    _CFG_MODEL_KEY = "vision_model"       # 通用/编排(可吃图)走**视觉模型**(engines_settings 自读)
     # _MODEL_NAME = "qwen3.5:9b"
     # _MODEL_NAME = "gemma2:27b"
     _THINK = False

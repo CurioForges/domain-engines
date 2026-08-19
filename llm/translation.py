@@ -12,7 +12,8 @@ class TranslationEngine(LLMBaseEngine):
     引擎内部维护翻译历史，自动保持术语和风格一致性。
     """
 
-    _MODEL_NAME = "qwen3.6:27b"
+    _MODEL_NAME = "qwen3.6:27b"          # 类默认(engines_settings 未配时兜底)
+    _CFG_MODEL_KEY = "llm_general_model"  # 翻译走**主力大模型**(engines_settings 自读)
     # _MODEL_NAME = "qwen3.5:9b"
     # _MODEL_NAME = "gemma4:latest"
     # _MODEL_NAME = "qwen2.5:32b"
