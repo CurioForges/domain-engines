@@ -324,7 +324,8 @@ class CoverEngine(BaseModel):
 
         # ③ 生成 + ④ 四维加权质量评分重试(错字0.4/裁切0.3/重复0.2/视觉0.1,总分≥0.8 通过):
         #    OCR 主标题覆盖率→错字;文字框贴边→裁切;近重复行→叠印;视觉模型→糊烂/残缺/低对比。
-        #    逐 seed 升级;FireRed/OCR/视觉模型分时加载省显存;各次推理用全新 generator 相互独立)
+        #    逐 seed 升级;FireRed/OCR/视觉模型分时加载省显存;各次推理用全新 generator 相互独立。
+        #    某轮**所有**比例全败 = 系统性问题 → 跳过重试(见下 skip_retry),不空耗一整轮)
         outputs: dict[str, Any] = {}
         pending = {key: (wh, suffix) for key, wh, suffix in _RATIOS}   # 待生成/重试的比例
         for attempt, seed in enumerate(_SEEDS):
@@ -367,8 +368,13 @@ class CoverEngine(BaseModel):
             with LLMGeneralEngine(model=self._vision) as vlm:
                 for key in pending:
                     dims[key]["视觉"] = self._check(vlm, outputs[key], title)
-            bad: set = set()
+            bad = {key for key, d in dims.items()
+                   if sum(_Q_WEIGHTS[k] for k, ok in d.items() if ok) < _Q_PASS}
             last = attempt >= len(_SEEDS) - 1
+            # 本轮**所有**待生成比例都未过 → 系统性问题(底图/标题/抹字坏,非某比例的 seed 偶发),
+            # 换 seed 重试也治不了 → 直接跳过重试、保留当前(省一整轮 TE+扩散+质检开销)。
+            skip_retry = bool(bad) and bad == set(pending) and not last
+            keep = last or skip_retry
             for key, d in dims.items():
                 score = sum(_Q_WEIGHTS[k] for k, ok in d.items() if ok)
                 detail = " ".join(f"{k}{'✓' if ok else '✗'}" for k, ok in d.items())
@@ -376,10 +382,13 @@ class CoverEngine(BaseModel):
                     logger.info("CoverEngine: 质量评分 %s=%.2f 通过(seed=%d %s)", key, score, seed,
                                 detail, layer="ENGINES", component="CoverEngine")
                 else:
-                    bad.add(key)
                     logger.info("CoverEngine: 质量评分 %s=%.2f 未过(seed=%d %s)%s", key, score, seed,
-                                detail, "(已达上限,保留当前)" if last else "→ 重试",
+                                detail, "(保留当前)" if keep else "→ 重试",
                                 layer="ENGINES", component="CoverEngine")
+            if skip_retry:
+                logger.info("CoverEngine: 本轮 %d 比例全部质检未过 → 判系统性问题、重试无效,跳过重试(保留当前)",
+                            len(bad), layer="ENGINES", component="CoverEngine")
+                break
             pending = {key: pending[key] for key in bad}
 
         zh_title = " ".join(t for t in (title["main"], title["sub"]) if t).strip()
