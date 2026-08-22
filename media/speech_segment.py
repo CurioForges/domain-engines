@@ -1,0 +1,220 @@
+"""SpeechSegmentEngine: 单说话人纯人声轨 → ASR 前的语义/语段切分(≤max_dur,逼近满,不切碎句)。
+
+**SHAS**(Supervised Hybrid Audio Segmentation,Tsiamas et al., Interspeech 2022)——语音翻译界
+把长音频切成语义单元喂 ASR/ST 的标准件:冻结的 XLS-R 特征 + **训练过的逐帧"在段内"分类头** →
+每帧边界概率;**概率分治(pDAC)** 在概率最低帧(=最像"句/语段之间")递归切,直到所有段 ≤max。
+比 VAD/能量启发式强(保留 95–98% 人工切分 BLEU vs 87–93%),跨语言零样本可用。
+
+分类头 / prepare_wav2vec / pdac 移植自 mt-upc/SHAS(MIT License, Copyright (c) 2022 MT@UPC),
+逻辑保持一致,仅适配本仓 BaseModel + 本地权重加载。骨干 facebook/wav2vec2-xls-r-300m 与多语言
+分类头 ckpt 均在 checkpoints/(hf_cache / shas/)。仅管线上下文可用(重推理闸)。
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Optional, Union
+
+import numpy as np
+
+from ... import logger
+from ..base import BaseModel, models_dir
+
+_INPUT_SR = 16000
+_FRAME_RATE = 49.95        # XLS-R 输出帧率(16000/320,论文标定)
+_HIDDEN = 1024             # xls-r-300m 隐藏维
+
+
+# ── 移植自 mt-upc/SHAS(MIT)——分类头 + 骨干裁剪(torch 在函数内注入,避免模块级 import)──
+def _build_classifier(torch, d_model: int, n_transformer_layers: int):
+    class SegmentationFrameClassifer(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            if n_transformer_layers:
+                self.transformer = torch.nn.TransformerEncoder(
+                    torch.nn.TransformerEncoderLayer(
+                        d_model, nhead=8, activation="gelu",
+                        batch_first=True, norm_first=True),
+                    num_layers=n_transformer_layers)
+            self.dropout = torch.nn.Dropout(p=0.1)
+            self.layer_norm = torch.nn.LayerNorm(d_model)
+            self.classification_layer = torch.nn.Linear(d_model, 1)
+
+        def forward(self, x, attention_mask):
+            attention_mask = ~attention_mask.bool()
+            x = self.dropout(x)
+            if hasattr(self, "transformer"):
+                x = self.transformer(x, src_key_padding_mask=attention_mask)
+            return self.classification_layer(self.layer_norm(x)).squeeze(-1)
+
+    return SegmentationFrameClassifer()
+
+
+def _prepare_wav2vec(torch, Wav2Vec2Model, model_name: str, keep_layers: int, cache_dir: str):
+    """载 XLS-R,只留前 keep_layers 层(其余换 Identity),末层 norm 也换 Identity。SHAS 原法。"""
+    m = Wav2Vec2Model.from_pretrained(model_name, cache_dir=cache_dir, local_files_only=True)
+    m.encoder.layers = torch.nn.ModuleList(
+        [ly for i, ly in enumerate(m.encoder.layers) if i < keep_layers])
+    m.encoder.layer_norm = torch.nn.Identity()
+    return m.eval()
+
+
+# ── pDAC(移植自 SHAS,MIT)——概率最低帧递归切至 ≤max ──────────────────────────
+@dataclass
+class _Segment:
+    start: int
+    end: int
+    probs: np.ndarray
+
+    @property
+    def duration(self) -> float:
+        return (self.end - self.start) / _FRAME_RATE
+
+
+def _trim(sgm: _Segment, threshold: float) -> _Segment:
+    idx = np.where(sgm.probs >= threshold)[0]
+    if not len(idx):
+        return _Segment(sgm.start, sgm.start, np.empty([0]))
+    i, j = idx[0], idx[-1] + 1
+    return _Segment(sgm.start + i, sgm.start + j, sgm.probs[i:j])
+
+
+def _split_and_trim(sgm: _Segment, split_idx: int, threshold: float):
+    pa = sgm.probs[:split_idx]
+    a = _Segment(sgm.start, sgm.start + len(pa), pa)
+    pb = sgm.probs[split_idx + 1:]
+    b = _Segment(a.end + 1, sgm.end, pb)
+    return _trim(a, threshold), _trim(b, threshold)
+
+
+def _pdac(probs: np.ndarray, max_len: float, min_len: float, threshold: float) -> list[_Segment]:
+    out: list[_Segment] = []
+    root = _trim(_Segment(0, len(probs), probs), threshold)
+
+    def rec(sgm: _Segment) -> None:
+        if sgm.duration < max_len:
+            out.append(sgm)
+            return
+        order = np.argsort(sgm.probs)                     # 概率升序:最低=最像边界
+        j = 0
+        while j < len(order):
+            a, b = _split_and_trim(sgm, int(order[j]), threshold)
+            if a.duration > min_len and b.duration > min_len:
+                rec(a); rec(b)
+                break
+            j += 1
+        else:                                             # 找不到合规切点 → 强切两半(各自够长才留)
+            a, b = _split_and_trim(sgm, int(order[0]), threshold) if len(order) else (sgm, None)
+            if a.duration > min_len:
+                rec(a)
+            if b is not None and b.duration > min_len:
+                rec(b)
+
+    if root.duration > 0:
+        rec(root)
+    return out
+
+
+class SpeechSegmentEngine(BaseModel[list]):
+    """单人纯人声轨 → [(start,end)] 语义单元(SHAS:XLS-R + 训练分类头 + pDAC,≤max_dur)。"""
+
+    HEAVY_INFERENCE = True     # 载 XLS-R + 分类头上 GPU:base 闸 + 纪律测试对拍,仅 task 管线可用
+    VRAM_GB = 3.0
+
+    _CKPT = ("shas", "multilingual.pt")   # SHAS 多语言分类头 ckpt
+    _HF_CACHE_SUB = "hf_cache"            # XLS-R 骨干缓存(checkpoints/hf_cache)
+
+    _MAX_DUR = 30.0            # 段长硬顶
+    _MIN_DUR = 2.0            # 段最短(pDAC 两侧下限)
+    _THRESHOLD = 0.5          # 帧"在段内"概率阈(trim/split 用)
+    _WIN_SEC = 20.0          # 推理分窗(秒),重叠 W/2 平均消边缘不可靠
+    _NOISE_MIN = 0.2         # 短于此的段视为噪声碎屑丢弃
+
+    def __init__(self, device_id: Optional[int] = None) -> None:
+        super().__init__()
+        if device_id is not None:
+            self.device = f"cuda:{device_id}" if device_id >= 0 else "cpu"
+
+    # ── 加载 ──────────────────────────────────────────────────────────────────
+    def _load_impl(self, device_id: Optional[str] = None) -> None:
+        import torch
+        from transformers import Wav2Vec2FeatureExtractor, Wav2Vec2Model
+
+        ckpt_path = models_dir().joinpath(*self._CKPT)
+        if not ckpt_path.exists():
+            raise FileNotFoundError(f"SHAS 分类头 ckpt 缺失: {ckpt_path}")
+        dev = str(device_id if device_id is not None else self.device)
+        ckpt = torch.load(str(ckpt_path), map_location=dev, weights_only=False)
+        args = ckpt["args"]
+        model_name = getattr(args, "model_name", "facebook/wav2vec2-xls-r-300m")
+        keep = int(getattr(args, "wav2vec_keep_layers"))
+        n_tl = int(getattr(args, "classifier_n_transformer_layers"))
+        cache = str(models_dir() / self._HF_CACHE_SUB)
+
+        self.model = _prepare_wav2vec(torch, Wav2Vec2Model, model_name, keep, cache).to(dev)
+        self.sfc = _build_classifier(torch, _HIDDEN, n_tl).to(dev)
+        self.sfc.load_state_dict(ckpt["state_dict"])
+        self.sfc.eval()
+        self.feat = Wav2Vec2FeatureExtractor.from_pretrained(
+            model_name, cache_dir=cache, local_files_only=True)
+        self._model_source = str(ckpt_path)
+        logger.info("SHAS 载入:骨干=%s(留 %d 层)分类头 %d 层", model_name, keep, n_tl,
+                    layer="ENGINES", component="SpeechSegment")
+
+    # ── 推理:整轨 → 段 ──────────────────────────────────────────────────────────
+    def _infer_impl(self, input_data: Union[str, Path, np.ndarray], *,
+                    max_dur: Optional[float] = None, min_dur: Optional[float] = None
+                    ) -> list[tuple[float, float]]:
+        import librosa
+
+        max_dur = float(max_dur if max_dur is not None else self._MAX_DUR)
+        min_dur = float(min_dur if min_dur is not None else self._MIN_DUR)
+        if isinstance(input_data, np.ndarray):
+            y = input_data.astype("float32")
+        else:
+            y = np.asarray(librosa.load(str(input_data), sr=_INPUT_SR, mono=True)[0], dtype="float32")
+        if y.shape[0] < int(0.5 * _INPUT_SR):
+            return []
+
+        probs = self._frame_probs(y)                      # 逐帧"在段内"概率(全轨,分窗重叠平均)
+        segs = _pdac(probs, max_dur, min_dur, self._THRESHOLD)
+        out = [(round(s.start / _FRAME_RATE, 3), round(s.end / _FRAME_RATE, 3))
+               for s in segs if s.duration >= self._NOISE_MIN]
+        out.sort()
+        logger.info("SHAS 切分:%.0fs → %d 段(≤%.0fs)", y.shape[0] / _INPUT_SR, len(out), max_dur,
+                    layer="ENGINES", component="SpeechSegment")
+        return out
+
+    def _frame_probs(self, y: np.ndarray) -> np.ndarray:
+        """分窗(重叠 W/2)跑 XLS-R + 分类头 → sigmoid 概率,拼回全轨帧网格(重叠区平均)。"""
+        import torch
+
+        dev = self.device
+        total_f = max(1, int(round(y.shape[0] / _INPUT_SR * _FRAME_RATE)))
+        acc = np.zeros(total_f, dtype="float64")
+        cnt = np.zeros(total_f, dtype="float64")
+        win = int(self._WIN_SEC * _INPUT_SR)
+        hop = max(1, int(self._WIN_SEC / 2 * _INPUT_SR))
+        pos = 0
+        with torch.inference_mode():
+            while pos < y.shape[0]:
+                chunk = y[pos:pos + win]
+                if chunk.shape[0] < int(0.3 * _INPUT_SR) and pos > 0:
+                    break
+                inp = self.feat(chunk, sampling_rate=_INPUT_SR, return_tensors="pt")
+                iv = inp.input_values.to(dev)
+                am = inp.get("attention_mask")
+                hid = self.model(iv, attention_mask=am.to(dev) if am is not None else None).last_hidden_state
+                t = hid.shape[1]
+                out_mask = torch.ones(1, t, dtype=torch.long, device=dev)
+                p = torch.sigmoid(self.sfc(hid, out_mask))[0].float().cpu().numpy()
+                off = int(round(pos / _INPUT_SR * _FRAME_RATE))
+                end = min(off + p.shape[0], total_f)
+                if end > off:
+                    acc[off:end] += p[:end - off]
+                    cnt[off:end] += 1.0
+                if pos + win >= y.shape[0]:
+                    break
+                pos += hop
+        cnt[cnt == 0] = 1.0
+        return (acc / cnt).astype("float32")

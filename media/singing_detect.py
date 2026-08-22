@@ -1,14 +1,13 @@
 """SingingDetectEngine: 逐语音单元判「唱歌 / 说话」(PANNs Cnn14,AudioSet 音频打标)。
 
-**判据(实测定,见 tmp 精度测试)**:输入必须是 **VAD 有声段**(已保证是人声)。PANNs 的
-"Singing" 类在**孤立人声**(Demucs vocals)上激活不足、不可用;但 "Speech" 类极可靠——
-真实说话 vocals 上 speech≈0.75–0.88,唱歌 vocals 上 speech≈0.03–0.13,间隙 ~0.6。故:
+**判据(实测定,见 tmp 频谱/漏轨分析)**:输入必须是 **VAD 有声段**(已保证是人声)。PANNs 的
+"Singing" 类在孤立人声上激活不足、不用;改用 **speech(说话式发声)+ music(唱腔和声性)两维**
+判决(见 ``_infer_impl`` 与阈值常量):真歌 speech≈0.20–0.24/music≈0.20–0.44,主播解说
+speech≈0.53–0.63/music≈0.02,中间带(激昂说话 vs 轻伴奏真唱)由 music 裁决。
 
-    speech 分 < SPEECH_MAX  ⇒  唱歌(是人声但不是说话)
-    speech 分 ≥ SPEECH_MAX  ⇒  说话
-
-实测(fishin 演唱 vs 真实说话):唱 10/10、说 12/12,阈值 0.15–0.7 任取皆成立;说话侧另
-120 窗 0 假阳性。输入用**分离后的 vocals 轨**最佳(补伴奏上下文经测无增益,反引入 Music 干扰)。
+关键实测:真歌的 Demucs vocals 轨**零乐器漏轨**(次低频 0%、唱句间隙死静、与 bass/drums/other
+分轨负相关)却仍高 music → **music 分来自唱腔本身**(持续音高/和声性),非伴奏残留,故是稳定的
+内在维度、清唱同样触发。输入用**分离后的 vocals 轨**(补伴奏上下文经测无增益,反引入干扰)。
 
 - 直接实例化 Cnn14(**不走 panns_inference.AudioTagging** —— 它内部 DataParallel 吃所有卡,
   多卡 NCCL 崩;这里钉单卡)。权重:``checkpoints/panns/Cnn14_mAP=0.431.pth``(~320MB,zenodo)。
@@ -36,9 +35,17 @@ class SingingDetectEngine(BaseModel[dict]):
     VRAM_GB = 0.6              # Cnn14 单实例峰值(小)
     SUBPROCESS_INFER = False   # 轻模型:进程内载一次、逐单元批量分类,免子进程 spawn 开销
 
-    # speech 分阈值:VAD 有声段上 speech<此值 ⇒ 唱歌。0.55 取自 108 样本实测的干净间隙中点
-    # (旋律演唱 speech≤0.43;说话/说唱 speech≥0.70——说唱=读歌词,判说话去配音是**正确**的)。
-    SPEECH_MAX = 0.55
+    # 唱/说 2D 判决(speech=说话式发声,music=唱腔和声性;实测两维近独立):
+    #   speech <  SPEECH_SING          → 唱(非说话式发声,含清唱)
+    #   speech >= SPEECH_SPEAK         → 说(强说话式,叠音乐也是说话,要配音)
+    #   SPEECH_SING ≤ speech < SPEAK   → 中间带,由 music 裁决:music>MUSIC_MIN → 唱,否则说
+    # 标定(见 tmp 频谱/漏轨分析):真歌 speech≈0.20–0.24、music≈0.20–0.44;主播解说 speech≈0.53–0.63、
+    # music≈0.02。且真歌 vocals 轨**零乐器漏轨**(次低频 0%、间隙死静、与乐器分轨负相关)却高 music →
+    # music 来自**唱腔本身**(持续音高/和声性),非伴奏残留,故可作中间带的独立裁决维;清唱同样抬 music。
+    # 方向保守(宁可漏判唱→多配音,不漏配解说);说唱=读歌词 speech 高→判说话去配音是**正确**的。
+    SPEECH_SING = 0.45        # speech 低于此:铁定唱
+    SPEECH_SPEAK = 0.60       # speech 高于此:铁定说
+    MUSIC_MIN = 0.12          # 中间带唱腔和声性下限(真歌 0.20+ 过、说话 0.02 不过)
     _SR = 32000               # PANNs 采样率
     # Cnn14 经多层 2× 下采样(mel 帧 →conv/pool ×5),输入过短会让特征图时间维塌成 0 → avg_pool2d
     # 崩(RuntimeError: Output size is too small)。极短话语单元循环平铺到此长度再喂(1s 帧数充裕)。
@@ -100,5 +107,12 @@ class SingingDetectEngine(BaseModel[dict]):
             clip = out["clipwise_output"][0].detach().cpu().numpy()
 
         sc = {k: float(clip[i]) for k, i in _IDX.items()}
-        sc["is_singing"] = sc["speech"] < self.SPEECH_MAX
+        sp, mu = sc["speech"], sc["music"]
+        if sp < self.SPEECH_SING:            # 非说话式发声 → 唱(含清唱)
+            sing = True
+        elif sp >= self.SPEECH_SPEAK:        # 强说话式 → 说(叠音乐也配音)
+            sing = False
+        else:                                # 中间带:唱腔和声性(music)裁决
+            sing = mu > self.MUSIC_MIN
+        sc["is_singing"] = sing
         return sc

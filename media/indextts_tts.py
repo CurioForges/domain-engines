@@ -196,8 +196,8 @@ class IndexTTSEngine(BaseModel):
                 output_path=str(output_path),
                 lang=lang,
                 emo_audio_prompt=emo_path,
-                emo_alpha=emo_alpha if emo_path else 1.0,
-                duration_factor=1.2
+                emo_alpha=emo_alpha if emo_path else 0.8,
+                duration_factor=1
             )
 
         # 引擎只出裸合成音频——所有音频后处理(裁静音/裁尾噪/语速校正/呼吸声)已移除。
