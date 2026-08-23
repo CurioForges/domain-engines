@@ -733,12 +733,16 @@ class BaseModel(Generic[_R], abc.ABC):
         cancel_evt = mpctx.Event()
         load_lock = mpctx.Lock()   # 跨进程加载串行:防各进程同时解包权重撑爆 tmpfs + 同时抢显存
 
-        procs = [mpctx.Process(
-            target=_mp_worker,
-            args=(cls, d, init_kwargs, work_blob, task_q, result_q, log_q, cancel_evt, load_lock),
-            daemon=False) for d in device_ids]
-        for p in procs:
+        def _spawn(wid: int) -> Any:                    # 起(或重启)第 wid 张卡的 worker
+            p = mpctx.Process(
+                target=_mp_worker,
+                args=(cls, device_ids[wid], init_kwargs, work_blob, task_q, result_q,
+                      log_q, cancel_evt, load_lock, wid),
+                daemon=False)
             p.start()
+            return p
+
+        procs = [_spawn(w) for w in range(len(device_ids))]
 
         # 日志中继线程:排空 log_q → reinject 回主进程(保真 layer/component/phase + 落库 + SSE)
         stop_log = threading.Event()
@@ -767,6 +771,11 @@ class BaseModel(Generic[_R], abc.ABC):
         results: list[Any] = [None] * n
         first_error: Optional[tuple] = None
         collected = 0
+        inflight: dict[int, int] = {}          # wid → 已出队未返回的 idx(该 worker 在途)
+        retries: dict[int, int] = {}           # idx → 已重排次数(按 item,区分瞬时死 vs 毒丸项)
+        respawn_total = 0
+        _MAX_ITEM_RETRY = 3                     # 单项重排上限:毒丸项(必杀 worker)超此即放弃,不拖垮全批
+        _RESPAWN_CAP = n + 2 * len(device_ids)  # 全批重启兜底(宽松):仅防坏卡病态churn,瞬时随机死不受限
         try:
             while collected < n:
                 if cancelled() and not cancel_evt.is_set():
@@ -774,13 +783,47 @@ class BaseModel(Generic[_R], abc.ABC):
                 try:
                     idx, ok, payload = result_q.get(timeout=0.5)
                 except _queue.Empty:
-                    if not any(p.is_alive() for p in procs):
-                        break   # 进程都退了仍没凑齐:防死等(worker 崩溃/被杀)
+                    # result_q 空 0.5s = 已排空 → inflight 反映真实在途。某 worker 已死却仍攥着在途
+                    # idx = 它猝死带走了那条 → 按 item 重试上限重排(瞬时死几乎必恢复;毒丸项超限放弃),
+                    # 并重启该卡恢复吞吐(重启总数有宽松兜底,防坏卡病态 churn)。一轮处理所有同时死的。
+                    for w, p in enumerate(procs):
+                        if p is None or p.is_alive() or w not in inflight:
+                            continue
+                        lost, ec = inflight.pop(w), p.exitcode
+                        can_respawn = respawn_total < _RESPAWN_CAP and not cancel_evt.is_set()
+                        if retries.get(lost, 0) < _MAX_ITEM_RETRY and can_respawn:
+                            retries[lost] = retries.get(lost, 0) + 1
+                            task_q.put((lost, items[lost]))       # 丢失项重排回共享队列
+                            logger.warning(
+                                "map_concurrent(%s): worker#%d(cuda:%s)猝死 exitcode=%s → 重排 item#%d"
+                                "(第%d次)+ 重启该卡", cls.__name__, w, device_ids[w], ec, lost,
+                                retries[lost], layer="ENGINES", component=cls.__name__)
+                        else:
+                            results[lost] = None                  # 重试超上限/达重启兜底 → 放弃(计入防死等)
+                            collected += 1
+                            logger.warning(
+                                "map_concurrent(%s): worker#%d(cuda:%s)猝死 exitcode=%s → item#%d 重试%d次"
+                                "仍失败,放弃(无结果)", cls.__name__, w, device_ids[w], ec, lost,
+                                retries.get(lost, 0), layer="ENGINES", component=cls.__name__)
+                        if can_respawn:
+                            respawn_total += 1
+                            procs[w] = _spawn(w)                   # 重启该卡 worker,恢复吞吐
+                        else:
+                            procs[w] = None                        # 达重启兜底 → 不再重启该卡
+                    if not any(p is not None and p.is_alive() for p in procs) and not inflight:
+                        break   # 无活进程且无在途 → 不会再有结果,防死等
+                    continue
+                if ok == "start":                      # 出队 ack:worker(payload)领了 idx
+                    inflight[payload] = idx
                     continue
                 if idx == -1:                          # worker 加载/进入失败
                     first_error = first_error or payload
                     cancel_evt.set()
                     continue
+                for _w, _fidx in list(inflight.items()):   # 结果回来 → 清该 idx 的在途记录
+                    if _fidx == idx:
+                        inflight.pop(_w, None)
+                        break
                 collected += 1
                 if ok:
                     results[idx] = payload
@@ -967,7 +1010,7 @@ class _MpQueueLogHandler(logging.Handler):
 
 def _mp_worker(cls: type, device_id: Optional[int], init_kwargs: dict,
                work_blob: bytes, task_q: Any, result_q: Any,
-               log_q: Any, cancel_evt: Any, load_lock: Any) -> None:
+               log_q: Any, cancel_evt: Any, load_lock: Any, wid: int) -> None:
     """spawn 子进程入口:独占一张卡,抢占式取 item、跑 ``work(engine, item)``,结果回传。
 
     进程隔离 = 各有自己的 CUDA 上下文 + Triton/Python 全局态,免疫线程级竞态。
@@ -1007,6 +1050,7 @@ def _mp_worker(cls: type, device_id: Optional[int], init_kwargs: dict,
                         idx, item = task_q.get_nowait()
                     except _queue.Empty:
                         break
+                    result_q.put((idx, "start", wid))   # 出队 ack:主进程据此记录本 worker 领了 idx(在途)
                     try:
                         result_q.put((idx, True, wf(engine, item)))
                     except Exception as exc:  # noqa: BLE001
