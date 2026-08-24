@@ -92,9 +92,19 @@ class WhisperEngine(BaseModel):
         if key_phrases:
             initial_prompt = "Terms: " + ", ".join(key_phrases)
 
+        # 语种合法性兜底:上游 LangId(AmberNet)在唱段/音乐/短噪上会吐 Whisper 不认的码(如 'gv' 马恩语),
+        # 直接灌进去 get_tokenizer 会 ValueError 崩整批。不在支持集内 → 退回**自动检测**(language=None),
+        # 而非放弃整批(显式降级、不静默兜底成错误结果)。
+        lang = (language or "").strip().lower() or None
+        if lang is not None:
+            from whisper.tokenizer import LANGUAGES, TO_LANGUAGE_CODE
+            if lang not in LANGUAGES and lang not in TO_LANGUAGE_CODE:
+                logger.warning("WhisperEngine 语种码 %r 不被支持 → 退回自动检测", language, layer="ENGINES")
+                lang = None
+
         result = self.model.transcribe(
             audio,
-            language=language or None,
+            language=lang,
             word_timestamps=True,
             verbose=False,
             initial_prompt=initial_prompt,

@@ -359,6 +359,11 @@ class TranslationEngine(LLMBaseEngine):
             self._context = self._context[-self._CONTEXT_SIZE:]
         return local_result
 
+    def reset_context(self) -> None:
+        """清空跨片段上下文历史。切换**独立语义流**时用(如说话单元批 → 唱段单元批),
+        避免一段的语义/逻辑链污染另一段(歌词穿进说话上下文会乱)。"""
+        self._context.clear()
+
     def _release_resources(self) -> None:
         self._context.clear()
         super()._release_resources()
