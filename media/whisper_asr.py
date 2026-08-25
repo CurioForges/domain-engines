@@ -8,11 +8,22 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Optional, Union
 
 from ... import logger
 from ..base import BaseModel, models_dir
+
+# Whisper 幻觉黑名单:large-v3 训练数据吃了大量带版权/水印/频道署名/引流的字幕,在**音乐/器乐/无语音**
+# 的模糊音频上会吐这些"记忆里的署名短语"(如 "© BF-WATCH TV 2021"、"请不吝点赞订阅转发打赏…"),且
+# 模型对记忆短语很自信、logprob 不低 → 逃过 logprob 滤。这些短语当整段内容出现即为幻觉,正则强标记误伤极低。
+_PHANTOM_RE = re.compile(
+    r"©|\bAmara\.org|BF-WATCH|\bTV\s*20\d{2}\b|字幕(由|组|制作|志愿)|明镜|点点栏目|请不吝|"
+    r"[Tt]hank\s*you\s+for\s+watching|"                       # 强标记(单独出现即幻觉)
+    r"(?:点赞|订阅|转发|打赏|关注)(?:[、,，\s]*(?:点赞|订阅|转发|打赏|关注))+",  # 引流词 2+ 连用(整段署名式)
+    re.I)
+_PHANTOM_COMPRESSION = 3.0     # segment compression_ratio > 此 = 退化重复(循环幻觉),丢弃
 
 
 class WhisperEngine(BaseModel):
@@ -102,21 +113,28 @@ class WhisperEngine(BaseModel):
                 logger.warning("WhisperEngine 语种码 %r 不被支持 → 退回自动检测", language, layer="ENGINES")
                 lang = None
 
-        result = self.model.transcribe(
-            audio,
-            language=lang,
-            word_timestamps=True,
-            verbose=False,
-            initial_prompt=initial_prompt,
-            # 抗幻觉/防漏转:condition_on_previous_text=False 切断"前段坏文本→后段跟着崩"的
-            # 幻觉传播(实录 681-684s 吐 'theалистoc IC2D' 乱码);temperature 元组=失败回退
-            # (compression/logprob 超阈自动升温重试,而非直接放弃整段)。
-            condition_on_previous_text=False,
-            temperature=(0.0, 0.2, 0.4, 0.6, 0.8, 1.0),
-        )
+        def _run(prompt: Optional[str]) -> dict:
+            # 抗幻觉/防漏转:condition_on_previous_text=False 切断"前段坏文本→后段跟着崩"的幻觉传播;
+            # temperature 元组=失败回退(compression/logprob 超阈自动升温重试)。
+            return self.model.transcribe(
+                audio, language=lang, word_timestamps=True, verbose=False,
+                initial_prompt=prompt, condition_on_previous_text=False,
+                temperature=(0.0, 0.2, 0.4, 0.6, 0.8, 1.0))
+
+        # **出口幻觉护栏(诊断→重试→过滤)**:①诊断——任一 segment 命中幻觉黑名单/退化重复;②重试——
+        # 若诊断出幻觉且本次带了 initial_prompt(专名 prompt 会诱发署名幻觉),去掉 prompt 重跑一次;
+        # ③过滤——最终仍是幻觉的 segment 直接丢(该区无文本 → 下游原声直通,不凭空造字幕)。
+        result = _run(initial_prompt)
+        if initial_prompt and any(self._is_hallucinated(s) for s in result.get("segments", [])):
+            logger.warning("WhisperEngine 检出幻觉段 → 去 prompt 重试", layer="ENGINES")
+            result = _run(None)
+        n_drop = 0
 
         segments: list[dict] = []
         for seg in result.get("segments", []):
+            if self._is_hallucinated(seg):               # 过滤:幻觉署名/退化重复段丢弃
+                n_drop += 1
+                continue
             words = [
                 {
                     "word":  w.get("word", ""),
@@ -136,15 +154,22 @@ class WhisperEngine(BaseModel):
                 "compression_ratio": float(seg.get("compression_ratio", 0.0)),
             })
 
-        # logger.info(
-        #     "ASR 完成 lang=%s segments=%d",
-        #     result.get("language", "?"), len(segments),
-        #     layer="ENGINES", component="WhisperEngine",
-        # )
+        if n_drop:
+            logger.warning("WhisperEngine 过滤幻觉段 %d(版权署名/退化重复)", n_drop, layer="ENGINES")
         return {
-            "text":     (result.get("text") or "").strip(),
+            "text":     " ".join(s["text"] for s in segments).strip(),
             "segments": segments,
         }
+
+    @staticmethod
+    def _is_hallucinated(seg: dict) -> bool:
+        """诊断一个 segment 是否 Whisper 幻觉:命中版权/署名/引流黑名单,或退化重复(compression_ratio 过高)。"""
+        t = str(seg.get("text", "")).strip()
+        if not t:
+            return False
+        if _PHANTOM_RE.search(t):
+            return True
+        return float(seg.get("compression_ratio", 0.0)) > _PHANTOM_COMPRESSION
 
     # ── 资源释放 ──────────────────────────────────────────────────────────────
 

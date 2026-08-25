@@ -67,6 +67,21 @@ class IndexTTSEngine(BaseModel):
             lambda m: " ".join(m.group(1)), text
         )
 
+    # ── 跑飞护栏(内建):IndexTTS 偶发循环/退化,把一句吐成数十秒(实录 25 字→27s、35 字→60s)。
+    # 按文本量估期望时长,实测远超即判跑飞并重试(采样随机,重试多能逃);阈值取"绝对下限 或 期望×倍率"
+    # 取大——绝对下限避免短文本误判,倍率(2.5)只抓真跑飞、放过正常韵律波动(±50% 都算正常)。
+    _TTS_CHARS_PER_SEC = 4.0      # 估算语速:CJK 字≈1 当量、拉丁词≈2.5 当量;每秒约 4 当量(保守含停顿)
+    _TTS_RUNAWAY_MULT = 2.5       # 实际 > 期望×此 → 判跑飞
+    _TTS_RUNAWAY_MIN = 8.0        # 跑飞判定绝对下限(秒):短于此不判(短文本估计不稳)
+    _TTS_MAX_RETRY = 2           # 跑飞最多重试次数(仍跑飞则用最短的一次)
+
+    @classmethod
+    def _expected_dur(cls, text: str) -> float:
+        """按文本量估**期望配音时长**(秒):CJK 字符各计 1 当量,拉丁单词各计 2.5 当量,除以语速。"""
+        cjk = len(re.findall(r"[一-鿿぀-ヿ가-힣]", text))
+        latin_words = len(re.findall(r"[A-Za-z]+", text))
+        return (cjk + latin_words * 2.5) / cls._TTS_CHARS_PER_SEC
+
     @staticmethod
     @contextlib.contextmanager
     def _quiet_wetext_loggers():
@@ -189,21 +204,35 @@ class IndexTTSEngine(BaseModel):
                     pass
 
         self._infer_progress_hint = "GPT 推理"
-        with self._quiet_wetext_loggers():
-            self.model.infer(
-                spk_audio_prompt=str(ref_path),
-                text=text,
-                output_path=str(output_path),
-                lang=lang,
-                emo_audio_prompt=emo_path,
-                emo_alpha=emo_alpha if emo_path else 0.8,
-                duration_factor=1
-            )
+        # 跑飞护栏:实际时长远超按文本量估的期望 → 判 IndexTTS 循环/退化,重试(采样随机);仍跑飞用最短一次。
+        cap = max(self._TTS_RUNAWAY_MIN, self._expected_dur(text) * self._TTS_RUNAWAY_MULT)
+        tmp = output_path.with_suffix(".try.wav")
+        best_dur: float | None = None
+        for attempt in range(self._TTS_MAX_RETRY + 1):
+            with self._quiet_wetext_loggers():
+                self.model.infer(
+                    spk_audio_prompt=str(ref_path),
+                    text=text,
+                    output_path=str(tmp),
+                    lang=lang,
+                    emo_audio_prompt=emo_path,
+                    emo_alpha=emo_alpha if emo_path else 0.8,
+                    duration_factor=1
+                )
+            dur = len(sf.read(str(tmp))[0]) / sf.info(str(tmp)).samplerate
+            if dur <= cap or best_dur is None or dur < best_dur:   # 合格 / 目前最短 → 存为产出
+                tmp.replace(output_path)
+                best_dur = dur
+            else:
+                tmp.unlink(missing_ok=True)
+            if dur <= cap:
+                break
+            logger.warning("IndexTTS 跑飞:文本 %d 字 期望≈%.1fs 实 %.1fs(>门 %.1fs)→ 重试 %d/%d",
+                           len(text), self._expected_dur(text), dur, cap, attempt + 1,
+                           self._TTS_MAX_RETRY, layer="ENGINES")
 
         # 引擎只出裸合成音频——所有音频后处理(裁静音/裁尾噪/语速校正/呼吸声)已移除。
-        audio_data, sr = sf.read(str(output_path))
-        duration = len(audio_data) / sr
-        return {"path": str(output_path), "duration": duration}
+        return {"path": str(output_path), "duration": float(best_dur or 0.0)}
 
     def _release_resources(self) -> None:
         # getattr 兜底:__init__ 若在 super().__init__() 前抛错,self.model 未设,
