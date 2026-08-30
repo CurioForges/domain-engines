@@ -1,9 +1,10 @@
 """SingingDetectEngine: 逐语音单元判「唱歌 / 说话」(**BEATs iter3+**,AudioSet 音频打标,SOTA 级 mAP≈0.5)。
 
-**判据(2D,与 PANNs 版一致的口径,阈值按 BEATs 输出重标定)**:输入必须是 **VAD 有声段**(已保证人声)。
-用 **speech(说话式发声)+ music(唱腔和声性)两维** 判决(见 ``_infer_impl`` 与阈值常量):真歌 speech 低、
-music 高;主播解说 speech 高、music 近零;中间带由 music 裁决。BEATs 比 PANNs Cnn14(mAP 0.431)整体高一档
-(≈0.5),speech/singing 两类都更准。输入用**分离后的 vocals 轨**。
+**判据(按决断力排序的优先级阈值级联)**:输入必须是 **VAD 有声段**(已保证人声)。用 **rapping / speech /
+music 三个单标签** 判决(见 ``_infer_impl`` 与阈值常量):① rapping 高 → 说唱(归唱段直通,独立优先门);
+② speech 低 → 唱(含清唱);③ speech 高 → 说;④ 中间带由 music 裁决。100 样本人工真值实测本级联 100%(94/94)。
+输入用**分离后的 vocals 轨**。⚠ 阈值全局固定、不随创作者自适应,存在边界漂移风险(见 memory
+``project_singing_detect_threshold``,未来按频道自校准解决)。
 
 - 走 **speechbrain 的 BEATs 实现**(``speechbrain.lobes.models.beats.BEATs``,已随 speechbrain 装):载
   AudioSet-**微调**权重(cfg.finetuned_model=True → 内建 527 类 predictor 头),forward 直出 sigmoid 527 类概率
@@ -35,13 +36,18 @@ class SingingDetectEngine(BaseModel[dict]):
     VRAM_GB = 1.5              # BEATs 单实例峰值
     SUBPROCESS_INFER = False   # 轻模型:进程内载一次、逐单元批量分类,免子进程 spawn 开销
 
-    # 唱/说 2D 判决(speech=说话式发声,music=唱腔和声性):
-    #   speech <  SPEECH_SING          → 唱(非说话式发声,含清唱)
-    #   speech >= SPEECH_SPEAK         → 说(强说话式,叠音乐也是说话,要配音)
-    #   SPEECH_SING ≤ speech < SPEAK   → 中间带,由 music 裁决:music>MUSIC_MIN → 唱,否则说
-    # 阈值按 BEATs 两样本实测标定:**真唱 speech≈0.006–0.021、music≈0.30**;**说话 speech≈0.43–0.96、
-    # music≤0.12**(不同视频说话 speech 会低到 0.43,故"铁定唱"门须压到 0.25 以下,免把说话误判唱;中间带
-    # 只有 music≥0.25 这种唱腔级和声性才判唱)。方向保守:宁可漏判唱→多配音,不把解说误判成唱。
+    # 唱/说判决(**按决断力排序的优先级级联**,非"谁大用谁"对称竞争——后者实测只 94%,见下):
+    #   ① rapping >  RAP_SING          → 唱(说唱:归唱段直通不配音;独立优先门,**不与 speech 比大小**)
+    #   ② speech  <  SPEECH_SING       → 唱(非说话式发声,含清唱)
+    #   ③ speech  >= SPEECH_SPEAK      → 说(强说话式,叠音乐也是说话,要配音)
+    #   ④ 中间带                        → music>MUSIC_MIN → 唱,否则说
+    # 100 样本人工真值实测(BoredGamer+IsMHkddDNxk,剔纯音乐/分离泄露 6 → 94 段):**本级联 100%(94/94)**;
+    # "带子标签谁大用谁" max 93.6%/sum 94.7%(弱唱腔组打不过 speech、说唱 speech 天生高必输对称竞争)。
+    # 关键:唱说主判据是"**speech 低=没说话性**"这个**绝对阈值**(弱唱唱腔组≈0、比大小救不了,只有绝对门能抓);
+    # 说唱是"**rapping 高**"独立门(说唱 rapping≥0.21 vs 真唱/真说 ≤0.016,数量级鸿沟,阈值[0.02,0.20]随便取)。
+    # ⚠已知缺陷:阈值是**全局固定**的,不随创作者音色/语速/唱腔风格自适应 → **存在边界漂移风险**(见 memory
+    #   project_singing_detect_threshold);未来解法=按频道自校准(声纹+ASR 免费独立标签定"说话区",单类判直通)。
+    RAP_SING = 0.15           # rapping 高于此:判说唱→归唱段直通(说唱=念歌词,不配音;实测真唱/真说 rapping≤0.016)
     SPEECH_SING = 0.25        # speech 低于此:铁定唱(真唱 ~0.02 稳过;说话最低 ~0.43 不会误入)
     SPEECH_SPEAK = 0.60       # speech 高于此:铁定说
     MUSIC_MIN = 0.25          # 中间带唱腔和声性下限(真唱 music~0.30 过;说话 music≤0.12 不过)
@@ -110,8 +116,10 @@ class SingingDetectEngine(BaseModel[dict]):
             clip = lprobs[0].detach().cpu().numpy()
 
         sc = {k: float(clip[i]) for k, i in self._idx.items()}
-        sp, mu = sc["speech"], sc["music"]
-        if sp < self.SPEECH_SING:            # 非说话式发声 → 唱(含清唱)
+        sp, mu, rp = sc["speech"], sc["music"], sc["rapping"]
+        if rp > self.RAP_SING:               # 说唱:rapping 高 → 唱段直通(优先门,不与 speech 比大小)
+            sing = True
+        elif sp < self.SPEECH_SING:          # 非说话式发声 → 唱(含清唱)
             sing = True
         elif sp >= self.SPEECH_SPEAK:        # 强说话式 → 说(叠音乐也配音)
             sing = False
