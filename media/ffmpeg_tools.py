@@ -514,3 +514,21 @@ class FfmpegTools:
             "-frames:v", "1", "-q:v", "2",
             str(output_path),
         ])
+
+    @staticmethod
+    def crop_image_to_size(
+        input_path: Union[str, Path],
+        output_path: Union[str, Path],
+        width: int,
+        height: int,
+    ) -> dict:
+        """把图片**居中裁切到目标宽高比**再缩放到恰好 ``width×height``(JPEG)。用于封面直通模式:
+        原封面不上引擎、直接按各发布比例裁切。``increase`` 先把短边放大到覆盖目标框、再居中裁——
+        无黑边、无拉伸变形(超出部分对称裁掉)。"""
+        vf = (f"scale={width}:{height}:force_original_aspect_ratio=increase,"
+              f"crop={width}:{height}")
+        return FfmpegTool.run([
+            "-y", "-i", str(input_path),
+            "-vf", vf, "-frames:v", "1", "-q:v", "2",
+            str(output_path),
+        ])
