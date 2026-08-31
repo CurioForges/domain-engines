@@ -179,7 +179,10 @@ class TranslationEngine(LLMBaseEngine):
             return local_cached
 
         allow_parts = [r"\p{Latin}"]
-        allow_parts.extend(fr"\p{{Script={script}}}" for script in target_scripts)
+        # 用 Script_Extensions(scx)而非基础 Script:跨脚本共享字符(如日文长音符 ー
+        # U+30FC 基础 Script=Common、scx={Hiragana,Katakana};汉字叠字号 々 等)基础
+        # Script 匹配不到会被误判可疑并在清洗时删除,把合法译文改残——scx 覆盖这些共享字符。
+        allow_parts.extend(fr"\p{{scx={script}}}" for script in target_scripts)
         allow_union = "".join(allow_parts)
         # VERSION1 下启用集合运算：找出“字母字符中不在允许脚本集合内”的字符
         local_pattern = regex.compile(
