@@ -45,6 +45,17 @@ class TranslationEngine(LLMBaseEngine):
         "el": ("Greek",),
         "hi": ("Devanagari",),
     }
+    # 目标语言码 → 提示词用的语言名:管线传的是码(如 "en"),直接内插进 prompt("Write entirely in en")
+    # 对 LLM 偏弱;归一成语言名("English")更明确。仅提示词表述用,与 UI 选项(码+显示名)是不同关注点。
+    _CODE_TO_NAME: dict[str, str] = {
+        "zh": "简体中文", "en": "English", "ja": "日本語", "es": "Español",
+    }
+
+    @classmethod
+    def lang_name(cls, x: str) -> str:
+        """目标语言码 → 语言名(如 "en"→"English");已是名/未知则原样。**给 LLM prompt 用名更明确**。
+        单一映射源,翻译与 S12 元数据两处共用(勿各写一份)。"""
+        return cls._CODE_TO_NAME.get(str(x).strip().lower(), str(x))
     _SUSPICIOUS_PATTERN_CACHE: dict[tuple[str, ...], regex.Pattern[str]] = {}
     _UNUSED_TOKEN_RE = regex.compile(r"<unused\d+>")
     _PRIVATE_USE_RE = regex.compile(
@@ -122,7 +133,8 @@ class TranslationEngine(LLMBaseEngine):
         model=None,
     ):
         super().__init__(model)
-        self._target_language = str(target_language)
+        target_language = self.lang_name(target_language)   # 码→语言名:prompt 用名更明确(见 lang_name)
+        self._target_language = target_language
         self._glossary: dict[str, str] = dict(glossary) if glossary else {}
         self._system_prompt = self._build_system_prompt(
             target_language,
