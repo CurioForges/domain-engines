@@ -55,17 +55,7 @@ class IndexTTSEngine(BaseModel):
     # tn.processor 给每个 Normalizer 创建的 logger 名称，推理时产生大量 INFO 噪声
     _WETEXT_LOGGER_NAMES = ("wetext-zh_normalizer", "wetext-en_normalizer")
 
-    # \b 把中文字符视为 \w，中文紧邻的缩写无法触发 word boundary；
-    # 改用仅限 ASCII 字母的 lookaround，确保"去NBA打球"也能命中。
-    _ACRONYM_RE = re.compile(r"(?<![A-Za-z])([A-Z]{2,})(?![A-Za-z])")
     _WETEXT_LOCK: threading.Lock = threading.Lock()
-
-    @staticmethod
-    def _expand_acronyms(text: str) -> str:
-        """将独立全大写缩写拆成逐字母形式，例如 CIG → C I G。"""
-        return IndexTTSEngine._ACRONYM_RE.sub(
-            lambda m: " ".join(m.group(1)), text
-        )
 
     # ── 跑飞护栏(内建):IndexTTS 偶发循环/退化,把一句吐成数十秒(实录 25 字→27s、35 字→60s)。
     # 按文本量估期望时长,实测远超即判跑飞并重试(采样随机,重试多能逃);阈值取"绝对下限 或 期望×倍率"
@@ -180,8 +170,6 @@ class IndexTTSEngine(BaseModel):
     ) -> dict:
         if not isinstance(text, str) or not text.strip():
             raise ValueError("Text input cannot be empty")
-
-        text = self._expand_acronyms(text)
 
         ref_path = Path(reference_audio)
         if not ref_path.exists():

@@ -216,6 +216,71 @@ class FfmpegTools:
         cmd += ["-acodec", "pcm_s16le", str(output)]
         return FfmpegTool.run(cmd)
 
+    # ── 视频归一化 ────────────────────────────────────────────────────────
+
+    # 10-bit 判据:pix_fmt 含 10le/10be/p010,或 bits_per_raw_sample>8。
+    _HDR_TRANSFERS = {"smpte2084", "arib-std-b67"}   # PQ / HLG
+    _HDR_PRIMARIES = {"bt2020"}
+
+    @staticmethod
+    def normalize_source_to_sdr8(
+        source: Union[str, Path],
+        output: Union[str, Path],
+        *,
+        gpu: int | None = None,
+    ) -> Path:
+        """把源视频归一化成 **8-bit SDR(yuv420p / bt709)H.264**,供下游 h264_nvenc 全链安全。
+
+        起因:YouTube 对 HDR/高画质发 **10-bit 源**(如 VP9 Profile 2 ``yuv420p10le``,bt2020+PQ/HLG)。
+        **h264_nvenc 在任何 N 卡上都不支持 10-bit 编码**——10-bit 源直送必崩(``10 bit encode not
+        supported`` → 0 字节输出)。管线所有视频编码点走 h264_nvenc,故在入库处一次性归一化,下游 S07/
+        S13/RIFE 全部吃干净 8-bit 源。
+
+        判定与处理(探测第一视频流的 pix_fmt/color_transfer/color_primaries):
+        - **8-bit SDR**(已合规):**原样返回 source,不转码**(零开销)。
+        - **10-bit HDR**(bt2020 或 PQ/HLG):zscale 线性化 → ``tonemap`` HDR→SDR → 回 bt709 → 8-bit。
+        - **10-bit SDR**(bt709 10-bit,无 HDR 传递):仅 ``format=yuv420p`` 降 8-bit(无需色调映射)。
+
+        音频 stream copy 保留。``output`` 已存在且非空 → 视为已归一化,跳过(续跑幂等)。
+        """
+        source = Path(source)
+        st = FfmpegTool.probe_video_stream(source)
+        pix = str(st.get("pix_fmt") or "").lower()
+        bits = str(st.get("bits_per_raw_sample") or "").strip()
+        transfer = str(st.get("color_transfer") or "").lower()
+        primaries = str(st.get("color_primaries") or "").lower()
+        space = str(st.get("color_space") or "").lower()
+
+        is_10bit = ("10le" in pix or "10be" in pix or "p010" in pix or "12le" in pix
+                    or (bits.isdigit() and int(bits) > 8))
+        is_hdr = (transfer in FfmpegTools._HDR_TRANSFERS
+                  or primaries in FfmpegTools._HDR_PRIMARIES
+                  or space.startswith("bt2020"))
+
+        if not is_10bit and not is_hdr:                  # 已是 8-bit SDR:原样返回,不转码
+            return source
+
+        output = Path(output)
+        output.parent.mkdir(parents=True, exist_ok=True)
+        if output.exists() and output.stat().st_size > 0:  # 续跑幂等:已归一化则跳过
+            return output
+
+        if is_hdr:                                       # HDR→SDR:线性化→tonemap→bt709→8-bit
+            vf = ("zscale=t=linear:npl=100,tonemap=hable,"
+                  "zscale=t=bt709:m=bt709:p=bt709:r=tv,format=yuv420p")
+        else:                                            # 10-bit SDR:仅降 8-bit
+            vf = "format=yuv420p"
+        args = ["-hwaccel", "cuda"]
+        if gpu is not None and gpu >= 0:
+            args += ["-hwaccel_device", str(gpu)]
+        args += ["-i", str(source), "-vf", vf,
+                 "-c:v", "h264_nvenc", "-preset", "fast", "-rc", "vbr", "-cq", "18"]
+        if gpu is not None and gpu >= 0:
+            args += ["-gpu", str(gpu)]
+        args += ["-c:a", "copy", str(output)]
+        FfmpegTool.run(args)
+        return output
+
     # ── 视频片段操作 ──────────────────────────────────────────────────────
 
     @staticmethod

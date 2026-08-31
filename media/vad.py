@@ -27,7 +27,12 @@ def get_speech_timestamps(audio_path: Path, sampling_rate: int = 16000) -> list[
                         layer="ENGINES", component="VAD", key="vad")
         model = load_silero_vad()
         wav = read_audio(str(audio_path), sampling_rate=sampling_rate)
-        ts = _get_ts(wav, model, sampling_rate=sampling_rate, return_seconds=True)
+        # min_silence_duration_ms=300(silero 默认仅 100):默认 100ms 停顿就切一刀,把连贯语句/唱腔
+        # 剁成一堆 1-2s 碎段(实测某样本 588 段、中位 2.3s、<2s 占 40%)——碎段既拖累唱说判别(clip 级
+        # BEATs 在短窗上准确率骤降),又让归属/SHAS 拿到过碎材料。提到 300ms 只合并**句内换气级**短停顿
+        # (中位→4.1s、<2s→13%),不动句间真停顿;再大(≥500ms)会把整段话并成 20-30s 巨块反伤归属,故取 300。
+        ts = _get_ts(wav, model, sampling_rate=sampling_rate, return_seconds=True,
+                     min_silence_duration_ms=300)
         intervals = [(float(t["start"]), float(t["end"])) for t in ts]
         logger.progress(
             "VAD 完成: %d 段人声 总时长 %.1fs" % (

@@ -85,7 +85,7 @@ class TranslationEngine(LLMBaseEngine):
             "• Preserve factual content exactly.",
             "• Default style: conversational YouTube/edu. For Chinese: use 你 not 您.",
             "• Minimal implicit verbs only; never drop other words to compensate.",
-            "• No markdown, emojis, labels, quotes. Use 《》 for titles only (Chinese).",
+            "• No markdown, emojis, or labels.",
             "• If a <terms> block is present: use those translations exactly, verbatim.",
 
             "\n## Spoken Chinese — Colloquial Style",
@@ -95,6 +95,13 @@ class TranslationEngine(LLMBaseEngine):
             "• Avoid passive where unnatural in speech: '被证明' → '证明了'; '已被发现' → '发现了'。",
             "• Prefer natural spoken phrasing: 其实/说白了/没问题/搞定 over stiff formal equivalents.",
             "• Keep clauses breath-friendly — one thought per clause; split long sentences where natural.",
+
+            "\n## Speakable Output — fed straight to TTS",
+            "This text is spoken by a synthesizer, not read on a page. Emit only what can be voiced.",
+            "• 保留阿拉伯数字/百分比/日期/金额的符号写法(如 50%、2024年、$3、3.5)——合成器会自动读出,写成汉字反而啰嗦。",
+            "• 不输出成对的书面括号/书名号/引号(《》「」『』\"\" '' ()【】):引文、标题、强调直接把内容说出来,不加任何包裹符号。",
+            "• 其余非文字符号要说成词、或按义省略:& → 和;/ → 每 或 或(按义);~ 或区间连字符 → 到;× → 乘;° → 度;+ → 加;# → 井号 或 第(按义)。",
+            "• 只保留能对应停顿的句读(,。!?、);不留装饰性符号(—、…、·、* 等)。",
         ]
 
         if summary and summary.strip():
