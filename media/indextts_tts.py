@@ -7,6 +7,7 @@ import threading
 from pathlib import Path
 from typing import Optional
 
+import numpy as np
 import soundfile as sf
 import torch
 from ... import logger
@@ -64,6 +65,13 @@ class IndexTTSEngine(BaseModel):
     _TTS_RUNAWAY_MULT = 2.5       # 实际 > 期望×此 → 判跑飞
     _TTS_RUNAWAY_MIN = 8.0        # 跑飞判定绝对下限(秒):短于此不判(短文本估计不稳)
     _TTS_MAX_RETRY = 2           # 跑飞最多重试次数(仍跑飞则用最短的一次)
+    # 尾静音裁切(IndexTTS 偶发在结尾吐大段死静音,实录一句 7s 语音后拖 13s 静音,骗过跑飞护栏)。
+    # **极保守,专治异常大段静音**:尾静音 ≤_TAIL_TRIM_ABOVE 一律不动(正常输出尾 <0.3s,杜绝过切);
+    # 超阈才裁到"最后有声 +_TAIL_PAD",且切点落深静音区 + _TAIL_FADE 淡出(防硬切爆音)。
+    _TAIL_TRIM_ABOVE = 1.0        # 尾静音超此秒才裁(正常输出不碰)
+    _TAIL_PAD = 0.3               # 裁后保留尾垫(护自然尾音衰减)
+    _TAIL_FADE = 0.02             # 裁点淡出(秒),防硬切爆音
+    _TAIL_REL_DB = -40.0          # 有声判定:峰值 + 此 dB(相对,自适应响度);死静音远低于此
 
     @classmethod
     def _expected_dur(cls, text: str) -> float:
@@ -71,6 +79,41 @@ class IndexTTSEngine(BaseModel):
         cjk = len(re.findall(r"[一-鿿぀-ヿ가-힣]", text))
         latin_words = len(re.findall(r"[A-Za-z]+", text))
         return (cjk + latin_words * 2.5) / cls._TTS_CHARS_PER_SEC
+
+    @classmethod
+    def _trim_tail_silence(cls, path: Path) -> None:
+        """裁掉 IndexTTS **偶发的大段结尾死静音**(见类常量说明)。**极保守,只治异常**:
+        尾静音 ≤_TAIL_TRIM_ABOVE 秒一律不动(正常输出尾静音 <0.3s → 完全不碰,杜绝过切);
+        超阈才裁到"最后有声帧 +_TAIL_PAD"(护自然尾音),并对裁点做 _TAIL_FADE 淡出(切点本就在深
+        静音区、近零振幅,加淡出双保险防硬切爆音)。失败静默跳过(裁切是优化,不该拖垮合成)。"""
+        try:
+            y, sr = sf.read(str(path), dtype="float32")
+            mono = y.mean(axis=1) if getattr(y, "ndim", 1) > 1 else y
+            if mono.size < sr:                          # <1s 音频不处理
+                return
+            win = max(1, int(0.02 * sr)); nf = mono.size // win
+            if nf < 2:
+                return
+            rms = np.sqrt((mono[:nf * win].reshape(nf, win) ** 2).mean(axis=1) + 1e-12)
+            db = 20.0 * np.log10(rms + 1e-9)
+            voiced = np.where(db >= db.max() + cls._TAIL_REL_DB)[0]
+            if voiced.size == 0:
+                return
+            last_end = (int(voiced[-1]) + 1) * win       # 最后有声样本(帧末)
+            tail_sil = (mono.size - last_end) / sr
+            if tail_sil <= cls._TAIL_TRIM_ABOVE:         # 尾静音不异常 → 不动(防过切)
+                return
+            keep = min(mono.size, last_end + int(cls._TAIL_PAD * sr))
+            out = y[:keep].copy()
+            fade = min(int(cls._TAIL_FADE * sr), keep)   # 裁点淡出,防硬切爆音
+            if fade > 1:
+                ramp = np.linspace(1.0, 0.0, fade, dtype="float32")
+                out[-fade:] = (out[-fade:] * (ramp[:, None] if out.ndim > 1 else ramp))
+            sf.write(str(path), out, sr)
+            logger.info("IndexTTS 裁尾静音:%.1fs → %.1fs(尾静音 %.1fs 属异常)",
+                        mono.size / sr, keep / sr, tail_sil, layer="ENGINES")
+        except Exception as exc:  # noqa: BLE001 — 裁切失败不影响合成产物
+            logger.warning("IndexTTS 裁尾静音失败(跳过)err=%s", exc, layer="ENGINES")
 
     @staticmethod
     @contextlib.contextmanager
@@ -207,6 +250,7 @@ class IndexTTSEngine(BaseModel):
                     emo_alpha=emo_alpha if emo_path else 0.8,
                     duration_factor=1
                 )
+            self._trim_tail_silence(tmp)   # 先裁异常尾静音 → dur 反映**有效语音**长度,跑飞护栏不再被尾静音骗
             dur = len(sf.read(str(tmp))[0]) / sf.info(str(tmp)).samplerate
             if dur <= cap or best_dur is None or dur < best_dur:   # 合格 / 目前最短 → 存为产出
                 tmp.replace(output_path)
@@ -219,7 +263,8 @@ class IndexTTSEngine(BaseModel):
                            len(text), self._expected_dur(text), dur, cap, attempt + 1,
                            self._TTS_MAX_RETRY, layer="ENGINES")
 
-        # 引擎只出裸合成音频——所有音频后处理(裁静音/裁尾噪/语速校正/呼吸声)已移除。
+        # 音频后处理仅保留**异常尾静音裁切**(见 _trim_tail_silence,极保守只治偶发大段死静音);
+        # 其余后处理(裁语速/呼吸声等)仍不做——引擎出接近裸的合成音频。
         return {"path": str(output_path), "duration": float(best_dur or 0.0)}
 
     def _release_resources(self) -> None:
