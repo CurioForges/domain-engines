@@ -253,6 +253,25 @@ class BaseModel(Generic[_R], abc.ABC):
     # 显式置 False 留进程内。子进程内的实例标 _in_worker=True 走进程内路径防递归 spawn。
     SUBPROCESS_INFER: Optional[bool] = None
 
+    # 重引擎 opt-out 子进程(HEAVY_INFERENCE=True 且 SUBPROCESS_INFER=False)时**必填的正当理由**。
+    # 见 __init_subclass__ 自审:GPU 权重引擎默认须走子进程(故障隔离+显存回收),留进程内必须有硬理由
+    # (如"自带多卡子进程池,再套 spawn 会嵌套")——**不能**因"以为是轻模型/想省 spawn 开销"就塞进程内
+    # (轻模型=CPU 可快跑、无 GPU 权重,即 HEAVY_INFERENCE=False)。空=未声明理由 → 自审拒绝。
+    SUBPROCESS_INFER_OPTOUT: str = ""
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        """引擎配置自审(类定义即执法,import 期 fail-fast):**GPU 重引擎不得当轻模型塞进程内**。
+        重引擎(HEAVY_INFERENCE=True)默认走子进程(故障隔离+显存回收);显式 opt-out 进程内
+        (SUBPROCESS_INFER=False)必须声明 SUBPROCESS_INFER_OPTOUT 硬理由,否则=配置错误,拒绝。"""
+        super().__init_subclass__(**kwargs)
+        if (cls.HEAVY_INFERENCE and cls.SUBPROCESS_INFER is False
+                and not str(getattr(cls, "SUBPROCESS_INFER_OPTOUT", "") or "").strip()):
+            raise TypeError(
+                f"{cls.__name__} 配置错误:重引擎(HEAVY_INFERENCE=True,载 GPU 权重)opt-out 子进程"
+                f"(SUBPROCESS_INFER=False)必须声明 SUBPROCESS_INFER_OPTOUT 正当理由(如'自带多卡子进程池')。"
+                f"GPU 权重引擎不是轻模型——若只想省 spawn 开销,应保持 SUBPROCESS_INFER=None(默认子进程,"
+                f"故障隔离+显存回收);真正的轻模型(CPU 可快跑、无 GPU 权重)请置 HEAVY_INFERENCE=False。")
+
     _LOAD_LOCKS_GUARD = threading.Lock()
     _CLASS_LOAD_LOCKS: dict[type, threading.RLock] = {}
     _DEVICE_LOAD_LOCKS: dict[str, threading.RLock] = {}

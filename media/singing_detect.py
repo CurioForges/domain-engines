@@ -10,7 +10,9 @@ music 三个单标签** 判决(见 ``_infer_impl`` 与阈值常量):① rapping 
   AudioSet-**微调**权重(cfg.finetuned_model=True → 内建 527 类 predictor 头),forward 直出 sigmoid 527 类概率
   (等价 PANNs 的 clipwise_output)。权重:``checkpoints/beats/BEATs_iter3_plus_AS2M_finetuned_on_AS2M_cpt2.pt``
   (~350MB,HF: WeiChihChen/…)。
-- 轻模型(~90M 参数):``SUBPROCESS_INFER=False``,载一次进程内批量分类,免 spawn 开销。
+- GPU 重引擎(BEATs 载权重上 GPU,HEAVY_INFERENCE=True):批量走 ``map_concurrent``(每卡独立子进程);
+  单次推理默认也走子进程(故障隔离+显存回收),不 opt-out 进程内——GPU 权重引擎非"轻模型"(见基类
+  ``__init_subclass__`` 自审)。**输入须封顶**:BEATs 自注意力 O(L²),超长片直送爆内存(见 ``_MAX_INFER_SEC``)。
 """
 
 from __future__ import annotations
@@ -34,7 +36,8 @@ class SingingDetectEngine(BaseModel[dict]):
 
     HEAVY_INFERENCE = True     # 载权重上 GPU:base 闸 + 纪律测试对拍,仅 task 管线可用
     VRAM_GB = 1.5              # BEATs 单实例峰值
-    SUBPROCESS_INFER = False   # 轻模型:进程内载一次、逐单元批量分类,免子进程 spawn 开销
+    # SUBPROCESS_INFER 取默认(None→随 HEAVY_INFERENCE=走子进程):批量经 map_concurrent 各卡子进程,
+    # 单次推理也子进程隔离。曾误置 False 当"轻模型"塞进程内——GPU 权重非轻模型,已按基类自审纠正。
 
     # 唱/说判决(**按决断力排序的优先级级联**,非"谁大用谁"对称竞争——后者实测只 94%,见下):
     #   ① rapping >  RAP_SING          → 唱(说唱:归唱段直通不配音;独立优先门,**不与 speech 比大小**)
@@ -53,6 +56,9 @@ class SingingDetectEngine(BaseModel[dict]):
     MUSIC_MIN = 0.25          # 中间带唱腔和声性下限(真唱 music~0.30 过;说话 music≤0.12 不过)
     _SR = 16000               # BEATs fbank 采样率
     _MIN_SAMPLES = _SR        # 最小安全输入长度(1 秒):极短单元循环平铺到此,免 patch 帧数不足
+    _MAX_INFER_SEC = 30.0     # 最大安全输入长度(秒):BEATs 自注意力 O(L²),超长片直送爆内存 OOM。
+    _MAX_SAMPLES = int(_MAX_INFER_SEC * _SR)   # 超此取**中央窗**判决(clip 级池化标签无需全片)——
+                              #   引擎对任何超长输入免疫(护 per-segment 漏网巨段 + 乐床合并长窗)。
     _SUBDIR = "beats"
     _WEIGHT = "BEATs_iter3_plus_AS2M_finetuned_on_AS2M_cpt2.pt"
     _WEIGHT_URL = ("https://huggingface.co/WeiChihChen/BEATs_iter3_plus_AS2M_finetuned_on_AS2M_cpt2"
@@ -106,6 +112,10 @@ class SingingDetectEngine(BaseModel[dict]):
         n = int(y.shape[0])
         if n == 0:                        # 空段(不该发生:输入是 VAD 有声段)→ 中性默认判说话,不误当唱段丢配音
             return {k: (1.0 if k == "speech" else 0.0) for k in _TARGET_MIDS} | {"is_singing": False}
+        if n > self._MAX_SAMPLES:         # 防御:超长片取**中央窗**(clip 级池化标签无需全片)→ 免 O(L²) OOM
+            off = (n - self._MAX_SAMPLES) // 2
+            y = y[off: off + self._MAX_SAMPLES]
+            n = int(y.shape[0])
         if n < self._MIN_SAMPLES:         # 极短单元:循环平铺到最小长度(保谱内容,全局池化下等价,不像补零稀释)
             y = np.tile(y, -(-self._MIN_SAMPLES // n))[: self._MIN_SAMPLES]
 

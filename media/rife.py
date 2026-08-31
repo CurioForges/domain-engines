@@ -33,6 +33,7 @@ class RifeEngine(BaseModel):
     """
     HEAVY_INFERENCE = True   # 载权重上 GPU:仅管线上下文可用(base 闸 + 纪律测试对拍)
     SUBPROCESS_INFER = False # 留进程内:自带 24-worker 多卡子进程池,再套一层 spawn 会子进程嵌套 spawn
+    SUBPROCESS_INFER_OPTOUT = "自带 24-worker 多卡子进程池,重工作已在其子进程内;再套 spawn 会嵌套"
 
     # _INFER_PROGRESS_REFRESH_SEC = 0.0  # 自带 stdout 帧进度；不写 stderr 单行计时
     _MODEL_NAME   = "rife-v4"
