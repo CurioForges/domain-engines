@@ -72,6 +72,12 @@ class IndexTTSEngine(BaseModel):
     _TAIL_PAD = 0.3               # 裁后保留尾垫(护自然尾音衰减)
     _TAIL_FADE = 0.02             # 裁点淡出(秒),防硬切爆音
     _TAIL_REL_DB = -40.0          # 有声判定:峰值 + 此 dB(相对,自适应响度);死静音远低于此
+    # 大写缩写逐字母拆读:IndexTTS 全小写化,"CIG"→"cig" 会读成音节;拆成 "C I G"(空格字母)才逐字母读。
+    # 默认拆所有 ≥2 连续大写(逐字母缩写占多数:CIG/NBA/USB/API/GPU…);_ACRONYM_KEEP 里**当单词读的缩写**
+    # (NASA/COVID…)不拆——避免过切降质(当初整体删除即因无差别拆把这类也拆了;现改默认拆 + 白名单)。
+    _ACRONYM_RE = re.compile(r"(?<![A-Za-z])([A-Z]{2,})(?![A-Za-z])")   # \b 把中文当 \w,故用 ASCII lookaround
+    _ACRONYM_KEEP = frozenset({"NASA", "NATO", "COVID", "RADAR", "LASER", "SCUBA",
+                               "UNESCO", "UNICEF", "OPEC", "ASCII"})
 
     @classmethod
     def _expected_dur(cls, text: str) -> float:
@@ -79,6 +85,13 @@ class IndexTTSEngine(BaseModel):
         cjk = len(re.findall(r"[一-鿿぀-ヿ가-힣]", text))
         latin_words = len(re.findall(r"[A-Za-z]+", text))
         return (cjk + latin_words * 2.5) / cls._TTS_CHARS_PER_SEC
+
+    @classmethod
+    def _expand_acronyms(cls, text: str) -> str:
+        """独立全大写缩写拆成逐字母(CIG→"C I G"),令 IndexTTS 逐字母读;当单词读的(_ACRONYM_KEEP)不拆。"""
+        return cls._ACRONYM_RE.sub(
+            lambda m: m.group(1) if m.group(1) in cls._ACRONYM_KEEP else " ".join(m.group(1)),
+            text)
 
     @classmethod
     def _trim_tail_silence(cls, path: Path) -> None:
@@ -213,6 +226,7 @@ class IndexTTSEngine(BaseModel):
     ) -> dict:
         if not isinstance(text, str) or not text.strip():
             raise ValueError("Text input cannot be empty")
+        text = self._expand_acronyms(text)   # CIG→"C I G" 逐字母读(否则 IndexTTS 小写化成 "cig" 读音节)
 
         ref_path = Path(reference_audio)
         if not ref_path.exists():
