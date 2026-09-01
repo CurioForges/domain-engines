@@ -41,7 +41,24 @@ class SpeechSeparationEngine(BaseModel):
     # ── 加载 ──────────────────────────────────────────────────────────────────
 
     def _load_impl(self, device_id: Optional[str] = None) -> None:
+        import os
+        from pathlib import Path
+
         from clearvoice import ClearVoice  # type: ignore
+
+        # ClearVoice 把 checkpoint 写死为 CWD 相对 `checkpoints/<model>`、无路径钩子,且**构造即下载**
+        # (网络类 __init__ 内 load_model → snapshot_download)——无视 models_dir/GCP_MODELS_DIR/HF。
+        # 故构造前把该相对目录**符号链**到统一权重根 models_dir(),让下载/读取落进共享 checkpoints/
+        # (复用现有权重、不散落到各变体 CWD)。CWD 恰为权重根父目录时(本地/CWD==models_dir)自动跳过。
+        _shared = (models_dir() / self._MODEL_NAME).resolve()
+        _local = (Path("checkpoints") / self._MODEL_NAME).absolute()
+        if _local != _shared and not _local.exists():
+            _shared.mkdir(parents=True, exist_ok=True)
+            _local.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                os.symlink(_shared, _local)
+            except FileExistsError:
+                pass
 
         self.model = ClearVoice(
             task="speech_separation",
