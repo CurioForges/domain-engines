@@ -304,18 +304,24 @@ class BaseModel(Generic[_R], abc.ABC):
 
     @staticmethod
     def _ensure_model_cache_env() -> None:
-        """模型下载缓存统一进权重根目录,避免权重散落用户目录(与原版一致)。"""
-        hf = models_dir() / "hf_cache"
-        hf.mkdir(parents=True, exist_ok=True)
+        """模型下载缓存**强制**钉进权重根目录(models_dir),让所有引擎的权重目录唯一。
+
+        用**强制赋值**(非 setdefault):否则环境预设的 HF_HOME/HF_HUB_CACHE/TRANSFORMERS_CACHE
+        (conda/HF 环境常见)会赢,使"靠 HF env 定位权重"的引擎(speaker/overlap/text_erase…)
+        脱离 checkpoints/、与显式 models_dir() 的引擎(rife/singing/…)分裂成两根。force 保证
+        "权重钉死 checkpoints/"对任何环境成立。(indextts 另有 workaround:infer_v2_5 import 期
+        又把 HF_HUB_CACHE 设成相对路径,故其内部还会再 force 一次,与此处不冲突。)"""
+        hf = str((models_dir() / "hf_cache").resolve())
+        (models_dir() / "hf_cache").mkdir(parents=True, exist_ok=True)
         for var in ("HF_HOME", "HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE",
                     "TRANSFORMERS_CACHE"):
-            os.environ.setdefault(var, str(hf.resolve()))
+            os.environ[var] = hf
         torch_cache = models_dir() / "torch_cache"
         torch_cache.mkdir(parents=True, exist_ok=True)
-        os.environ.setdefault("TORCH_HOME", str(torch_cache.resolve()))
+        os.environ["TORCH_HOME"] = str(torch_cache.resolve())
         paddlex = models_dir() / "paddlex"
         paddlex.mkdir(parents=True, exist_ok=True)
-        os.environ.setdefault("PADDLE_PDX_CACHE_HOME", str(paddlex.resolve()))
+        os.environ["PADDLE_PDX_CACHE_HOME"] = str(paddlex.resolve())
 
     @staticmethod
     def _reclaim_memory() -> None:
