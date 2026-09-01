@@ -44,7 +44,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Callable, Generic, Iterator, Optional, Self, Sequence, TypeVar
 
-from .. import logger
+from atelier_core.core import logger
 
 _R = TypeVar("_R")
 

@@ -17,7 +17,7 @@ from typing import Optional
 
 import torch
 
-from ... import logger
+from atelier_core.core import logger
 from ..base import BaseModel, models_dir
 
 

@@ -30,7 +30,7 @@ from typing import Any, Callable
 from urllib.parse import quote, urlsplit, urlunsplit
 
 from .llm.llm_base import ollama_host
-from .. import logger
+from atelier_core.core import logger
 from .base import BaseModel
 
 _TITLE_SIM = 0.6   # 跨源同题聚类阈值(difflib 兜底用,字符相似)

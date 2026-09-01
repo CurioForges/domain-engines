@@ -1,6 +1,6 @@
 """(自 src/engines/translation_engine.py 移植,业务逻辑零改动,仅换 logger/base import。)"""
 from .llm_base import LLMBaseEngine
-from ... import logger
+from atelier_core.core import logger
 import regex
 
 

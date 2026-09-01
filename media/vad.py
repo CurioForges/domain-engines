@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from ... import logger
+from atelier_core.core import logger
 
 
 def get_speech_timestamps(audio_path: Path, sampling_rate: int = 16000) -> list[tuple[float, float]]:

@@ -5,7 +5,7 @@ from typing import Optional, Iterator
 import os
 import time
 import ollama
-from ... import logger
+from atelier_core.core import logger
 
 
 # 引擎侧配置快照(engines_settings):调用点(runner 按 job / 装配)prime 一次,LLM 引擎构造时

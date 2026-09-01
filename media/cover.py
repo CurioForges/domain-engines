@@ -21,7 +21,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from ... import logger
+from atelier_core.core import logger
 from ..base import BaseModel
 from ..llm.llm_base import configured_model
 

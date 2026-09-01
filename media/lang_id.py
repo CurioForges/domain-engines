@@ -15,7 +15,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Optional, Union
 
-from ... import logger
+from atelier_core.core import logger
 from ..base import BaseModel, models_dir
 
 

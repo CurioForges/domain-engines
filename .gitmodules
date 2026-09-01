@@ -1,0 +1,3 @@
+[submodule "media/indextts"]
+	path = media/indextts
+	url = https://github.com/index-tts/index-tts

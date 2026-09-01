@@ -28,7 +28,7 @@ import re
 from typing import Any
 
 from .llm_base import ollama_host
-from ... import logger
+from atelier_core.core import logger
 from ..base import BaseModel
 
 _CATS = ("科技", "国际", "财经", "体育", "文娱", "社会", "科学", "其他")

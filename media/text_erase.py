@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from ..base import BaseModel
-from ... import logger
+from atelier_core.core import logger
 
 
 class TextEraseEngine(BaseModel):

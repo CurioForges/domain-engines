@@ -25,7 +25,7 @@ from typing import Any, Callable, Optional
 
 import yt_dlp
 
-from ... import logger
+from atelier_core.core import logger
 from .ffmpeg_tools import FfmpegTools
 
 _COMPONENT = "YouTubeIngest"

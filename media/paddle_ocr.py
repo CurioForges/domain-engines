@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Optional, Union
 
 from ..base import BaseModel, models_dir
-from ... import logger
+from atelier_core.core import logger
 
 
 class PaddleOCREngine(BaseModel):

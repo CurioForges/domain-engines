@@ -14,7 +14,7 @@ from typing import ClassVar
 
 from pydantic import Field
 
-from ..core.contracts import Record, Setting
+from atelier_core.core.contracts import Record, Setting
 from .llm.llm_base import ollama_host
 
 DOMAIN = "engines"

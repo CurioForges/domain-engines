@@ -10,7 +10,7 @@ from typing import Optional
 import numpy as np
 import soundfile as sf
 import torch
-from ... import logger
+from atelier_core.core import logger
 
 from ..base import BaseModel
 

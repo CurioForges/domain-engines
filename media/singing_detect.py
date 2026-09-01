@@ -22,7 +22,7 @@ from typing import Optional, Union
 
 import numpy as np
 
-from ... import logger
+from atelier_core.core import logger
 from ..base import BaseModel, models_dir
 
 # 目标类的 AudioSet mid(machine id)。**BEATs 微调头的输出顺序按 checkpoint['label_dict']**(官方文档:
