@@ -15,6 +15,29 @@ from atelier_core.core import logger
 from ..base import BaseModel
 
 
+def _ensure_unidic_dict() -> None:
+    """日语 G2P(fugashi)依赖的 full unidic 词典缺失时自动补下。
+
+    melotts 硬依赖 ``unidic==1.1.0``(会 shadow 掉自带词典的 unidic-lite),而 unidic pip
+    包只带代码不带词典,须 ``python -m unidic download``(约 526MB)——否则 fugashi.Tagger()
+    找不到 mecabrc 直接崩(MeCab 初始化失败)。已就绪秒跳过;一次性落 venv,后续调用/其他
+    推理子进程复用。与 infer_v2_5 的 ``ensure_models_available()`` 同类"缺则自动补下"。"""
+    try:
+        import unidic  # noqa: PLC0415
+    except ImportError:
+        return  # 只装了 unidic-lite(自带词典)→ fugashi 直接可用,无需补
+    import os  # noqa: PLC0415
+    if os.path.exists(os.path.join(unidic.DICDIR, "mecabrc")):
+        return  # 词典已就绪
+    import subprocess  # noqa: PLC0415
+    import sys  # noqa: PLC0415
+    logger.info("unidic 词典缺失,自动补下(约 526MB,一次性;日语 G2P 依赖)…",
+                layer="ENGINES", component="IndexTTS")
+    subprocess.run([sys.executable, "-m", "unidic", "download"], check=True)
+    logger.info("unidic 词典补下完成 → %s", unidic.DICDIR,
+                layer="ENGINES", component="IndexTTS")
+
+
 class IndexTTSEngine(BaseModel):
     """IndexTTS 2.5 声纹克隆引擎 - 多语种语音合成（Bilibili）。
 
@@ -199,6 +222,10 @@ class IndexTTSEngine(BaseModel):
         hf_cache = get_models_dir() / "hf_cache"
         hf_cache.mkdir(parents=True, exist_ok=True)
         os.environ["HF_HUB_CACHE"] = str(hf_cache)
+
+        # 日语 G2P 词典(fugashi/unidic)缺失则自动补下——须在 IndexTTS2 构造前
+        # (其 __init__ 建 JapaneseG2PProcessor → fugashi.Tagger(),缺词典即崩)。
+        _ensure_unidic_dict()
 
         # 首次加载:w2v-bert-2.0 / campplus / bigvgan 若缺,infer_v2_5 经
         # ensure_models_available() 自动补下到 model_dir/hf_cache（ModelScope 源）。
