@@ -45,10 +45,9 @@ class EngineSettings(Record):
     term_cloud_model: str = Setting("", label="术语云端模型名")
     term_cloud_api_key: str = Setting("", label="术语云端 API Key", secret=True, help="⚠ 密钥例外入库")
     term_cloud_temperature: float = Setting(0.0, label="术语翻译温度", help="求确定性,默认 0")
-    # 封面模式:开=封面引擎生成本地化封面(OCR 读文案→结合简介/口播翻译→FireRed 换字+逐比例重构);
-    # 关=原封面直接按各比例居中裁切直通(不改文案、不上引擎,快且保真)。
-    cover_localize: bool = Setting(True, widget="toggle", label="封面本地化引擎",
-                                   help="开=引擎生成本地化封面;关=原封面直接裁切各比例直通(不改文案)")
+    # 注:封面是否产出由**每任务开关**(封面产出 cover_generate,新建任务表单)控制;
+    # 产出即本地化(有真源封面→引擎换字重构,截帧兜底→裁切直通),不再有全局"封面本地化"设置
+    # (原 cover_localize 与每任务封面产出语义冲突,已移除)。
 
 
 TABLES = {
