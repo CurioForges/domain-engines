@@ -160,6 +160,7 @@ class YouTubeVideoMetadata:
     categories: list[str] = field(default_factory=list)
     tags: list[str] = field(default_factory=list)
     language: str | None = None  # 原视频语言代码(如 "en"),来自 yt-dlp 元数据
+    series: str | None = None    # 所属系列/节目名(yt-dlp series);发布合集子级 subcollection,空=无
     raw: dict[str, Any] = field(default_factory=dict)
 
     @property
@@ -184,6 +185,7 @@ class YouTubeVideoMetadata:
             categories=list(info.get("categories") or []),
             tags=list(info.get("tags") or []),
             language=info.get("language") or None,
+            series=info.get("series") or None,
             raw=dict(info),
         )
 
