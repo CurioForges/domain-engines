@@ -23,7 +23,7 @@ from typing import Optional, Union
 import numpy as np
 
 from atelier_core.core import logger
-from ..base import BaseModel, models_dir
+from ..base import BaseModel, fetch_hf, models_dir
 
 # 目标类的 AudioSet mid(machine id)。**BEATs 微调头的输出顺序按 checkpoint['label_dict']**(官方文档:
 # label_dict[输出idx]=mid),**不是**标准 csv 的 0/27/137 序——故运行时从 label_dict 反查真实输出位置。
@@ -61,8 +61,7 @@ class SingingDetectEngine(BaseModel[dict]):
                               #   引擎对任何超长输入免疫(护 per-segment 漏网巨段 + 乐床合并长窗)。
     _SUBDIR = "beats"
     _WEIGHT = "BEATs_iter3_plus_AS2M_finetuned_on_AS2M_cpt2.pt"
-    _WEIGHT_URL = ("https://huggingface.co/WeiChihChen/BEATs_iter3_plus_AS2M_finetuned_on_AS2M_cpt2"
-                   "/resolve/main/BEATs_iter3_plus_AS2M_finetuned_on_AS2M_cpt2.pt")
+    _REPO = "WeiChihChen/BEATs_iter3_plus_AS2M_finetuned_on_AS2M_cpt2"   # HF 公开仓,自动下载
 
     def __init__(self, device_id: Optional[int] = None) -> None:
         super().__init__()
@@ -76,11 +75,7 @@ class SingingDetectEngine(BaseModel[dict]):
 
         wpath = models_dir() / self._SUBDIR / self._WEIGHT
         if not wpath.exists():
-            raise FileNotFoundError(
-                f"BEATs 权重缺失: {wpath}\n"
-                f"下载(~350MB,HuggingFace):\n"
-                f"  mkdir -p {wpath.parent}\n"
-                f"  curl -L '{self._WEIGHT_URL}' -o '{wpath}'")
+            fetch_hf(self._REPO, self._WEIGHT, wpath.parent, desc="BEATs 唱歌检测(~350MB)")   # 引擎自管下载
 
         dev = str(device_id if device_id is not None else self.device)
         # 微调权重的 cfg.finetuned_model=True → BEATs 内建 527 类 predictor,forward 直出 sigmoid 概率。

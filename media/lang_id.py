@@ -39,18 +39,17 @@ class LangIdEngine(BaseModel):
     def _load_impl(self, device_id: Optional[str] = None) -> None:
         import os
 
-        # .nemo 自包含;restore_from 本地不该触网,强制离线兜底(权重已在本地)。
-        os.environ.setdefault("HF_HUB_OFFLINE", "1")
         from nemo.collections.asr.models import EncDecSpeakerLabelModel
 
         nemo_path = models_dir() / self._NEMO_SUBDIR / self._NEMO_FILE
         if not nemo_path.exists():
-            raise FileNotFoundError(
-                f"AmberNet LID 权重缺失: {nemo_path}\n"
-                f"HF 仓库 gated,经 NeMo from_pretrained(走 NGC)下载后另存:\n"
-                f"  from nemo.collections.asr.models import EncDecSpeakerLabelModel\n"
-                f"  m = EncDecSpeakerLabelModel.from_pretrained('langid_ambernet')\n"
-                f"  m.save_to('{nemo_path}')")
+            # 引擎自管下载:HF 仓 gated,改经 NeMo from_pretrained 走 NGC(公开)拉取后另存为规范 .nemo。
+            logger.info("AmberNet LID 权重缺失,经 NeMo from_pretrained(NGC)自动下载…",
+                        layer="ENGINES", component="LangId")
+            nemo_path.parent.mkdir(parents=True, exist_ok=True)
+            EncDecSpeakerLabelModel.from_pretrained("langid_ambernet").save_to(str(nemo_path))
+        # .nemo 自包含;restore_from 本地不该触网,强制离线兜底(权重已在本地)。
+        os.environ.setdefault("HF_HUB_OFFLINE", "1")
 
         local_device = str(device_id if device_id is not None else self.device)
         self.model = EncDecSpeakerLabelModel.restore_from(

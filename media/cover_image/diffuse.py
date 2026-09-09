@@ -19,7 +19,7 @@ import time
 from pathlib import Path
 from typing import Any, Optional
 
-from ...base import BaseModel
+from ...base import BaseModel, fetch_hf
 from atelier_core.core import logger
 from ._common import (BASE_REPO, CFG_REPO, GGUF_FILE, GGUF_REPO, LIGHT_FILE,
                       LORA_ZOO, firered_dir)
@@ -49,9 +49,7 @@ class FireRedDiffuseEngine(BaseModel):
         gguf, light = d / GGUF_FILE, d / LIGHT_FILE
         for f, repo in ((gguf, GGUF_REPO), (light, LORA_ZOO)):
             if not f.exists():
-                raise FileNotFoundError(
-                    f"FireRed 权重缺失: {f}\n请经镜像下载:\n  mkdir -p {d}\n"
-                    f"  wget -c -O {f} https://hf-mirror.com/{repo}/resolve/main/{f.name}")
+                fetch_hf(repo, f.name, d, desc="FireRed 封面权重")   # 引擎自管下载
 
         base = snapshot_download(BASE_REPO)
         cfg_dir = os.path.dirname(hf_hub_download(CFG_REPO, "transformer/config.json"))

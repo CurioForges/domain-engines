@@ -140,6 +140,33 @@ def models_dir() -> Path:
     return Path(os.environ.get("GCP_MODELS_DIR", "").strip() or "checkpoints")
 
 
+def fetch_gdrive(file_id: str, dest: Path, *, desc: str = "") -> None:
+    """引擎自管权重下载 —— 从 Google Drive 拉大文件到 dest(gdown 处理大文件确认页;
+    原子:先写 .part 再 rename,避免半截文件被当成已就绪)。缺权重的引擎自己调。"""
+    import gdown
+    dest = Path(dest)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_suffix(dest.suffix + ".part")
+    logger.info("自动下载权重(GDrive)%s → %s", desc or file_id, dest,
+                layer="ENGINES", component="ModelFetch")
+    gdown.download(id=file_id, output=str(tmp), quiet=False)
+    if not tmp.exists() or tmp.stat().st_size == 0:
+        tmp.unlink(missing_ok=True)
+        raise RuntimeError(f"GDrive 权重下载失败: {desc or file_id}")
+    tmp.rename(dest)
+    logger.info("权重下载完成 → %s", dest, layer="ENGINES", component="ModelFetch")
+
+
+def fetch_hf(repo_id: str, filename: str, dest_dir: Path, *, desc: str = "") -> Path:
+    """引擎自管权重下载 —— 从 HuggingFace 拉单文件到 dest_dir,返回落地路径。
+    gated 仓(如 pyannote/FLUX)需环境有 HUGGINGFACE_TOKEN 且已在 HF 接受许可。"""
+    from huggingface_hub import hf_hub_download
+    Path(dest_dir).mkdir(parents=True, exist_ok=True)
+    logger.info("自动下载权重(HF)%s %s/%s", desc, repo_id, filename,
+                layer="ENGINES", component="ModelFetch")
+    return Path(hf_hub_download(repo_id=repo_id, filename=filename, local_dir=str(dest_dir)))
+
+
 class DeviceType(Enum):
     CPU = "cpu"
     CUDA = "cuda"

@@ -18,7 +18,7 @@ from typing import Optional, Union
 import numpy as np
 
 from atelier_core.core import logger
-from ..base import BaseModel, models_dir
+from ..base import BaseModel, fetch_gdrive, models_dir
 
 _INPUT_SR = 16000
 _FRAME_RATE = 49.95        # XLS-R 输出帧率(16000/320,论文标定)
@@ -52,7 +52,7 @@ def _build_classifier(torch, d_model: int, n_transformer_layers: int):
 
 def _prepare_wav2vec(torch, Wav2Vec2Model, model_name: str, keep_layers: int, cache_dir: str):
     """载 XLS-R,只留前 keep_layers 层(其余换 Identity),末层 norm 也换 Identity。SHAS 原法。"""
-    m = Wav2Vec2Model.from_pretrained(model_name, cache_dir=cache_dir, local_files_only=True)
+    m = Wav2Vec2Model.from_pretrained(model_name, cache_dir=cache_dir)   # 缺则自动下(公开 XLS-R)
     m.encoder.layers = torch.nn.ModuleList(
         [ly for i, ly in enumerate(m.encoder.layers) if i < keep_layers])
     m.encoder.layer_norm = torch.nn.Identity()
@@ -122,6 +122,7 @@ class SpeechSegmentEngine(BaseModel[list]):
     VRAM_GB = 3.0
 
     _CKPT = ("shas", "multilingual.pt")   # SHAS 多语言分类头 ckpt
+    _CKPT_GDRIVE_ID = "1GzwhzbHBFtwDmQPKoDOdAfESvWBrv_wB"   # mt-upc/SHAS 官方 multilingual 分类器(GDrive)
     _HF_CACHE_SUB = "hf_cache"            # XLS-R 骨干缓存(checkpoints/hf_cache)
 
     _MAX_DUR = 30.0            # 段长硬顶
@@ -142,7 +143,7 @@ class SpeechSegmentEngine(BaseModel[list]):
 
         ckpt_path = models_dir().joinpath(*self._CKPT)
         if not ckpt_path.exists():
-            raise FileNotFoundError(f"SHAS 分类头 ckpt 缺失: {ckpt_path}")
+            fetch_gdrive(self._CKPT_GDRIVE_ID, ckpt_path, desc="SHAS 多语言分类头")   # 引擎自管下载
         dev = str(device_id if device_id is not None else self.device)
         ckpt = torch.load(str(ckpt_path), map_location=dev, weights_only=False)
         args = ckpt["args"]
@@ -155,8 +156,7 @@ class SpeechSegmentEngine(BaseModel[list]):
         self.sfc = _build_classifier(torch, _HIDDEN, n_tl).to(dev)
         self.sfc.load_state_dict(ckpt["state_dict"])
         self.sfc.eval()
-        self.feat = Wav2Vec2FeatureExtractor.from_pretrained(
-            model_name, cache_dir=cache, local_files_only=True)
+        self.feat = Wav2Vec2FeatureExtractor.from_pretrained(model_name, cache_dir=cache)
         self._model_source = str(ckpt_path)
         logger.info("SHAS 载入:骨干=%s(留 %d 层)分类头 %d 层", model_name, keep, n_tl,
                     layer="ENGINES", component="SpeechSegment")
