@@ -249,6 +249,8 @@ class IndexTTSEngine(BaseModel):
         emotion_audio: Path | None = None,
         emo_alpha: float = 1.0,
         lang: str = "zh",
+        duration_factor: float = 1.0,
+        seed: int | None = None,
         **_kwargs,
     ) -> dict:
         if not isinstance(text, str) or not text.strip():
@@ -275,6 +277,18 @@ class IndexTTSEngine(BaseModel):
                 except Exception:
                     pass
 
+        # 语速控制:duration_factor 缩放 s2mel 目标 mel 长度(<1 加速/变短、>1 变慢/变长),
+        # **合成时施加,非事后变速** → 音质优于 ffmpeg atempo。有效区间 0.5–2.0,越界夹住并告警。
+        df = float(duration_factor)
+        if not 0.5 <= df <= 2.0:
+            logger.warning("IndexTTS duration_factor=%.3f 越界 → 夹到 [0.5,2.0]", df, layer="ENGINES")
+            df = min(2.0, max(0.5, df))
+        # seed:给定则设随机种(语速修正的跑飞段重掷、结果复现用);None=引擎自然随机(默认行为不变)。
+        if seed is not None:
+            torch.manual_seed(int(seed))
+            if torch.cuda.is_available():
+                torch.cuda.manual_seed_all(int(seed))
+
         self._infer_progress_hint = "GPT 推理"
         # 跑飞护栏:实际时长远超按文本量估的期望 → 判 IndexTTS 循环/退化,重试(采样随机);仍跑飞用最短一次。
         cap = max(self._TTS_RUNAWAY_MIN, self._expected_dur(text) * self._TTS_RUNAWAY_MULT)
@@ -289,7 +303,7 @@ class IndexTTSEngine(BaseModel):
                     lang=lang,
                     emo_audio_prompt=emo_path,
                     emo_alpha=emo_alpha if emo_path else 0.8,
-                    duration_factor=1
+                    duration_factor=df,
                 )
             self._trim_tail_silence(tmp)   # 先裁异常尾静音 → dur 反映**有效语音**长度,跑飞护栏不再被尾静音骗
             dur = len(sf.read(str(tmp))[0]) / sf.info(str(tmp)).samplerate
