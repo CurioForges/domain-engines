@@ -22,7 +22,7 @@ import time
 from pathlib import Path
 from typing import Any, Optional
 
-from ..base import BaseModel
+from ..base import BaseModel, load_hf_resilient
 from atelier_core.core import logger
 
 
@@ -92,8 +92,9 @@ class TextEraseEngine(BaseModel):
         # 引擎自管下载:缺则自动拉(落 hf_cache)。**基座 gated**——需环境有 HUGGINGFACE_TOKEN
         # 且已在 HF 接受 FLUX.1-Kontext-dev 许可,否则下载会 401/403。
         try:
-            base = snapshot_download(self._BASE_REPO)
-            ckpt = hf_hub_download(self._INT4_REPO, self._INT4_FILE)
+            base = load_hf_resilient(lambda: snapshot_download(self._BASE_REPO), desc="FLUX 基座")
+            ckpt = load_hf_resilient(
+                lambda: hf_hub_download(self._INT4_REPO, self._INT4_FILE), desc="Kontext int4")
         except Exception as exc:  # noqa: BLE001
             raise FileNotFoundError(
                 f"Kontext 抹字权重下载失败:{self._BASE_REPO}(gated,需 HF token + 接受许可)+ "
