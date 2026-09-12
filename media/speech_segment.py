@@ -18,7 +18,7 @@ from typing import Optional, Union
 import numpy as np
 
 from atelier_core.core import logger
-from ..base import BaseModel, fetch_gdrive, models_dir
+from ..base import BaseModel, fetch_gdrive, load_hf_resilient, models_dir
 
 _INPUT_SR = 16000
 _FRAME_RATE = 49.95        # XLS-R 输出帧率(16000/320,论文标定)
@@ -52,7 +52,8 @@ def _build_classifier(torch, d_model: int, n_transformer_layers: int):
 
 def _prepare_wav2vec(torch, Wav2Vec2Model, model_name: str, keep_layers: int, cache_dir: str):
     """载 XLS-R,只留前 keep_layers 层(其余换 Identity),末层 norm 也换 Identity。SHAS 原法。"""
-    m = Wav2Vec2Model.from_pretrained(model_name, cache_dir=cache_dir)   # 缺则自动下(公开 XLS-R)
+    m = load_hf_resilient(   # 本地有则网络波动不崩载入;缺则联网下(公开 XLS-R)
+        lambda: Wav2Vec2Model.from_pretrained(model_name, cache_dir=cache_dir), desc="XLS-R 骨干")
     m.encoder.layers = torch.nn.ModuleList(
         [ly for i, ly in enumerate(m.encoder.layers) if i < keep_layers])
     m.encoder.layer_norm = torch.nn.Identity()
@@ -156,7 +157,9 @@ class SpeechSegmentEngine(BaseModel[list]):
         self.sfc = _build_classifier(torch, _HIDDEN, n_tl).to(dev)
         self.sfc.load_state_dict(ckpt["state_dict"])
         self.sfc.eval()
-        self.feat = Wav2Vec2FeatureExtractor.from_pretrained(model_name, cache_dir=cache)
+        self.feat = load_hf_resilient(
+            lambda: Wav2Vec2FeatureExtractor.from_pretrained(model_name, cache_dir=cache),
+            desc="XLS-R 特征提取器")
         self._model_source = str(ckpt_path)
         logger.info("SHAS 载入:骨干=%s(留 %d 层)分类头 %d 层", model_name, keep, n_tl,
                     layer="ENGINES", component="SpeechSegment")

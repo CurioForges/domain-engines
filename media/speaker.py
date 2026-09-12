@@ -11,7 +11,7 @@ from typing import Optional, Union
 import torch
 
 from atelier_core.core import logger
-from ..base import BaseModel, models_dir
+from ..base import BaseModel, load_hf_resilient, models_dir
 
 
 class SpeakerEngine(BaseModel):
@@ -88,10 +88,10 @@ class SpeakerEngine(BaseModel):
                 "接受协议：https://huggingface.co/pyannote/speaker-diarization-3.1"
             )
 
-        self.model = Pipeline.from_pretrained(
-            "pyannote/speaker-diarization-3.1",
-            use_auth_token=local_token
-        )
+        self.model = load_hf_resilient(
+            lambda: Pipeline.from_pretrained(
+                "pyannote/speaker-diarization-3.1", use_auth_token=local_token),
+            desc="pyannote 说话人分离")
 
         if local_device != "cpu":
             self.model.to(torch.device(local_device))

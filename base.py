@@ -167,6 +167,29 @@ def fetch_hf(repo_id: str, filename: str, dest_dir: Path, *, desc: str = "") -> 
     return Path(hf_hub_download(repo_id=repo_id, filename=filename, local_dir=str(dest_dir)))
 
 
+def load_hf_resilient(load_fn: "Callable[[], Any]", *, desc: str = "") -> Any:
+    """载 HF 权重,网络波动兜底:正常路径先检查+下载(缺则下);若失败(网络抖动/校验超时),
+    **强制离线再载一次**——权重已在本地就不该因网络崩。真缺权重时离线载仍会抛(清晰报错)。
+
+    ``from_pretrained``/``snapshot_download`` 即便缓存齐也会联网校验 revision,网络一抖就
+    让载入失败(权重明明在本地)。此兜底对 pyannote(不吃 local_files_only)与 transformers
+    都适用。重引擎在子进程内载,临时置 ``HF_HUB_OFFLINE`` 进程隔离、无副作用。"""
+    try:
+        return load_fn()                                  # 正常:检查/下载(缺则下)
+    except Exception as exc:                              # noqa: BLE001 — 网络失败 → 退本地缓存
+        prev = os.environ.get("HF_HUB_OFFLINE")
+        os.environ["HF_HUB_OFFLINE"] = "1"
+        logger.warning("HF 联网载失败,退本地缓存载 %s: %s", desc or "", exc,
+                       layer="ENGINES", component="ModelFetch")
+        try:
+            return load_fn()                              # 强制离线:本地有则成,真缺则抛
+        finally:
+            if prev is None:
+                os.environ.pop("HF_HUB_OFFLINE", None)
+            else:
+                os.environ["HF_HUB_OFFLINE"] = prev
+
+
 class DeviceType(Enum):
     CPU = "cpu"
     CUDA = "cuda"

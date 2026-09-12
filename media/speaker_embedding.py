@@ -10,7 +10,7 @@ from typing import Optional
 import numpy as np
 import torch
 
-from ..base import BaseModel
+from ..base import BaseModel, load_hf_resilient
 
 
 class SpeakerEmbeddingEngine(BaseModel):
@@ -51,11 +51,13 @@ class SpeakerEmbeddingEngine(BaseModel):
                 "在 .env 的 HUGGINGFACE_TOKEN 中配置（组装点 config.load 会载入）。"
             )
 
-        self.model = PretrainedSpeakerEmbedding(
-            self._MODEL_ID,
-            device=torch.device(local_device if local_device else "cpu"),
-            use_auth_token=local_token,
-        )
+        self.model = load_hf_resilient(
+            lambda: PretrainedSpeakerEmbedding(
+                self._MODEL_ID,
+                device=torch.device(local_device if local_device else "cpu"),
+                use_auth_token=local_token,
+            ),
+            desc="pyannote 声纹嵌入")
 
     def _infer_impl(self, audio, sample_rate: int):
         """返回音频的 L2 归一化嵌入向量。
