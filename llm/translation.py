@@ -1,4 +1,5 @@
 """(自 src/engines/translation_engine.py 移植,业务逻辑零改动,仅换 logger/base import。)"""
+from typing import Any
 from .llm_base import LLMBaseEngine
 from atelier_core.core import logger
 import regex
@@ -100,7 +101,9 @@ class TranslationEngine(LLMBaseEngine):
               f"redundant subjects/pronouns that sound unnatural in {target_language} — as long as the full "
               "meaning is preserved.",
             "• No markdown, emojis, or labels.",
-            "• If a <terms> block is present: use those translations exactly, verbatim.",
+            "• A <terms> line is `term :: translation` or `term :: translation :: note`. Use the "
+              "translation EXACTLY/verbatim; the note (if any) is CONTEXT to understand what the term is "
+              "(e.g. a company/place) so you phrase the sentence naturally — NEVER output the note itself.",
 
             f"\n## Translate the MEANING into native {target_language} logic — not the source's structure",
             f"Re-express each idea the way a native {target_language} speaker would naturally say it, then say THAT.",
@@ -294,13 +297,15 @@ class TranslationEngine(LLMBaseEngine):
         return max(self._MIN_CHARS, round(src_dur * self._CJK_CPS * self._FIT_STRETCH))
 
     def _build_user_message(self, text: str, speaker: str = "", max_chars: int | None = None,
-                            terms: dict[str, str] | None = None) -> str:
+                            terms: "dict[str, Any] | None" = None) -> str:
         """构造包含当前句相关术语的 user 消息体，可选说话人标注 + 字数预算。
 
         说话人标注以 <speaker>、字数预算以 <max_chars> 标签置于 <source> 之外，
         仅作上下文/约束，模型不应将其当作待译正文。
         ``terms`` 非 None:调用方已给出**本句**术语(如 S04 逐句活取库匹配),直接用、不再过滤
         内建 glossary;None 时回退过滤构造时的 glossary(向后兼容其他调用方)。
+        术语值可为 ``译名``(str)或 ``(译名, 解释)``(tuple):有解释则拼成 ``term :: 译名 :: 解释``
+        (解释仅供模型理解专名的上下文,系统提示已规定不得输出)。
         """
         if terms is not None:
             relevant = terms
@@ -310,7 +315,10 @@ class TranslationEngine(LLMBaseEngine):
         spk_block = f"<speaker>{speaker}</speaker>\n" if speaker else ""
         cap_block = f"<max_chars>{max_chars}</max_chars>\n" if max_chars else ""
         if relevant:
-            terms_lines = "\n".join(f"{k} :: {v}" for k, v in relevant.items())
+            def _line(k: Any, v: Any) -> str:
+                tr, gl = v if isinstance(v, (tuple, list)) else (v, "")
+                return f"{k} :: {tr} :: {gl}" if gl else f"{k} :: {tr}"
+            terms_lines = "\n".join(_line(k, v) for k, v in relevant.items())
             return f"<terms>\n{terms_lines}\n</terms>\n{spk_block}{cap_block}<source>\n{text}\n</source>"
         return f"{spk_block}{cap_block}<source>\n{text}\n</source>"
 
@@ -331,7 +339,7 @@ class TranslationEngine(LLMBaseEngine):
         text: str,
         speaker: str = "",
         src_dur: float | None = None,
-        terms: dict[str, str] | None = None,
+        terms: "dict[str, Any] | None" = None,   # 值可为 译名 或 (译名, 解释)
     ) -> str:
         """执行翻译推理，自动注入带说话人标注的历史上下文。
 

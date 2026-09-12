@@ -62,7 +62,7 @@ class CloudTermTranslator:
 
     def translate_terms(self, items: list[dict], target_language: str = "简体中文",
                         domain_desc: str = "") -> dict[str, dict]:
-        """``items=[{term, context}]`` → ``{term: {translation, is_term, confidence}}``。
+        """``items=[{term, context}]`` → ``{term: {translation, is_term, confidence, gloss}}``。
         未启用/空/失败均返回 {}(B 是增强,降级不拖垮 S04);分批 + 限流短路。"""
         if not self.enabled or not items:
             return {}
@@ -96,8 +96,12 @@ class CloudTermTranslator:
             f"- translation: its correct {target_language} localized name (use context; disambiguate "
             "homographs; follow the domain's established conventions).\n"
             "- confidence: 0..1, your certainty of the translation.\n"
+            f"- gloss: a SHORT {target_language} note (≤12 words) of what the term IS "
+            "(e.g. a spaceship manufacturer / a place / a person), so a translator understands it; "
+            'empty string for ordinary words (is_term=false).\n'
             'Return ONLY a JSON array [{"term": <original>, "is_term": true|false, '
-            '"translation": <target>, "confidence": <0..1>}]. No commentary, no markdown.'
+            '"translation": <target>, "confidence": <0..1>, "gloss": <short note or "">}]. '
+            "No commentary, no markdown."
         )
         if domain_desc:
             sys += f"\nDomain: {domain_desc}"
@@ -123,5 +127,6 @@ class CloudTermTranslator:
                 except (TypeError, ValueError):
                     conf = 0.0
                 result[t] = {"translation": tr, "confidence": conf,
-                             "is_term": bool(e.get("is_term", False))}
+                             "is_term": bool(e.get("is_term", False)),
+                             "gloss": str(e.get("gloss", "") or "").strip()}
         return result
