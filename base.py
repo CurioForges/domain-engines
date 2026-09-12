@@ -721,6 +721,11 @@ class BaseModel(Generic[_R], abc.ABC):
         """批量并发:每卡一**独立子进程**(spawn),抢占式取 item、跑 ``work(engine, item)``,
         按 ``items`` 原序返回 ``[work 返回值]``。单次推理仍走 ``with cls() as e: e.infer(...)``。
 
+        **调用方式(重要):直接 ``cls.map_concurrent(...)`` 类方法调用,切勿套在 ``with cls()`` 里。**
+        本方法**自己在每卡子进程内载模型**;若外面再包 ``with cls() as e:``(``__enter__`` 会在
+        主进程/RPC 子进程另载一份),不是省一次载入,而是**白多载一次**。需要跑两批(如 S05 合成 +
+        语速修正)就**连调两次** ``cls.map_concurrent(...)``,各自起子进程、各自载,主进程零常驻模型。
+
         **纯进程级**:各卡进程有独立 CUDA 上下文 + Triton/Python 全局态 → 从根上免疫
         "跨线程 current-device / Triton 并发编译 / forward-hook 串台"这类线程竞态,任何引擎
         都能真多卡并行(不再有 ``_CONCURRENT_SAFE`` 之说)。``work=None`` 走默认(见 _mp_default_work)。
