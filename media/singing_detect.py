@@ -23,7 +23,7 @@ from typing import Optional, Union
 import numpy as np
 
 from atelier_core.core import logger
-from ..base import BaseModel, fetch_hf, models_dir
+from ..base import BaseModel, fetch_hf, load_local_first, models_dir
 
 # 目标类的 AudioSet mid(machine id)。**BEATs 微调头的输出顺序按 checkpoint['label_dict']**(官方文档:
 # label_dict[输出idx]=mid),**不是**标准 csv 的 0/27/137 序——故运行时从 label_dict 反查真实输出位置。
@@ -74,17 +74,18 @@ class SingingDetectEngine(BaseModel[dict]):
         from speechbrain.lobes.models.beats import BEATs
 
         wpath = models_dir() / self._SUBDIR / self._WEIGHT
-        if not wpath.exists():
-            fetch_hf(self._REPO, self._WEIGHT, wpath.parent, desc="BEATs 唱歌检测(~350MB)")   # 引擎自管下载
-
         dev = str(device_id if device_id is not None else self.device)
         # 微调权重的 cfg.finetuned_model=True → BEATs 内建 527 类 predictor,forward 直出 sigmoid 概率。
-        model = BEATs(ckp_path=str(wpath), freeze=True)
+        # 本地优先:缺/坏则 BEATs/torch.load 抛 → 兜底 fetch_hf 下载后重载。
+        model, ck = load_local_first(
+            lambda: (BEATs(ckp_path=str(wpath), freeze=True),
+                     torch.load(str(wpath), map_location="cpu", weights_only=False)),
+            fetch=lambda: fetch_hf(self._REPO, self._WEIGHT, wpath.parent, desc="BEATs 唱歌检测(~350MB)"),
+            desc="BEATs 唱歌检测")
         model.to(dev).eval()
         self.model = model
         self._model_source = str(wpath)
         # **按官方 label_dict 建目标类的输出位置索引**(label_dict[idx]=mid → 反查 mid→idx),不用标准 csv 序。
-        ck = torch.load(str(wpath), map_location="cpu", weights_only=False)
         mid2idx = {mid: idx for idx, mid in ck["label_dict"].items()}
         self._idx = {name: mid2idx[mid] for name, mid in _TARGET_MIDS.items() if mid in mid2idx}
         missing = [n for n in _TARGET_MIDS if n not in self._idx]

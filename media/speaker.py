@@ -11,7 +11,7 @@ from typing import Optional, Union
 import torch
 
 from atelier_core.core import logger
-from ..base import BaseModel, load_hf_resilient, models_dir
+from ..base import BaseModel, load_local_first, models_dir
 
 
 class SpeakerEngine(BaseModel):
@@ -79,19 +79,25 @@ class SpeakerEngine(BaseModel):
 
         local_device = device_id if device_id is not None else self.device
 
-        local_token = os.environ.get("HUGGINGFACE_TOKEN", "").strip()
-        if not local_token:
-            raise ValueError(
-                "HuggingFace token not found.\n"
-                "在 .env 的 HUGGINGFACE_TOKEN 中配置（组装点 config.load 会载入）。\n"
-                "获取 token：https://huggingface.co/settings/tokens\n"
-                "接受协议：https://huggingface.co/pyannote/speaker-diarization-3.1"
-            )
+        def _load():
+            # pyannote 遇仓不可达/gated 未授权会 print 后 **return None** 而非抛——须显式判,否则被当成功
+            p = Pipeline.from_pretrained(
+                "pyannote/speaker-diarization-3.1",
+                use_auth_token=os.environ.get("HUGGINGFACE_TOKEN", "").strip() or None)
+            if p is None:
+                raise RuntimeError("pyannote Pipeline.from_pretrained 返回 None: speaker-diarization-3.1")
+            return p
 
-        self.model = load_hf_resilient(
-            lambda: Pipeline.from_pretrained(
-                "pyannote/speaker-diarization-3.1", use_auth_token=local_token),
-            desc="pyannote 说话人分离")
+        def _require_token() -> None:
+            # token 只是**兜底下载**的前置条件(gated 仓);本地已缓存时离线直载不需要
+            if not os.environ.get("HUGGINGFACE_TOKEN", "").strip():
+                raise ValueError(
+                    "本地无 speaker-diarization-3.1 缓存,兜底下载需 HuggingFace token。\n"
+                    "在 .env 的 HUGGINGFACE_TOKEN 中配置（组装点 config.load 会载入）。\n"
+                    "获取 token：https://huggingface.co/settings/tokens\n"
+                    "接受协议：https://huggingface.co/pyannote/speaker-diarization-3.1")
+
+        self.model = load_local_first(_load, fetch=_require_token, desc="pyannote 说话人分离")
 
         if local_device != "cpu":
             self.model.to(torch.device(local_device))

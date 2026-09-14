@@ -18,7 +18,7 @@ from typing import Optional, Union
 import numpy as np
 
 from atelier_core.core import logger
-from ..base import BaseModel, fetch_gdrive, load_hf_resilient, models_dir
+from ..base import BaseModel, fetch_gdrive, load_local_first, models_dir
 
 _INPUT_SR = 16000
 _FRAME_RATE = 49.95        # XLS-R 输出帧率(16000/320,论文标定)
@@ -52,7 +52,7 @@ def _build_classifier(torch, d_model: int, n_transformer_layers: int):
 
 def _prepare_wav2vec(torch, Wav2Vec2Model, model_name: str, keep_layers: int, cache_dir: str):
     """载 XLS-R,只留前 keep_layers 层(其余换 Identity),末层 norm 也换 Identity。SHAS 原法。"""
-    m = load_hf_resilient(   # 本地有则网络波动不崩载入;缺则联网下(公开 XLS-R)
+    m = load_local_first(   # 本地优先:缓存齐则离线直载;缺/残才联网补(公开 XLS-R)
         lambda: Wav2Vec2Model.from_pretrained(model_name, cache_dir=cache_dir), desc="XLS-R 骨干")
     m.encoder.layers = torch.nn.ModuleList(
         [ly for i, ly in enumerate(m.encoder.layers) if i < keep_layers])
@@ -143,10 +143,11 @@ class SpeechSegmentEngine(BaseModel[list]):
         from transformers import Wav2Vec2FeatureExtractor, Wav2Vec2Model
 
         ckpt_path = models_dir().joinpath(*self._CKPT)
-        if not ckpt_path.exists():
-            fetch_gdrive(self._CKPT_GDRIVE_ID, ckpt_path, desc="SHAS 多语言分类头")   # 引擎自管下载
         dev = str(device_id if device_id is not None else self.device)
-        ckpt = torch.load(str(ckpt_path), map_location=dev, weights_only=False)
+        ckpt = load_local_first(   # 本地优先:缺/坏则 torch.load 抛 → 兜底 GDrive 下载后重载
+            lambda: torch.load(str(ckpt_path), map_location=dev, weights_only=False),
+            fetch=lambda: fetch_gdrive(self._CKPT_GDRIVE_ID, ckpt_path, desc="SHAS 多语言分类头"),
+            desc="SHAS 多语言分类头")
         args = ckpt["args"]
         model_name = getattr(args, "model_name", "facebook/wav2vec2-xls-r-300m")
         keep = int(getattr(args, "wav2vec_keep_layers"))
@@ -157,7 +158,7 @@ class SpeechSegmentEngine(BaseModel[list]):
         self.sfc = _build_classifier(torch, _HIDDEN, n_tl).to(dev)
         self.sfc.load_state_dict(ckpt["state_dict"])
         self.sfc.eval()
-        self.feat = load_hf_resilient(
+        self.feat = load_local_first(   # 本地优先:缓存齐则离线直载;缺/残才联网补
             lambda: Wav2Vec2FeatureExtractor.from_pretrained(model_name, cache_dir=cache),
             desc="XLS-R 特征提取器")
         self._model_source = str(ckpt_path)

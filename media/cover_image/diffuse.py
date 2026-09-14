@@ -19,7 +19,7 @@ import time
 from pathlib import Path
 from typing import Any, Optional
 
-from ...base import BaseModel, fetch_hf
+from ...base import BaseModel, fetch_hf, load_local_first
 from atelier_core.core import logger
 from ._common import (BASE_REPO, CFG_REPO, GGUF_FILE, GGUF_REPO, LIGHT_FILE,
                       LORA_ZOO, firered_dir)
@@ -47,23 +47,31 @@ class FireRedDiffuseEngine(BaseModel):
 
         d = firered_dir()
         gguf, light = d / GGUF_FILE, d / LIGHT_FILE
-        for f, repo in ((gguf, GGUF_REPO), (light, LORA_ZOO)):
-            if not f.exists():
-                fetch_hf(repo, f.name, d, desc="FireRed 封面权重")   # 引擎自管下载
-
-        base = snapshot_download(BASE_REPO)
-        cfg_dir = os.path.dirname(hf_hub_download(CFG_REPO, "transformer/config.json"))
         dev = str(device_id if device_id is not None else self.device)
-        transformer = QwenImageTransformer2DModel.from_single_file(
-            str(gguf), quantization_config=GGUFQuantizationConfig(compute_dtype=torch.bfloat16),
-            config=cfg_dir, torch_dtype=torch.bfloat16)
-        # 不载文本编码器(text_encoder=None):文字条件由编码引擎产 embeds 传入,此处跳过 VL。
-        pipe = QwenImageEditPlusPipeline.from_pretrained(
-            base, transformer=transformer, text_encoder=None, torch_dtype=torch.bfloat16)
-        # 单卡常驻:transformer + vae 全在同一张卡(无 TE,Q4 ~13G+vae 单卡够)。无 offload/无跨卡 _wrap
-        # → 干净、快,且 map_concurrent 每 worker 钉一张卡即可两图并行(数据并行,VRAM_GB<单卡容量)。
-        pipe.to(dev)
-        pipe.load_lora_weights(str(d), weight_name=LIGHT_FILE, adapter_name="light")
+
+        def _fetch() -> None:
+            # GGUF/Lightning 是 firered_dir 下的散文件(非 HF 缓存布局)→ 只补缺;HF 缓存部分由联网重载自补
+            for f, repo in ((gguf, GGUF_REPO), (light, LORA_ZOO)):
+                if not f.exists():
+                    fetch_hf(repo, f.name, d, desc="FireRed 封面权重")
+
+        def _load():
+            base = snapshot_download(BASE_REPO)
+            cfg_dir = os.path.dirname(hf_hub_download(CFG_REPO, "transformer/config.json"))
+            transformer = QwenImageTransformer2DModel.from_single_file(
+                str(gguf), quantization_config=GGUFQuantizationConfig(compute_dtype=torch.bfloat16),
+                config=cfg_dir, torch_dtype=torch.bfloat16)
+            # 不载文本编码器(text_encoder=None):文字条件由编码引擎产 embeds 传入,此处跳过 VL。
+            pipe = QwenImageEditPlusPipeline.from_pretrained(
+                base, transformer=transformer, text_encoder=None, torch_dtype=torch.bfloat16)
+            # 单卡常驻:transformer + vae 全在同一张卡(无 TE,Q4 ~13G+vae 单卡够)。无 offload/无跨卡 _wrap
+            # → 干净、快,且 map_concurrent 每 worker 钉一张卡即可两图并行(数据并行,VRAM_GB<单卡容量)。
+            pipe.to(dev)
+            pipe.load_lora_weights(str(d), weight_name=LIGHT_FILE, adapter_name="light")
+            return pipe
+
+        # 本地优先:缓存与散文件齐则离线直载;缺/残才兜底(补散文件 + 联网重载补 HF 缓存)
+        pipe = load_local_first(_load, fetch=_fetch, desc="FireRed 封面扩散")
         pipe.set_adapters(["light"], adapter_weights=[1.0])
         # 单卡常驻本差 388MiB(碎片:871MiB reserved-but-unallocated 拿不来)。vae tiling+slicing 压低
         # 解码激活峰值;抗碎片靠 PYTORCH_CUDA_ALLOC_CONF=max_split_size_mb(非 expandable_segments,
@@ -74,7 +82,6 @@ class FireRedDiffuseEngine(BaseModel):
         self.model = pipe
         self._model_source = str(gguf)
 
-        del transformer
         import gc
         gc.collect()
         if torch.cuda.is_available():

@@ -12,7 +12,7 @@ import soundfile as sf
 import torch
 from atelier_core.core import logger
 
-from ..base import BaseModel
+from ..base import BaseModel, load_local_first
 
 
 def _ensure_unidic_dict() -> None:
@@ -207,13 +207,6 @@ class IndexTTSEngine(BaseModel):
 
         model_dir = get_models_dir() / self._MODEL_DIR
         cfg_path = model_dir / "config.yaml"
-        if not cfg_path.exists():
-            raise FileNotFoundError(
-                f"IndexTTS-2.5 模型未找到: {model_dir}\n"
-                f"请下载模型权重（ModelScope,避 HF LFS stall）：\n"
-                f"  modelscope download --model IndexTeam/IndexTTS-2.5 "
-                f"--local_dir {model_dir}"
-            )
 
         from indextts.infer_v2_5 import IndexTTS2  # type: ignore # noqa: PLC0415
 
@@ -227,15 +220,27 @@ class IndexTTSEngine(BaseModel):
         # (其 __init__ 建 JapaneseG2PProcessor → fugashi.Tagger(),缺词典即崩)。
         _ensure_unidic_dict()
 
-        # 首次加载:w2v-bert-2.0 / campplus / bigvgan 若缺,infer_v2_5 经
-        # ensure_models_available() 自动补下到 model_dir/hf_cache（ModelScope 源）。
-        with self._quiet_wetext_loggers():
-            self.model = IndexTTS2(
-                cfg_path=str(cfg_path),
-                model_dir=str(model_dir),
-                use_bf16=False,   # FP32:mel 全程全精度生成,保 ≤11kHz 高频齿音/泛音细节(bf16 会压)
-                device=self.device,
-            )
+        def _load():
+            if not cfg_path.exists():
+                raise FileNotFoundError(f"IndexTTS-2.5 主权重未找到: {cfg_path}")
+            # 辅助模型(w2v-bert-2.0 / campplus / bigvgan)由 infer_v2_5 的 ensure_models_available()
+            # 按文件存在性判断:本地齐则直载,缺则补下到 model_dir/hf_cache(离线时补下即抛 → 进兜底)。
+            with self._quiet_wetext_loggers():
+                return IndexTTS2(
+                    cfg_path=str(cfg_path),
+                    model_dir=str(model_dir),
+                    use_bf16=False,   # FP32:mel 全程全精度生成,保 ≤11kHz 高频齿音/泛音细节(bf16 会压)
+                    device=self.device,
+                )
+
+        def _fetch() -> None:
+            # 主权重走 ModelScope(避 HF LFS stall;已有文件跳过);辅助模型由随后联网重载时自动补下
+            from modelscope import snapshot_download  # noqa: PLC0415
+            logger.info("IndexTTS-2.5 主权重经 ModelScope 下载 → %s", model_dir,
+                        layer="ENGINES", component="IndexTTS")
+            snapshot_download("IndexTeam/IndexTTS-2.5", local_dir=str(model_dir))
+
+        self.model = load_local_first(_load, fetch=_fetch, desc="IndexTTS-2.5")
 
         self._model_source = str(cfg_path)
         self._model_cache_path = str(model_dir.resolve())

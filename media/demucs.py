@@ -5,7 +5,7 @@
 "切段→并发跑引擎→拼回"的编排在步骤层(S01)。旧的"引擎内部 ThreadPoolExecutor + peer 模型 +
 盲切中点"双卡逻辑已移除,并发统一走基类 ``map_concurrent``。
 """
-from ..base import BaseModel
+from ..base import BaseModel, load_local_first
 from typing import Union, Optional
 from pathlib import Path
 import torch
@@ -106,8 +106,10 @@ class DemucsEngine(BaseModel[dict[str, str]]):
         # 若未指定设备，使用初始化时自动选择的设备
         local_device = device_id if device_id is not None else self.device
 
-        # 从预训练模型加载 Demucs
-        self.model = demucs.pretrained.get_model(self.model_name)
+        # 本地优先:get_model 先查 HF(本机从无 HF 版)失败再回落 legacy 源的 torch hub 本地缓存。
+        # 离线下 HF 查询即刻失败直落本地缓存——断网实测 48.8s vs 基线 3.4s 的差全是 HF 退避重试。
+        self.model = load_local_first(
+            lambda: demucs.pretrained.get_model(self.model_name), desc=f"Demucs {self.model_name}")
 
         # 将模型移动到指定设备
         self.model = self.model.to(local_device)

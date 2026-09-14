@@ -18,7 +18,7 @@ from typing import Optional
 import torch
 
 from atelier_core.core import logger
-from ..base import BaseModel, models_dir
+from ..base import BaseModel, load_local_first, models_dir
 
 
 class SpeechSeparationEngine(BaseModel):
@@ -60,10 +60,10 @@ class SpeechSeparationEngine(BaseModel):
             except FileExistsError:
                 pass
 
-        self.model = ClearVoice(
-            task="speech_separation",
-            model_names=[self._MODEL_NAME],
-        )
+        # 本地优先:检查点齐则离线构造;缺/坏才联网构造(ClearVoice 构造内自行 snapshot_download 补齐)
+        self.model = load_local_first(
+            lambda: ClearVoice(task="speech_separation", model_names=[self._MODEL_NAME]),
+            desc=f"ClearVoice {self._MODEL_NAME}")
         # ClearVoice 自己靠 `nvidia-smi`(get_free_gpu)选卡:systemd 服务 PATH 不含 WSL 的
         # /usr/lib/wsl/lib 时找不到 nvidia-smi → 静默 return None → **退 CPU**(生产实测:GPU 0%、
         # CPU 100%);且它挑"最空卡"不认基类/并发钉的卡。故此处**强制**每个 SpeechModel 到

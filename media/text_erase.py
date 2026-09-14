@@ -22,7 +22,7 @@ import time
 from pathlib import Path
 from typing import Any, Optional
 
-from ..base import BaseModel, load_hf_resilient
+from ..base import BaseModel, load_local_first
 from atelier_core.core import logger
 
 
@@ -89,20 +89,17 @@ class TextEraseEngine(BaseModel):
         from diffusers import FluxKontextPipeline
         from nunchaku import NunchakuFluxTransformer2dModel
 
-        # 引擎自管下载:缺则自动拉(落 hf_cache)。**基座 gated**——需环境有 HUGGINGFACE_TOKEN
-        # 且已在 HF 接受 FLUX.1-Kontext-dev 许可,否则下载会 401/403。
-        try:
-            base = load_hf_resilient(lambda: snapshot_download(self._BASE_REPO), desc="FLUX 基座")
-            ckpt = load_hf_resilient(
-                lambda: hf_hub_download(self._INT4_REPO, self._INT4_FILE), desc="Kontext int4")
-        except Exception as exc:  # noqa: BLE001
-            raise FileNotFoundError(
-                f"Kontext 抹字权重下载失败:{self._BASE_REPO}(gated,需 HF token + 接受许可)+ "
-                f"{self._INT4_REPO}/{self._INT4_FILE};原因={exc}") from exc
+        def _load():
+            base = snapshot_download(self._BASE_REPO)
+            ckpt = hf_hub_download(self._INT4_REPO, self._INT4_FILE)
+            return FluxKontextPipeline.from_pretrained(
+                base, transformer=NunchakuFluxTransformer2dModel.from_pretrained(ckpt),
+                torch_dtype=torch.bfloat16)
 
-        transformer = NunchakuFluxTransformer2dModel.from_pretrained(ckpt)
-        pipe = FluxKontextPipeline.from_pretrained(
-            base, transformer=transformer, torch_dtype=torch.bfloat16)
+        # 本地优先:缓存齐则离线直载(不碰 gated 授权);缺/残才联网补——**基座 gated**,兜底下载需
+        # HUGGINGFACE_TOKEN 且已在 HF 接受 FLUX.1-Kontext-dev 许可,否则 401(报错链上原因)。
+        pipe = load_local_first(
+            _load, desc=f"FLUX Kontext 抹字({self._BASE_REPO} gated + {self._INT4_REPO}/{self._INT4_FILE})")
 
         pipe.transformer.to(self._DIT_DEVICE)                       # int4 → cuda:0
         pipe.text_encoder.to(self._TE_DEVICE)                       # CLIP → cuda:1
@@ -121,7 +118,6 @@ class TextEraseEngine(BaseModel):
         self.model = pipe
         self._model_source = f"{self._BASE_REPO} + {self._INT4_FILE}"
         # 权重已上卡:回收加载残留 CPU 内存
-        del transformer
         gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()

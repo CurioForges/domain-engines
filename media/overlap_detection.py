@@ -11,7 +11,7 @@
 因此声学上永不输出 3 人重叠——任何 diar 的 >2 重叠区都得不到声学支持而被拒。
 
 segmentation-3.0 是 diarization-3.1 的内部依赖，S02 跑完说话人分离后必已缓存，
-此处离线加载（不需要 HuggingFace token）。
+经基类 load_local_first 本地直载（不需要 HuggingFace token）；本地缺失才联网兜底（gated，需 token）。
 """
 
 from __future__ import annotations
@@ -23,7 +23,7 @@ from typing import Optional, Union
 import torch
 
 from atelier_core.core import logger
-from ..base import BaseModel, models_dir
+from ..base import BaseModel, load_local_first, models_dir
 
 
 class OverlapDetectionEngine(BaseModel):
@@ -47,14 +47,19 @@ class OverlapDetectionEngine(BaseModel):
     def _load_impl(self, device_id: Optional[str] = None) -> None:
         from pyannote.audio import Model
 
-        # 离线加载已缓存权重（diarization-3.1 已拉取过 segmentation-3.0），不需要 token
-        os.environ.setdefault("HF_HUB_OFFLINE", "1")
-        os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
         cache = str(Path(os.environ.get("HF_HUB_CACHE", str(models_dir() / "hf_cache"))).resolve())
-        os.environ.setdefault("HF_HUB_CACHE", cache)
-
         local_device = str(device_id if device_id is not None else self.device)
-        self.model = Model.from_pretrained(self._MODEL_NAME)
+
+        def _load():
+            # pyannote 遇仓不可达/gated 未授权会 print 后 **return None** 而非抛——须显式判,否则被当成功
+            m = Model.from_pretrained(
+                self._MODEL_NAME, use_auth_token=os.environ.get("HUGGINGFACE_TOKEN", "").strip() or None)
+            if m is None:
+                raise RuntimeError(f"pyannote Model.from_pretrained 返回 None: {self._MODEL_NAME}")
+            return m
+
+        # 本地优先:diarization-3.1 已缓存 segmentation-3.0 → 离线直载免 token;缺才联网(gated,需 token)
+        self.model = load_local_first(_load, desc="pyannote segmentation-3.0")
         if "cuda" in local_device and torch.cuda.is_available():
             self.model.to(torch.device(local_device))
 
