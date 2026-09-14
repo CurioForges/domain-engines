@@ -10,7 +10,7 @@ from typing import Optional
 import numpy as np
 import torch
 
-from ..base import BaseModel, load_hf_resilient
+from ..base import BaseModel, load_local_first
 
 
 class SpeakerEmbeddingEngine(BaseModel):
@@ -44,20 +44,23 @@ class SpeakerEmbeddingEngine(BaseModel):
         )
 
         local_device = device_id if device_id is not None else self.device
-        local_token = os.environ.get("HUGGINGFACE_TOKEN", "").strip()
-        if not local_token:
-            raise ValueError(
-                "HuggingFace token not found.\n"
-                "在 .env 的 HUGGINGFACE_TOKEN 中配置（组装点 config.load 会载入）。"
-            )
 
-        self.model = load_hf_resilient(
+        def _require_token() -> None:
+            # token 只是**兜底下载**的前置条件(gated 仓);本地已缓存时离线直载不需要
+            if not os.environ.get("HUGGINGFACE_TOKEN", "").strip():
+                raise ValueError(
+                    f"本地无 {self._MODEL_ID} 缓存,兜底下载需 HuggingFace token。\n"
+                    "在 .env 的 HUGGINGFACE_TOKEN 中配置（组装点 config.load 会载入）。")
+
+        # 本地优先:缓存齐则离线直载;缺才联网。(pyannote 分支内 get_model 若返回 None,紧随的
+        # .eval() 即抛,不会被当成成功。)
+        self.model = load_local_first(
             lambda: PretrainedSpeakerEmbedding(
                 self._MODEL_ID,
                 device=torch.device(local_device if local_device else "cpu"),
-                use_auth_token=local_token,
+                use_auth_token=os.environ.get("HUGGINGFACE_TOKEN", "").strip() or None,
             ),
-            desc="pyannote 声纹嵌入")
+            fetch=_require_token, desc="pyannote 声纹嵌入")
 
     def _infer_impl(self, audio, sample_rate: int):
         """返回音频的 L2 归一化嵌入向量。

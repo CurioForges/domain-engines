@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Optional, Union
 
 from atelier_core.core import logger
-from ..base import BaseModel, models_dir
+from ..base import BaseModel, load_local_first, models_dir
 
 # Whisper 幻觉黑名单:large-v3 训练数据吃了大量带版权/水印/频道署名/引流的字幕,在**音乐/器乐/无语音**
 # 的模糊音频上会吐这些"记忆里的署名短语"(如 "© BF-WATCH TV 2021"、"请不吝点赞订阅转发打赏…"),且
@@ -65,11 +65,11 @@ class WhisperEngine(BaseModel):
         local_device = str(device_id if device_id is not None else self.device)
 
         download_root = str((models_dir() / "hf_cache").resolve())
-        self.model = whisper.load_model(
-            self._MODEL_NAME,
-            device=local_device,
-            download_root=download_root,
-        )
+        # 本地优先(统一入口):本地文件 SHA256 校验通过即纯本地载;缺/坏才兜底联网重下
+        self.model = load_local_first(
+            lambda: whisper.load_model(self._MODEL_NAME, device=local_device,
+                                       download_root=download_root),
+            desc=f"whisper {self._MODEL_NAME}")
         self._model_source     = self._MODEL_NAME
         self._model_cache_path = download_root
 

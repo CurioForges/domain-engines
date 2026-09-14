@@ -12,7 +12,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Optional
 
-from ...base import BaseModel
+from ...base import BaseModel, load_local_first
 from atelier_core.core import logger
 from ._common import BASE_REPO
 
@@ -37,12 +37,16 @@ class QwenImageTextEncodeEngine(BaseModel):
         from huggingface_hub import snapshot_download
         from transformers import Qwen2_5_VLForConditionalGeneration, Qwen2VLProcessor
 
-        base = snapshot_download(BASE_REPO)
-        # device_map="auto" 跨双卡分片:本引擎独占运行(不与扩散共存),两卡皆空 → bf16(~15G)+
-        # 载入 transient 峰值在 32G 里轻松容下(单卡 16G 装最终权重也够,但载入峰值会溢)。
-        self.model = Qwen2_5_VLForConditionalGeneration.from_pretrained(
-            base, subfolder="text_encoder", torch_dtype=torch.bfloat16, device_map="auto").eval()
-        self.processor = Qwen2VLProcessor.from_pretrained(base, subfolder="processor")
+        def _load():
+            base = snapshot_download(BASE_REPO)
+            # device_map="auto" 跨双卡分片:本引擎独占运行(不与扩散共存),两卡皆空 → bf16(~15G)+
+            # 载入 transient 峰值在 32G 里轻松容下(单卡 16G 装最终权重也够,但载入峰值会溢)。
+            model = Qwen2_5_VLForConditionalGeneration.from_pretrained(
+                base, subfolder="text_encoder", torch_dtype=torch.bfloat16, device_map="auto").eval()
+            return base, model, Qwen2VLProcessor.from_pretrained(base, subfolder="processor")
+
+        # 本地优先:缓存齐则离线直载;缺/残才联网 snapshot_download 补齐后重载
+        base, self.model, self.processor = load_local_first(_load, desc="Qwen-Image 文本编码器")
         self._model_source = f"{base}/text_encoder(bf16)"
         logger.info("QwenImageTextEncodeEngine: 就绪(bf16 全精度,device_map=auto 跨卡)",
                     layer="ENGINES", component="QwenImageTextEncodeEngine")

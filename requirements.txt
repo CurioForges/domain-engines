@@ -72,6 +72,12 @@ omegaconf>=2.3.0
 myshell-openvoice @ git+https://github.com/myshell-ai/OpenVoice.git
 melotts @ git+https://github.com/myshell-ai/MeloTTS.git
 
+# ── 多模态向量(jina-clip-v2:封面图向量 + 跨语言文本,反查判重用)──
+# timm=视觉塔;**必须显式声明**——transformers/accelerate/diffusers/modelscope 都只在 extra 里
+# 带它,无人硬依赖,不写这行 `uv sync` 会把它清掉、JinaClipEngine 直接载不起来。
+# (einops 同为该模型所需,但已由 demucs/pyannote/conformer/x-transformers 硬依赖带入,不重复声明。)
+timm>=1.0.29
+
 # ── LLM 调用(引擎 llm 簇:本地 ollama + 云端 openai 兼容端点)────
 ollama>=0.1.6
 openai>=3.0.0

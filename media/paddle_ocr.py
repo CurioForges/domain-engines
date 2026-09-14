@@ -16,7 +16,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Optional, Union
 
-from ..base import BaseModel, models_dir
+from ..base import BaseModel, load_local_first, models_dir
 from atelier_core.core import logger
 
 
@@ -51,19 +51,23 @@ class PaddleOCREngine(BaseModel):
         self.device = "gpu" if use_gpu else "cpu"
 
     def _load_impl(self, device_id: Optional[str] = None) -> None:
+        import os
+
+        # 跳过 PaddleX 的模型源连通性探测（国内环境直连探测慢）。**必须在 import paddleocr 之前设**:
+        # paddlex/utils/flags.py 在 import 时把它读成模块常量,import 之后再设无效(实测曾是空操作)。
+        os.environ.setdefault("PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK", "True")
         from paddleocr import PaddleOCR  # type: ignore[import]
 
-        # 跳过 PaddleX 的模型源连通性探测（国内环境直连探测慢）
-        import os
-        os.environ.setdefault("PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK", "True")
-
-        self.model = PaddleOCR(
-            device=self.device,
-            enable_mkldnn=False,            # 关 oneDNN，绕过本机 PIR onednn_instruction 未实现 bug
-            use_doc_orientation_classify=False,  # 封面无需整图方向矫正
-            use_doc_unwarping=False,             # 封面无需去扭曲
-            use_textline_orientation=True,       # 仍支持旋转文字行
-        )
+        # 本地优先:paddlex 缓存齐则直载;缺/坏才兜底联网(PaddleOCR 构造内自行下载官方模型)
+        self.model = load_local_first(
+            lambda: PaddleOCR(
+                device=self.device,
+                enable_mkldnn=False,            # 关 oneDNN，绕过本机 PIR onednn_instruction 未实现 bug
+                use_doc_orientation_classify=False,  # 封面无需整图方向矫正
+                use_doc_unwarping=False,             # 封面无需去扭曲
+                use_textline_orientation=True,       # 仍支持旋转文字行
+            ),
+            desc="PaddleOCR PP-OCRv6")
         self._model_source = "paddleocr/PP-OCRv6"
         self._model_cache_path = os.environ.get("PADDLE_PDX_CACHE_HOME", str(models_dir() / "paddlex"))
 
