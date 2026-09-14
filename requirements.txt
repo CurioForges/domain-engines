@@ -78,6 +78,10 @@ melotts @ git+https://github.com/myshell-ai/MeloTTS.git
 # (einops 同为该模型所需,但已由 demucs/pyannote/conformer/x-transformers 硬依赖带入,不重复声明。)
 timm>=1.0.29
 
+# ── 语言无关分句(SaT / wtpsplit → llm/sentence_segment.py)───────────
+# 钉 2.2.1:引擎只用官方 split() 调用;threshold 默认值(-sm=0.25)/长度约束等行为随版本变化,升级须重跑引擎稳定性测试。
+wtpsplit==2.2.1
+
 # ── LLM 调用(引擎 llm 簇:本地 ollama + 云端 openai 兼容端点)────
 ollama>=0.1.6
 openai>=3.0.0
