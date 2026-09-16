@@ -45,6 +45,45 @@ def get_speech_timestamps(audio_path: Path, sampling_rate: int = 16000) -> list[
         return []
 
 
+def speech_prob_means(audio_path: Path, spans: list[tuple[float, float]], sampling_rate: int = 16000,
+                      context: float = 0.5) -> list[float]:
+    """每个 ``[start, end]``(秒)内 silero-vad **逐帧人声概率**的均值(0–1)。
+
+    与 ``get_speech_timestamps`` 不同:那是整段合并后的区间(min_silence 300ms 会把短非人声并进人声区),
+    这里给**逐帧原始概率**,用于判定短片段是否真人声(如"未认领有声段"是人声还是气声/杂音)。
+    silero 为有状态 RNN:每段 reset 后从 ``start - context`` 起逐 512 样本(16k≈32ms)喂入,只统计起点落在段内的帧;
+    段短于一帧则取覆盖段首的那一帧。**失败显式抛错**(调用方据此做丢弃/归属决策,不能静默当"无人声")。"""
+    from silero_vad import load_silero_vad, read_audio  # type: ignore[import]  # noqa: PLC0415
+
+    if not spans:
+        return []
+    model = load_silero_vad()
+    wav = read_audio(str(audio_path), sampling_rate=sampling_rate)
+    win = 512
+    out: list[float] = []
+    for a, b in spans:
+        if b <= a:
+            raise ValueError(f"speech_prob_means 区间非法:[{a},{b}]")
+        model.reset_states()
+        c0 = max(0, int((a - context) * sampling_rate))
+        c1 = min(len(wav), int(b * sampling_rate))
+        a_i = int(a * sampling_rate)
+        probs, last = [], None
+        for i in range(c0, max(c0, c1 - win) + 1, win):
+            chunk = wav[i:i + win]
+            if chunk.shape[0] < win:
+                break
+            p = float(model(chunk, sampling_rate).item())
+            if i >= a_i:
+                probs.append(p)
+            elif i + win > a_i:
+                last = p                     # 覆盖段首的帧(段短于一帧时兜这一帧)
+        if not probs and last is None:
+            raise RuntimeError(f"speech_prob_means 区间 [{a:.3f},{b:.3f}] 无可评估帧(音频长 {len(wav) / sampling_rate:.2f}s)")
+        out.append(float(sum(probs) / len(probs)) if probs else float(last))
+    return out
+
+
 def speech_ratio(start: float, end: float, intervals: list[tuple[float, float]]) -> float:
     """计算 [start, end] 区间内人声占比（0.0–1.0）。
 
