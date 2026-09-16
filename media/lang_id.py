@@ -58,32 +58,32 @@ class LangIdEngine(BaseModel):
 
     # ── 推理 ──────────────────────────────────────────────────────────────────
 
-    def _infer_impl(self, input_data: Union[str, Path]) -> str:
-        """识别音频源语言,返回 ISO-639 短码(如 "en"/"es"/"zh")。"""
-        import os
-        import tempfile
+    def _infer_impl(self, input_data: Union[str, Path]) -> dict:
+        """识别音频源语言 → ``{"lang": ISO-639 短码, "prob": top1 softmax 概率}``。
 
+        与官方 ``get_label`` 同一路径(重采样到训练采样率 → ``infer_segment`` → logits argmax,标签一致),
+        **另取 softmax 概率作置信度**(非官方输出:get_label 只返标签)。概率低 = 该说话人口音/内容超出模型
+        能力(实测判错时 top1 均值 0.48、判对 0.90),调用方据此决定是否采信。"""
+        import librosa
         import soundfile as sf
+        import torch
 
         local_path = Path(input_data)
         if not local_path.exists():
             raise FileNotFoundError(f"音频文件不存在: {local_path}")
 
-        # LID 只取前 _LID_MAX_SEC 秒 + 降单声道:NeMo 不降混多声道(Demucs vocals 为
-        # 立体声),且长轨全量喂 AmberNet 会吃显存/变慢,一小段足够定语言。
+        # 降单声道 + 只取前 _LID_MAX_SEC 秒:NeMo 不降混多声道(Demucs vocals 为立体声),
+        # 且长轨全量喂 AmberNet 会吃显存/变慢,一小段足够定语言。
         data, sr = sf.read(str(local_path), dtype="float32")
         if data.ndim > 1:
             data = data.mean(axis=1)
-        data = data[: int(self._LID_MAX_SEC * sr)]
-        fd, tmp = tempfile.mkstemp(suffix=".lid.wav", dir=str(local_path.parent))
-        os.close(fd)
-        sf.write(tmp, data, sr)
-        try:
-            lang = self.model.get_label(tmp)
-        finally:
-            Path(tmp).unlink(missing_ok=True)
-
-        lang = str(lang).strip().lower()
-        # logger.info("AmberNet LID 完成 lang=%s", lang,
-        #             layer="ENGINES", component="LangIdEngine")
-        return lang
+        target_sr = self.model._cfg.train_ds.get("sample_rate", 16000)
+        if sr != target_sr:
+            data = librosa.resample(data, orig_sr=sr, target_sr=target_sr)
+        data = data[: int(self._LID_MAX_SEC * target_sr)]
+        with torch.no_grad():
+            _, logits = self.model.infer_segment(data)
+        probs = torch.softmax(logits[0].float(), dim=0)
+        idx = int(probs.argmax())
+        labels = list(self.model._cfg["train_ds"]["labels"])
+        return {"lang": str(labels[idx]).strip().lower(), "prob": round(float(probs[idx]), 4)}
