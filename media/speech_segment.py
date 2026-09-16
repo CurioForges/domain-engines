@@ -6,7 +6,11 @@
 比 VAD/能量启发式强(保留 95–98% 人工切分 BLEU vs 87–93%),跨语言零样本可用。
 
 分类头 / prepare_wav2vec / pdac 移植自 mt-upc/SHAS(MIT License, Copyright (c) 2022 MT@UPC),
-逻辑保持一致,仅适配本仓 BaseModel + 本地权重加载。骨干 facebook/wav2vec2-xls-r-300m 与多语言
+仅适配本仓 BaseModel + 本地权重加载。与官方 ``src/supervised_hybrid/segment.py`` 的差异(2026-09-14 逐行对照):
+- ``not_strict``(官方有,曾被移植删掉,现已按官方补回):真·无段外帧(最低概率 > threshold)时保留整段超长,**绝不因时长上限硬切**。
+- 严格模式"找不到两侧都 >min 的切点"兜底:官方复用 while 循环**最后一次尝试**(概率最高帧)的切分结果;本移植改为概率**最低**帧强切。
+  ``not_strict=True`` 时不走该分支。
+- 默认参数偏离官方(官方 max 18 / min 0.2 / threshold 0.5,README 建议 max 14–18):本类默认 max 30 / min 2.0,调用方可显式传官方值。骨干 facebook/wav2vec2-xls-r-300m 与多语言
 分类头 ckpt 均在 checkpoints/(hf_cache / shas/)。仅管线上下文可用(重推理闸)。
 """
 from __future__ import annotations
@@ -88,7 +92,13 @@ def _split_and_trim(sgm: _Segment, split_idx: int, threshold: float):
     return _trim(a, threshold), _trim(b, threshold)
 
 
-def _pdac(probs: np.ndarray, max_len: float, min_len: float, threshold: float) -> list[_Segment]:
+def _pdac(probs: np.ndarray, max_len: float, min_len: float, threshold: float,
+          not_strict: bool = False) -> list[_Segment]:
+    """官方 pdac:在概率最低帧递归二分直到各段 < max_len(两侧须 > min_len)。
+
+    ``not_strict=True``(官方同名开关):按概率升序试切点时,一旦候选帧概率 > threshold(=该段内已无"段外"帧,
+    再切必切进语义内部)→ **保留整段(可超 max_len)**;找不到合规切点时同样保留整段。即时长上限只在存在真
+    段界时生效,绝不强切。``False`` = 严格模式(兜底强切,见模块说明的移植差异)。"""
     out: list[_Segment] = []
     root = _trim(_Segment(0, len(probs), probs), threshold)
 
@@ -99,17 +109,24 @@ def _pdac(probs: np.ndarray, max_len: float, min_len: float, threshold: float) -
         order = np.argsort(sgm.probs)                     # 概率升序:最低=最像边界
         j = 0
         while j < len(order):
-            a, b = _split_and_trim(sgm, int(order[j]), threshold)
+            split_idx = int(order[j])
+            if not_strict and sgm.probs[split_idx] > threshold:   # 官方:无段外帧可切 → 保留整段
+                out.append(sgm)
+                return
+            a, b = _split_and_trim(sgm, split_idx, threshold)
             if a.duration > min_len and b.duration > min_len:
                 rec(a); rec(b)
-                break
+                return
             j += 1
-        else:                                             # 找不到合规切点 → 强切两半(各自够长才留)
-            a, b = _split_and_trim(sgm, int(order[0]), threshold) if len(order) else (sgm, None)
-            if a.duration > min_len:
-                rec(a)
-            if b is not None and b.duration > min_len:
-                rec(b)
+        if not_strict:                                    # 官方:找不到合规切点 → 保留整段
+            out.append(sgm)
+            return
+        # 严格模式兜底强切(移植差异:官方复用最后一次尝试的切分,此处取概率最低帧)
+        a, b = _split_and_trim(sgm, int(order[0]), threshold) if len(order) else (sgm, None)
+        if a.duration > min_len:
+            rec(a)
+        if b is not None and b.duration > min_len:
+            rec(b)
 
     if root.duration > 0:
         rec(root)
@@ -167,12 +184,18 @@ class SpeechSegmentEngine(BaseModel[list]):
 
     # ── 推理:整轨 → 段 ──────────────────────────────────────────────────────────
     def _infer_impl(self, input_data: Union[str, Path, np.ndarray], *,
-                    max_dur: Optional[float] = None, min_dur: Optional[float] = None
+                    max_dur: Optional[float] = None, min_dur: Optional[float] = None,
+                    not_strict: bool = False,
                     ) -> list[tuple[float, float]]:
+        """``not_strict=True`` = 官方非严格 pDAC:无真段界时保留超长段、绝不因 max_dur 强切(见 ``_pdac``)。"""
         import librosa
 
         max_dur = float(max_dur if max_dur is not None else self._MAX_DUR)
         min_dur = float(min_dur if min_dur is not None else self._MIN_DUR)
+        if not (max_dur > 0 and 0 <= min_dur < max_dur):
+            raise ValueError(f"SHAS 参数非法:须 max_dur>0 且 0<=min_dur<max_dur,收到 max={max_dur} min={min_dur}")
+        if not isinstance(not_strict, bool):
+            raise TypeError(f"not_strict 须为 bool,收到 {type(not_strict).__name__}")
         if isinstance(input_data, np.ndarray):
             y = input_data.astype("float32")
         else:
@@ -181,11 +204,13 @@ class SpeechSegmentEngine(BaseModel[list]):
             return []
 
         probs = self._frame_probs(y)                      # 逐帧"在段内"概率(全轨,分窗重叠平均)
-        segs = _pdac(probs, max_dur, min_dur, self._THRESHOLD)
+        segs = _pdac(probs, max_dur, min_dur, self._THRESHOLD, not_strict)
         out = [(round(s.start / _FRAME_RATE, 3), round(s.end / _FRAME_RATE, 3))
                for s in segs if s.duration >= self._NOISE_MIN]
         out.sort()
-        logger.info("SHAS 切分:%.0fs → %d 段(≤%.0fs)", y.shape[0] / _INPUT_SR, len(out), max_dur,
+        n_over = sum(1 for a, b in out if b - a >= max_dur)
+        logger.info("SHAS 切分:%.0fs → %d 段(max=%.0fs min=%.1fs %s,超长保留 %d 段)", y.shape[0] / _INPUT_SR,
+                    len(out), max_dur, min_dur, "非严格" if not_strict else "严格", n_over,
                     layer="ENGINES", component="SpeechSegment")
         return out
 
