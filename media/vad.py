@@ -84,6 +84,30 @@ def speech_prob_means(audio_path: Path, spans: list[tuple[float, float]], sampli
     return out
 
 
+VAD_FRAME = 512              # silero 16kHz 帧长(样本)≈32ms
+
+
+def speech_frame_probs(wav: "np.ndarray", sampling_rate: int = 16000) -> tuple["np.ndarray", float]:
+    """**整轨** silero 逐帧人声概率 → ``(probs, frame_sec)``,第 k 帧覆盖 ``[k·frame_sec, (k+1)·frame_sec)``。
+
+    与 ``speech_prob_means``(按区间逐段 reset、只收文件)不同:整轨数组**顺序**喂入(有状态 RNN 只 reset 一次),
+    供调用方对任意区间自取说话帧占比(见 units.voice_segment.speech_frame_ratio)。末尾不足一帧的样本不评估。
+    **失败显式抛错**(不静默当"无人声")。"""
+    import numpy as np  # noqa: PLC0415
+    import torch  # noqa: PLC0415
+    from silero_vad import load_silero_vad  # type: ignore[import]  # noqa: PLC0415
+
+    if sampling_rate != 16000:
+        raise ValueError(f"speech_frame_probs 仅支持 16kHz(silero 512 样本帧口径),收到 {sampling_rate}")
+    x = torch.from_numpy(np.ascontiguousarray(wav, dtype="float32"))
+    model = load_silero_vad()
+    model.reset_states()
+    with torch.no_grad():
+        probs = [float(model(x[i:i + VAD_FRAME], sampling_rate).item())
+                 for i in range(0, x.shape[0] - VAD_FRAME + 1, VAD_FRAME)]
+    return np.asarray(probs, dtype="float32"), VAD_FRAME / sampling_rate
+
+
 def speech_ratio(start: float, end: float, intervals: list[tuple[float, float]]) -> float:
     """计算 [start, end] 区间内人声占比（0.0–1.0）。
 
