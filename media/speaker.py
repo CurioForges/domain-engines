@@ -50,7 +50,6 @@ class SpeakerEngine(BaseModel):
     }
 
     # 后处理：短于此时长的说话人段合并到最近主说话人（双重保险）
-    _MIN_SEGMENT_SEC = 2.0
 
     def __init__(self, device_id: Optional[int] = None):
         """初始化说话人分离引擎。
@@ -139,7 +138,6 @@ class SpeakerEngine(BaseModel):
                 "speaker": speaker,
             })
 
-        local_segments = self._merge_short_segments(local_segments)
 
         # VAD 过滤：剔除语音占比 < 30% 的段（Demucs 分离不干净残留的背景乐/噪声）
         vad_intervals = get_speech_timestamps(local_audio_path)
@@ -168,7 +166,4 @@ class SpeakerEngine(BaseModel):
             "num_speakers": len(set(s["speaker"] for s in local_segments)),
             "vad_intervals": vad_intervals,
         }
-
-    def _merge_short_segments(self, segments: list[dict]) -> list[dict]:
-        return segments
 
