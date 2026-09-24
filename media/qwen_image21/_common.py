@@ -82,6 +82,45 @@ TR_MAX_MEMORY = {0: "7.5GiB", 1: "8GiB"}
 # "CUDA driver error: device not ready" 的面目出现,看不出是显存问题(实测踩过)。
 DECODE_TILING_MP = 2.0
 
+# ── 加速 LoRA(Viggle turbo,6 步蒸馏)────────────────────────────────────────
+# 官方 Lightning 没出 2.1 版;此为第三方 DMD 蒸馏,基座正是 Qwen-Image-2.1、支持编辑模式。
+# 实测对基座 40 步加速 9.7×(封面 209s → 21.5s),2K 图板 804s → 147s,质量经判定合格。
+#
+# 下列参数**一条都不能减**(见其 README):6 步 + 这组 sigmas(原样传,不随分辨率变)
+# + true_cfg_scale=1.0(不做 CFG,**负面提示词因此失效**)+ 必须换它自带的 scheduler
+# (基座 shift_terminal=0.02 会毁掉最后一步)+ LoRA scale 1.0 + 不 fuse(合并进 bf16 有损)。
+# **加步数没用**:低噪三节点是训练落点,动了每张图都明显变软;7 步也只是"marginally sharper"。
+LORA_SUBDIR = "lora_viggle_turbo"
+LORA_FILE = "Qwen-Image-2.1-viggle-turbo-v0.2.1-6step-lora-r256.safetensors"
+TURBO_STEPS = 6
+TURBO_SIGMAS = [1.0, 0.9375, 0.875, 0.75, 0.5, 0.25]
+
+
+def flatten_rgba(img: Any) -> Any:
+    """RGBA → RGB,**按官方约定合成到白底**(不是丢弃 alpha)。
+
+    该 VAE 是四通道,解码产物 mode=RGBA 且 alpha **并非全不透明**(实测封面底最低 249、
+    密集线稿图板最低 185)。官方 ``_get_qwen_prompt_embeds`` 的注释写明该 checkpoint
+    「was trained with the alpha composited over white」,故白底合成才是与训练一致的口径。
+
+    两种做法的差距随内容变化:封面场景最大差 3/255(肉眼不可见),但大面积平涂 + 细线稿的
+    图板最大差 55/255(个别像素可见)。故不能因为"封面看不出来"就一律丢弃。
+
+    已是 RGB 则原样返回;JPEG 存不了 alpha,落盘前必经此函数。
+    """
+    if getattr(img, "mode", "RGB") != "RGBA":
+        return img
+    from PIL import Image
+    white = Image.new("RGB", img.size, (255, 255, 255))
+    white.paste(img, mask=img.getchannel("A"))
+    return white
+
+
+def lora_dir() -> Path:
+    """加速 LoRA 目录(与基座同级)。"""
+    return (models_dir() / SUBDIR / LORA_SUBDIR).resolve()
+
+
 # 画幅 → 宽高比(真正的像素尺寸由 OUTPUT_RESOLUTION + 该比例经官方函数推出,不在此写死)
 RATIOS: dict[str, float] = {
     "16:9": 16 / 9,

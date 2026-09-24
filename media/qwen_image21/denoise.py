@@ -22,7 +22,8 @@ from typing import Any, Optional
 from atelier_core.core import logger
 
 from ...base import BaseModel, load_local_first
-from ._common import OUTPUT_RESOLUTION, REPO, TR_MAX_MEMORY, model_dir
+from ._common import (LORA_FILE, OUTPUT_RESOLUTION, REPO, TR_MAX_MEMORY, TURBO_SIGMAS,
+                      TURBO_STEPS, lora_dir, model_dir)
 
 
 class QwenImage21DenoiseEngine(BaseModel):
@@ -33,8 +34,9 @@ class QwenImage21DenoiseEngine(BaseModel):
     # 不含解码大块(已拆给解码引擎)。声明值**超单卡容量**即基类的模型并行标记。
     VRAM_GB = 18.0
 
-    def __init__(self, device_id: Optional[int] = None) -> None:
+    def __init__(self, device_id: Optional[int] = None, turbo: bool = True) -> None:
         super().__init__()
+        self.turbo = bool(turbo)
         # 本引擎是**模型并行**的:权重按层铺在全部可见卡上,管线执行设备锚定 cuda:0。
         # 基类的 device_id 是"给这个引擎挑一张卡"的单卡语义,对它没有意义 —— 不假装尊重,
         # 明着记一条日志。(基类补多卡声明后此处应改为由基类表达,见模块文档串。)
@@ -65,10 +67,22 @@ class QwenImage21DenoiseEngine(BaseModel):
             # processor 是纯 CPU 分词器(几十 MB),不占显存。
             from transformers import Qwen3VLProcessor
             proc = Qwen3VLProcessor.from_pretrained(str(model_dir()), subfolder="processor")
+            if self.turbo:
+                # ⚠ 必须用**模型级** load_lora_adapter,不可用 pipe.load_lora_weights:
+                # 后者把 device_map 分片**误判成 sequential CPU offload**(两者同为 AlignDevicesHook,
+                # diffusers 只看钩子类型),会拆掉分片再"恢复"成真的 CPU offload —— 实测显存掉到
+                # 3.2G、另一张卡空闲、每步慢 3 倍。模型级方法的 _pipeline 默认 None,整段检测跳过。
+                tr.load_lora_adapter(str(lora_dir()), weight_name=LORA_FILE, prefix="transformer")
             # 管线整体**不 .to(device)**:transformer 已分片、vae 已就位,搬运会把分片拆坏。
-            return QwenImage21Pipeline.from_pretrained(
+            pipe = QwenImage21Pipeline.from_pretrained(
                 str(model_dir()), text_encoder=None, processor=proc,
                 transformer=tr, vae=vae, torch_dtype=torch.bfloat16)
+            if self.turbo:
+                # 必须换 LoRA 自带的 scheduler:基座 shift_terminal=0.02 会毁掉最后一步。
+                from diffusers import FlowMatchEulerDiscreteScheduler
+                pipe.scheduler = FlowMatchEulerDiscreteScheduler.from_pretrained(
+                    str(lora_dir()), subfolder="scheduler")
+            return pipe
 
         def _fetch() -> None:
             from huggingface_hub import snapshot_download
@@ -80,8 +94,8 @@ class QwenImage21DenoiseEngine(BaseModel):
         self._model_source = f"{model_dir()}/transformer(bf16)"
         shards = getattr(pipe.transformer, "hf_device_map", {}) or {}
         from collections import Counter
-        logger.info("QwenImage21DenoiseEngine: 就绪 transformer 分片=%s vae=cuda:0(无 TE,不解码)",
-                    dict(Counter(shards.values())) or "单卡",
+        logger.info("QwenImage21DenoiseEngine: 就绪 transformer 分片=%s vae=cuda:0 turbo=%s(无 TE,不解码)",
+                    dict(Counter(shards.values())) or "单卡", self.turbo,
                     layer="ENGINES", component="QwenImage21DenoiseEngine")
 
     def _infer_impl(  # type: ignore[override]
@@ -131,10 +145,16 @@ class QwenImage21DenoiseEngine(BaseModel):
 
         self.model.encode_prompt = _stub                      # type: ignore[method-assign]
         try:
+            # turbo:步数/sigmas/cfg 由 LoRA 的训练配置决定,**不接受调用方覆盖**——
+            # 动低噪三节点会让每张图明显变软,开 CFG 官方明说"does not help"。
+            if self.turbo:
+                steps, cfg = TURBO_STEPS, 1.0
             kw: dict[str, Any] = {"output_type": "latent", "return_dict": False,
                                   "num_inference_steps": int(steps), "true_cfg_scale": float(cfg),
                                   "output_resolution": int(output_resolution),
                                   "generator": torch.Generator(device="cpu").manual_seed(int(seed))}
+            if self.turbo:
+                kw["sigmas"] = list(TURBO_SIGMAS)
             if size is not None:
                 kw["width"], kw["height"] = int(size[0]), int(size[1])
             if images:

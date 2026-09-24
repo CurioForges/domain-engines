@@ -48,6 +48,7 @@ class ImageGenEngine(BaseModel):
         cfg: float = 4.0,
         seed: int = 0,
         output_resolution: int = OUTPUT_RESOLUTION,
+        turbo: bool = True,
     ) -> dict[str, Any]:
         """提示词(+参考图列表)(+画幅列表)→ ``{"images": {画幅: PIL}, "outputs": {画幅: 路径}}``。
 
@@ -56,6 +57,9 @@ class ImageGenEngine(BaseModel):
             images:   参考图(PIL 或路径)列表;**给了=编辑模式,不给=文生图**。最多 10 张。
             ratios:   出图画幅,如 ``["16:9", "1:1"]``;缺省 ``["16:9"]``。
             output_dir: 给了就把每张按 ``<画幅>.png`` 落盘。
+            turbo:    用 6 步加速 LoRA(默认开,实测对基座 40 步加速 9.7×、质量合格)。
+                **开 turbo 时 ``negative`` 被忽略**——它 true_cfg_scale=1.0 不做 CFG,
+                负面提示词根本不参与计算,留着只会误导读代码的人以为它在起作用。
             output_resolution: 边长预算,**同时**定条件图与出图尺寸(官方单旋钮语义)。
                 默认 1024 面向封面;密集小字的信息图须抬高(实测见 _common 注释)。
 
@@ -67,6 +71,10 @@ class ImageGenEngine(BaseModel):
         from .denoise import QwenImage21DenoiseEngine
         from .text_encode import QwenImage21TextEncodeEngine
 
+        if turbo and negative:
+            logger.info("ImageGenEngine: turbo 不做 CFG,负面提示词不生效,已忽略",
+                        layer="ENGINES", component="ImageGenEngine")
+            negative = None
         keys = list(ratios or ["16:9"])
         sizes = {k: target_size(k, output_resolution) for k in keys}
         conds: list = []
@@ -88,7 +96,7 @@ class ImageGenEngine(BaseModel):
 
         # ② 去噪:逐画幅(尺寸不同,不能合批);transformer 只加载一次
         lat: dict[str, Any] = {}
-        with QwenImage21DenoiseEngine() as dn:
+        with QwenImage21DenoiseEngine(turbo=turbo) as dn:
             for k in keys:
                 # 管线内部只用这个值 resize 条件图(出图尺寸由 size 显式给定后不再看它),
                 # 必须与上面预 resize 同值 → TE 与去噪看到的条件图完全一致。
@@ -116,7 +124,7 @@ class ImageGenEngine(BaseModel):
                 if op:
                     res_out[k] = str(op)
 
-        logger.info("ImageGenEngine: %s %d 画幅 %s 步=%d 总耗时=%.1fs",
-                    "编辑" if conds else "文生图", len(keys), keys, steps, time.monotonic() - t0,
+        logger.info("ImageGenEngine: %s %d 画幅 %s turbo=%s 总耗时=%.1fs",
+                    "编辑" if conds else "文生图", len(keys), keys, turbo, time.monotonic() - t0,
                     layer="ENGINES", component="ImageGenEngine")
         return {"images": res_img, "outputs": res_out}

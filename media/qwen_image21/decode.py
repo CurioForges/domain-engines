@@ -21,7 +21,7 @@ from typing import Any, Optional
 from atelier_core.core import logger
 
 from ...base import BaseModel, load_local_first
-from ._common import REPO, model_dir
+from ._common import REPO, flatten_rgba, model_dir
 
 
 class QwenImage21DecodeEngine(BaseModel):
@@ -91,7 +91,12 @@ class QwenImage21DecodeEngine(BaseModel):
         if output:
             op = Path(output)
             op.parent.mkdir(parents=True, exist_ok=True)
-            pil.save(op, "JPEG", quality=95) if op.suffix.lower() in (".jpg", ".jpeg") else pil.save(op)
+            # 该 VAE 是**四通道**,解码产物 mode=RGBA;JPEG 不支持 alpha,直接存会
+            # KeyError: 'RGBA'(实测踩过)。合成按官方约定走白底,见 _common.flatten_rgba。
+            if op.suffix.lower() in (".jpg", ".jpeg"):
+                flatten_rgba(pil).save(op, "JPEG", quality=95)
+            else:
+                pil.save(op)
             res["output"] = op
         logger.info("QwenImage21DecodeEngine: 解码 %dx%d tiling=%s 耗时=%.1fs%s", w, h, tiling,
                     time.monotonic() - t0, f" → {Path(output).name}" if output else "",
