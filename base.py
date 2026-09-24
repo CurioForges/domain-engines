@@ -100,6 +100,8 @@ class _ThreadLocalStderr(_ThreadLocalStdout):
     _local: threading.local = threading.local()
 
 
+# set_executable 是 spawn 模块的全局状态(非 per-context),跨环境 spawn 须在此锁内设置+还原
+_SPAWN_EXEC_LOCK = threading.Lock()
 _PROXIES_INSTALLED = False
 _INSTALL_LOCK = threading.Lock()
 _STDOUT_PROXY: _ThreadLocalStdout | None = None
@@ -363,6 +365,17 @@ class BaseModel(Generic[_R], abc.ABC):
     # 重推理引擎子类置 True(载权重上 GPU):__enter__ 只在管线上下文内放行。
     # 标记须与静态识别(import 推理框架)一致——test_import_discipline 对拍执法。
     HEAVY_INFERENCE: bool = False
+
+    # 专属依赖环境名。空=用当前解释器(默认,现有引擎一律不动);非空=该引擎的重依赖与主环境
+    # **不可共存**(如 Qwen-Image-2.1 要 transformers>=5.17,而语音链钉死 4.52),
+    # 其子进程改用 ``<变体根>/.venvs/<ENV>/`` 那套解释器与包。
+    #
+    # 成立的前提(缺一失效):
+    #   · 引擎模块**顶层不得 import 重依赖**(torch/transformers/diffusers 等放方法内),
+    #     否则父进程光是 import 引擎类就会炸;
+    #   · 子环境须装 cloudpickle + atelier_core + torch(实例要在那边反序列化重建);
+    #   · 入参/返回仍须纯数据(既有硬约束)。
+    ENV: str = ""
 
     # 单实例峰值显存需求(GB,跨其占用的所有卡合计);0=未声明/轻量,不约束并发。
     # 用途:map_concurrent 据此判能否 per-card 复制多实例——若 > 单卡容量,该实例已属
@@ -663,12 +676,15 @@ class BaseModel(Generic[_R], abc.ABC):
         """spawn 一个常驻子进程:把**未加载的 self**(cloudpickle)送进去在那边载模型,
         之后 infer() 走 RPC。子进程原生崩溃只隔离在子进程,父进程(task-worker)存活。"""
         import multiprocessing as _mp
+        import multiprocessing.spawn as _mp_spawn
         import queue as _queue
 
         import cloudpickle
 
         mpctx = _mp.get_context("spawn")   # CUDA 必须 spawn
         req_q, res_q, log_q, ready_q = mpctx.Queue(), mpctx.Queue(), mpctx.Queue(), mpctx.Queue()
+        # 跨环境:本引擎声明了 ENV 则子进程换解释器 + 换 site-packages(缺一不可,见 env_paths)
+        child_py, child_sp = env_paths(self.ENV) if self.ENV else ("", "")
 
         self._in_worker = True                     # 子进程副本标记为"在 worker 内"→ 那边 __enter__ 进程内直载
         try:
@@ -680,9 +696,24 @@ class BaseModel(Generic[_R], abc.ABC):
                 "只应存轻量配置,勿在其中建锁/文件句柄/CUDA handle 等不可序列化对象") from e
         self._in_worker = False
 
-        proc = mpctx.Process(target=_mp_rpc_worker,
-                             args=(blob, req_q, res_q, log_q, ready_q), daemon=False)
-        proc.start()
+        # ⚠ multiprocessing 的 set_executable 是 **spawn 模块的全局状态**(实测:新建 context
+        # 也读同一个),不是 per-context。故"设置→起进程→还原"必须在全局锁内做,
+        # 否则两个不同 ENV 的引擎并发 spawn 会互相踩到对方的解释器。
+        with _SPAWN_EXEC_LOCK:
+            prev_exe = _mp_spawn.get_executable()
+            if child_py:
+                mpctx.set_executable(child_py)
+            try:
+                proc = mpctx.Process(
+                    target=_mp_rpc_worker,
+                    args=(blob, req_q, res_q, log_q, ready_q, child_sp), daemon=False)
+                proc.start()
+            finally:
+                if child_py:
+                    mpctx.set_executable(prev_exe)
+        if child_py:
+            logger.info("%s: 子进程走专属环境 ENV=%s %s", type(self).__name__, self.ENV, child_py,
+                        layer="ENGINES", component=type(self).__name__)
         self._sp_proc = proc
         self._sp_req_q, self._sp_res_q, self._sp_log_q = req_q, res_q, log_q
         # 单 worker 顺序处理:同实例多线程并发 infer 时,请求→响应须成对不交叉(否则结果错配)。
@@ -843,6 +874,7 @@ class BaseModel(Generic[_R], abc.ABC):
         (自管多卡),无法 per-card 复制 → 本方法**抛 RuntimeError 拒绝并发**,须改用单次 ``infer()``。
         """
         import multiprocessing as _mp
+        import multiprocessing.spawn as _mp_spawn
         import queue as _queue
 
         import cloudpickle
@@ -876,6 +908,8 @@ class BaseModel(Generic[_R], abc.ABC):
 
         work_blob = cloudpickle.dumps(work)   # 闭包也能送进子进程(标准 pickle 送不了 lambda)
         mpctx = _mp.get_context("spawn")       # CUDA 必须 spawn(fork 带不动 CUDA 上下文)
+        # 跨环境:声明了 ENV 则各 worker 换解释器 + 换 site-packages(与单次推理路径同一机制)
+        child_py, child_sp = env_paths(cls.ENV) if getattr(cls, "ENV", "") else ("", "")
         task_q = mpctx.Queue()
         for pair in enumerate(items):
             task_q.put(pair)
@@ -885,12 +919,22 @@ class BaseModel(Generic[_R], abc.ABC):
         load_lock = mpctx.Lock()   # 跨进程加载串行:防各进程同时解包权重撑爆 tmpfs + 同时抢显存
 
         def _spawn(wid: int) -> Any:                    # 起(或重启)第 wid 张卡的 worker
-            p = mpctx.Process(
-                target=_mp_worker,
-                args=(cls, device_ids[wid], init_kwargs, work_blob, task_q, result_q,
-                      log_q, cancel_evt, load_lock, wid),
-                daemon=False)
-            p.start()
+            # set_executable 是 spawn 模块全局状态(非 per-context)→ 设置+还原必须在锁内,
+            # 否则并发起不同 ENV 的引擎会互相踩(与 _enter_subprocess 同一处理)。
+            with _SPAWN_EXEC_LOCK:
+                prev_exe = _mp_spawn.get_executable()
+                if child_py:
+                    mpctx.set_executable(child_py)
+                try:
+                    p = mpctx.Process(
+                        target=_mp_worker,
+                        args=(cls, device_ids[wid], init_kwargs, work_blob, task_q, result_q,
+                              log_q, cancel_evt, load_lock, wid, child_sp),
+                        daemon=False)
+                    p.start()
+                finally:
+                    if child_py:
+                        mpctx.set_executable(prev_exe)
             return p
 
         procs = [_spawn(w) for w in range(len(device_ids))]
@@ -1124,6 +1168,62 @@ class BaseModel(Generic[_R], abc.ABC):
         """具体推理逻辑。【强制】无状态:禁改 self,仅局部变量。"""
 
 
+_ENV_BUILD_LOCK = threading.Lock()
+
+
+def _resolve_env(env: str) -> tuple[str, str] | None:
+    """环境名 → (解释器, site-packages);未就绪返回 None。约定位置 ``<变体根>/.venvs/<env>/``。"""
+    base = Path(__file__).resolve().parents[2] / ".venvs" / env
+    py = base / "bin" / "python"
+    sp = list(base.glob("lib/python*/site-packages"))
+    return (str(py), str(sp[0])) if py.exists() and sp else None
+
+
+def env_paths(env: str) -> tuple[str, str]:
+    """环境名 → (解释器路径, site-packages 路径);**不存在则当场按清单自建**。
+
+    自建而非报错的理由:环境缺失多半是部署漏跑一步,而这个缺失要到任务跑进该引擎时才暴露
+    (此时可能已耗掉十几分钟的转码/配音)。就地建好比中断整条任务划算。
+
+    建的过程**逐行实时进日志**(冷缓存下要下数 GB、耗时数分钟),否则看起来像卡死。
+    建完仍解析不到就显式抛错 —— 不静默回落主环境(那会让引擎在错误的依赖上跑出诡异结果)。
+    """
+    got = _resolve_env(env)
+    if got:
+        return got
+    with _ENV_BUILD_LOCK:
+        got = _resolve_env(env)          # 拿到锁后重查:可能已被前一个等锁者建好
+        if got:
+            return got
+        logger.info("专属依赖环境 %s 未就绪,开始自建(冷缓存下需数分钟)", env,
+                    layer="ENGINES", component="EnvBuild")
+        from .build_envs import build as _build_env
+        _build_env(env, emit=lambda line: logger.info("  uv | %s", line,
+                                                      layer="ENGINES", component="EnvBuild"))
+    got = _resolve_env(env)
+    if not got:
+        raise RuntimeError(
+            f"专属依赖环境 {env!r} 自建后仍不可用(期望 <变体根>/.venvs/{env}/)。"
+            f"该引擎的依赖与主环境不可共存,不能回落主环境跑 —— 请检查 "
+            f"src/engines/requirements-{env}.txt 与 uv 的可用性。")
+    return got
+
+
+def _rebind_site_packages(site_dir: str) -> None:
+    """把子进程继承来的**父环境** site-packages 换成本环境的 —— 跨环境 spawn 的关键一步。
+
+    spawn 协议会把父进程的 ``sys.path`` 打包进 preparation_data、在子进程启动时覆盖掉子进程
+    自己算出的路径。于是**光换解释器二进制没用**:实测 set_executable 指到另一个 venv 后,
+    解释器确实换了,但 diffusers 仍从父环境解析(0.39 而非子环境的 0.41.dev)。必须在 worker
+    入口显式掰回来。
+
+    只动 site-packages:仓库源码路径(src/…)两边共用同一份,必须保留。
+    """
+    import sys as _s
+    _s.path = [q for q in _s.path if "site-packages" not in q]
+    _s.path.insert(0, site_dir)
+
+
 # ── 进程级并发的模块级构件(须 top-level 才可被 spawn 子进程 import/pickle)──────────
 
 def _mp_default_work(engine: "BaseModel", item: Any) -> Any:
@@ -1161,14 +1261,22 @@ class _MpQueueLogHandler(logging.Handler):
 
 def _mp_worker(cls: type, device_id: Optional[int], init_kwargs: dict,
                work_blob: bytes, task_q: Any, result_q: Any,
-               log_q: Any, cancel_evt: Any, load_lock: Any, wid: int) -> None:
+               log_q: Any, cancel_evt: Any, load_lock: Any, wid: int,
+               site_dir: str = "") -> None:
     """spawn 子进程入口:独占一张卡,抢占式取 item、跑 ``work(engine, item)``,结果回传。
 
     进程隔离 = 各有自己的 CUDA 上下文 + Triton/Python 全局态,免疫线程级竞态。
     ``work`` 经 cloudpickle 传入(支持闭包);加载在 ``load_lock`` 下跨进程串行(载完即放锁,
     推理并行);日志摘掉本进程控制台、改经 mp 队列中继回主进程(避免双份 + 保真落库/SSE)。
+
+    ``site_dir`` 非空 = 该引擎声明了专属依赖环境,须在反序列化前换 site-packages
+    (与 _mp_rpc_worker 同理,见 _rebind_site_packages)。
     """
+    if site_dir:
+        _rebind_site_packages(site_dir)
     import queue as _queue
+    if site_dir:                    # 跨环境:必须在 import cloudpickle / 反序列化实例**之前**换路径,
+        _rebind_site_packages(site_dir)   # 否则引擎模块的重依赖会从父环境解析(见该函数文档)
     import traceback
 
     import cloudpickle
@@ -1213,7 +1321,7 @@ def _mp_worker(cls: type, device_id: Optional[int], init_kwargs: dict,
 
 
 def _mp_rpc_worker(self_blob: bytes, req_q: Any, res_q: Any,
-                   log_q: Any, ready_q: Any) -> None:
+                   log_q: Any, ready_q: Any, site_dir: str = "") -> None:
     """单次推理子进程入口:载入送来的(未加载)引擎实例,常驻服务 infer 请求。
 
     与 _mp_worker(批量)的区别:这里是**一个常驻实例 + RPC 循环**——模型每 context 只载一次、
@@ -1221,6 +1329,8 @@ def _mp_rpc_worker(self_blob: bytes, req_q: Any, res_q: Any,
     (不再嵌套 spawn)。原生崩溃(SIGABRT)直接带走本子进程,父进程从 res_q 超时+liveness 侦测到、
     抛干净错误,task-worker 存活。
     """
+    if site_dir:                    # 跨环境:必须在 import cloudpickle / 反序列化实例**之前**换路径,
+        _rebind_site_packages(site_dir)   # 否则引擎模块的重依赖会从父环境解析(见该函数文档)
     import traceback
 
     import cloudpickle

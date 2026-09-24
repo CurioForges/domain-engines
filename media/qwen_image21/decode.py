@@ -28,6 +28,8 @@ class QwenImage21DecodeEngine(BaseModel):
     """VAE 解码:潜变量 → 图。仅管线上下文可用。"""
 
     HEAVY_INFERENCE = True
+    ENV = "qwen21"          # 依赖与主环境不可共存:需 transformers>=5.17 + diffusers git main
+
     VRAM_GB = 6.0             # 权重仅 1.3G,余量全留给解码激活(独占,故不开 tiling)
 
     def __init__(self, device_id: Optional[int] = None) -> None:

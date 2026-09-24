@@ -28,6 +28,8 @@ class QwenImage21TextEncodeEngine(BaseModel):
     """Qwen3-VL 文本编码(bf16)→ prompt_embeds / mask / image_pad_mask(CPU)。仅管线上下文可用。"""
 
     HEAVY_INFERENCE = True
+    ENV = "qwen21"          # 依赖与主环境不可共存:需 transformers>=5.17 + diffusers git main
+
     # 权重 17G + 编码激活(实测单卡峰值 9.8G @1.06MP 条件图、10.2G @1.75MP,双卡合计约 20G)。
     # 声明值**超单卡容量**即基类的模型并行标记:map_concurrent 见状不会每卡起一个实例。
     VRAM_GB = 20.0
