@@ -80,14 +80,17 @@ class WhisperEngine(BaseModel):
         input_data: Union[str, Path],
         language:   Optional[str] = None,
         key_phrases: Optional[list[str]] = None,
+        detect_only: bool = False,
     ) -> dict:
         """全文件单次 ASR 推理，含 tempo 拉伸与时间戳还原。
 
         key_phrases=元数据抽出的主体专名(见 asr_context),给则作 initial_prompt 偏置
         识别器拼对生造/冷门专名(Whisper 原生上下文偏置手段)。
+        detect_only=True:只判语种不转写(官方 README 低层用法:前 30s → log-Mel → ``model.detect_language``)。
 
         Returns:
-            {"text": str, "segments": list[dict]}
+            {"text": str, "segments": list[dict]};detect_only 时
+            {"language": str, "language_probs": dict[str, float](前 10 名)}
         """
         import whisper
 
@@ -96,6 +99,13 @@ class WhisperEngine(BaseModel):
             raise FileNotFoundError(f"音频文件不存在: {local_path}")
 
         audio = whisper.load_audio(str(local_path))          # float32, 16kHz
+
+        if detect_only:
+            mel = whisper.log_mel_spectrogram(whisper.pad_or_trim(audio),
+                                              n_mels=self.model.dims.n_mels).to(self.model.device)
+            _, probs = self.model.detect_language(mel)
+            top = sorted(probs.items(), key=lambda kv: kv[1], reverse=True)[:10]
+            return {"language": top[0][0], "language_probs": {k: float(v) for k, v in top}}
 
         # 专名偏置:key_phrases 作 initial_prompt,让解码偏向这些拼写(仅注入词表,
         # 不产出为转录内容;Whisper prompt 上限约 224 token,拼成简短串即可)。

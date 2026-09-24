@@ -199,8 +199,16 @@ def hf_offline() -> Iterator[None]:
             mod = sys.modules.get(mod_name)
             if mod is not None and hasattr(mod, attr):
                 setattr(mod, attr, value)
-        from huggingface_hub.utils import reset_sessions
-        reset_sessions()                                         # 缓存的 session 挂着联网适配器,须重建
+        # 缓存的 session 挂着联网适配器,须重建。hf_hub 1.x 把 reset_sessions 改名成 close_session
+        # (0.x 只有前者、1.x 只有后者),两边都试;都没有就是 API 又变了,显式抛出别静默放过——
+        # 放过的后果是"离线"只改了常量、session 仍走网络,离线语义悄悄失效。
+        import huggingface_hub.utils as _hf_utils
+        _reset = getattr(_hf_utils, "reset_sessions", None) or getattr(_hf_utils, "close_session", None)
+        if _reset is None:
+            raise RuntimeError(
+                "huggingface_hub.utils 既无 reset_sessions 也无 close_session,无法重建 session;"
+                "离线上下文会失效,请对照当前 hf_hub 版本修正 hf_offline()")
+        _reset()
 
     for k in env_keys:
         os.environ[k] = "1"

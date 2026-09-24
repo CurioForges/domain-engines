@@ -1,18 +1,23 @@
-"""SingingDetectEngine: 逐语音单元判「唱歌 / 说话」(**BEATs iter3+**,AudioSet 音频打标,SOTA 级 mAP≈0.5)。
+"""SingingDetectEngine: 唱/说判别(**BEATs iter3+**,AudioSet 音频打标,SOTA 级 mAP≈0.5)。
 
-**判据(按决断力排序的优先级阈值级联)**:输入必须是 **VAD 有声段**(已保证人声)。用 **rapping / speech /
-music 三个单标签** 判决(见 ``_infer_impl`` 与阈值常量):① rapping 高 → 说唱(归唱段直通,独立优先门);
-② speech 低 → 唱(含清唱);③ speech 高 → 说;④ 中间带由 music 裁决。100 样本人工真值实测本级联 100%(94/94)。
-输入用**分离后的 vocals 轨**。⚠ 阈值全局固定、不随创作者自适应,存在边界漂移风险(见 memory
-``project_singing_detect_threshold``,未来按频道自校准解决)。
+**只做一件事**:给一个音频片段(一段,已由上游定好边界)出**官方四标签概率**——
+``{speech, singing, choir, rapping, music}``,概率经官方接口 ``self.model(wav, wav_lens)`` 取得。
+**引擎不判唱说**:比大小/阈值/边界都在管线算法层(``pipelines/video/units/voice_segment.py``:
+整轨能量切 → MFCC 变点 → 逐段送本引擎 → 四标签 argmax)。引擎只出模型概率(铁律:阈值住算法层)。
+
+⚠ **别拆池化层逐帧取概率**:官方微调头对 patch 维求 logits 均值后才 sigmoid,只有池化后的值受过训练
+监督;逐 patch 的 sigmoid 是未校准的内部量。且实测**节奏类标签依赖窗内上下文**——同一段说唱,官方整段
+输出 rapping=0.40,按 patch 拆开后逐帧只有 0.0005。(旧"滑窗逐帧扫描 + 阈值级联 + 本片自校准"整套已删:
+边界由平滑概率曲线定,系统性不准;现由算法层先定边界再整段判,见 memory project_singing_detect_threshold。)
+⚠ **切勿手搓前向**:``preprocess(source, fbank_mean=15.41663, fbank_std=6.55582)`` 的第二个位置参数是
+**fbank_mean 而非 wav_lens**(与 ``forward(wav, wav_lens, ...)`` 不同),误传会把归一化均值从 15.4 换成 1.0,
+特征整体平移、所有标签概率失真(曾据此得出"rapping 全片为 0"的错误结论)。
 
 - 走 **speechbrain 的 BEATs 实现**(``speechbrain.lobes.models.beats.BEATs``,已随 speechbrain 装):载
-  AudioSet-**微调**权重(cfg.finetuned_model=True → 内建 527 类 predictor 头),forward 直出 sigmoid 527 类概率
-  (等价 PANNs 的 clipwise_output)。权重:``checkpoints/beats/BEATs_iter3_plus_AS2M_finetuned_on_AS2M_cpt2.pt``
-  (~350MB,HF: WeiChihChen/…)。
-- GPU 重引擎(BEATs 载权重上 GPU,HEAVY_INFERENCE=True):批量走 ``map_concurrent``(每卡独立子进程);
-  单次推理默认也走子进程(故障隔离+显存回收),不 opt-out 进程内——GPU 权重引擎非"轻模型"(见基类
-  ``__init_subclass__`` 自审)。**输入须封顶**:BEATs 自注意力 O(L²),超长片直送爆内存(见 ``_MAX_INFER_SEC``)。
+  AudioSet-**微调**权重(cfg.finetuned_model=True → 内建 527 类 predictor 头),forward 直出 sigmoid 527 类概率。
+  权重:``checkpoints/beats/BEATs_iter3_plus_AS2M_finetuned_on_AS2M_cpt2.pt``(~350MB,HF: WeiChihChen/…)。
+- GPU 重引擎(HEAVY_INFERENCE=True):批量走 ``map_concurrent``(每卡独立子进程);单次推理默认也走子进程。
+  **输入须封顶**:BEATs 自注意力 O(L²),超长片直送爆内存(见 ``_MAX_INFER_SEC``)。
 """
 
 from __future__ import annotations
@@ -32,33 +37,15 @@ _TARGET_MIDS = {"speech": "/m/09x0r", "singing": "/m/015lz1", "choir": "/m/0l14j
 
 
 class SingingDetectEngine(BaseModel[dict]):
-    """BEATs iter3+ 唱/说判别(VAD 有声段 → 2D speech/music 判决)。仅管线上下文可用(重推理闸)。"""
+    """BEATs iter3+ 音频打标:一段音频 → 官方四标签概率(判定在算法层)。仅管线上下文可用(重推理闸)。"""
 
     HEAVY_INFERENCE = True     # 载权重上 GPU:base 闸 + 纪律测试对拍,仅 task 管线可用
     VRAM_GB = 1.5              # BEATs 单实例峰值
-    # SUBPROCESS_INFER 取默认(None→随 HEAVY_INFERENCE=走子进程):批量经 map_concurrent 各卡子进程,
-    # 单次推理也子进程隔离。曾误置 False 当"轻模型"塞进程内——GPU 权重非轻模型,已按基类自审纠正。
 
-    # 唱/说判决(**按决断力排序的优先级级联**,非"谁大用谁"对称竞争——后者实测只 94%,见下):
-    #   ① rapping >  RAP_SING          → 唱(说唱:归唱段直通不配音;独立优先门,**不与 speech 比大小**)
-    #   ② speech  <  SPEECH_SING       → 唱(非说话式发声,含清唱)
-    #   ③ speech  >= SPEECH_SPEAK      → 说(强说话式,叠音乐也是说话,要配音)
-    #   ④ 中间带                        → music>MUSIC_MIN → 唱,否则说
-    # 100 样本人工真值实测(BoredGamer+IsMHkddDNxk,剔纯音乐/分离泄露 6 → 94 段):**本级联 100%(94/94)**;
-    # "带子标签谁大用谁" max 93.6%/sum 94.7%(弱唱腔组打不过 speech、说唱 speech 天生高必输对称竞争)。
-    # 关键:唱说主判据是"**speech 低=没说话性**"这个**绝对阈值**(弱唱唱腔组≈0、比大小救不了,只有绝对门能抓);
-    # 说唱是"**rapping 高**"独立门(说唱 rapping≥0.21 vs 真唱/真说 ≤0.016,数量级鸿沟,阈值[0.02,0.20]随便取)。
-    # ⚠已知缺陷:阈值是**全局固定**的,不随创作者音色/语速/唱腔风格自适应 → **存在边界漂移风险**(见 memory
-    #   project_singing_detect_threshold);未来解法=按频道自校准(声纹+ASR 免费独立标签定"说话区",单类判直通)。
-    RAP_SING = 0.15           # rapping 高于此:判说唱→归唱段直通(说唱=念歌词,不配音;实测真唱/真说 rapping≤0.016)
-    SPEECH_SING = 0.25        # speech 低于此:铁定唱(真唱 ~0.02 稳过;说话最低 ~0.43 不会误入)
-    SPEECH_SPEAK = 0.60       # speech 高于此:铁定说
-    MUSIC_MIN = 0.25          # 中间带唱腔和声性下限(真唱 music~0.30 过;说话 music≤0.12 不过)
     _SR = 16000               # BEATs fbank 采样率
     _MIN_SAMPLES = _SR        # 最小安全输入长度(1 秒):极短单元循环平铺到此,免 patch 帧数不足
-    _MAX_INFER_SEC = 30.0     # 最大安全输入长度(秒):BEATs 自注意力 O(L²),超长片直送爆内存 OOM。
-    _MAX_SAMPLES = int(_MAX_INFER_SEC * _SR)   # 超此取**中央窗**判决(clip 级池化标签无需全片)——
-                              #   引擎对任何超长输入免疫(护 per-segment 漏网巨段 + 乐床合并长窗)。
+    _MAX_INFER_SEC = 30.0     # 整段模式的最大安全长度(秒):BEATs 自注意力 O(L²),超长片直送 OOM
+    _MAX_SAMPLES = int(_MAX_INFER_SEC * _SR)   # 超此取**中央窗**判决(clip 级池化标签无需全片)
     _SUBDIR = "beats"
     _WEIGHT = "BEATs_iter3_plus_AS2M_finetuned_on_AS2M_cpt2.pt"
     _REPO = "WeiChihChen/BEATs_iter3_plus_AS2M_finetuned_on_AS2M_cpt2"   # HF 公开仓,自动下载
@@ -92,12 +79,22 @@ class SingingDetectEngine(BaseModel[dict]):
         if missing:
             raise RuntimeError(f"BEATs label_dict 缺目标类: {missing}")
 
-    # ── 推理 ──────────────────────────────────────────────────────────────────
-    def _infer_impl(self, input_data: Union[str, Path, np.ndarray]) -> dict:
-        """一个 **VAD 有声段**(wav 路径 / 16kHz mono float32 数组)→ 判别结果 dict:
-        ``{is_singing: bool, speech: float, singing: float, choir: float, rapping: float, music: float}``。"""
-        import librosa
+    # ── 官方前向(唯一取概率的入口)────────────────────────────────────────────
+    def _probs(self, batch: "np.ndarray") -> "np.ndarray":
+        """``[B, T]`` 等长波形 → ``[B, 527]`` sigmoid 概率。**只走官方 forward**,不拆内部池化。"""
         import torch
+
+        with torch.no_grad():
+            x = torch.from_numpy(np.ascontiguousarray(batch, dtype="float32")).to(self.device)
+            wav_lens = torch.ones(x.shape[0], device=self.device)   # speechbrain 相对长度(等长窗=满长)
+            _feat, lprobs, _mask = self.model(x, wav_lens)          # 官方:池化后 sigmoid 的 527 类概率
+        return lprobs.detach().cpu().numpy()
+
+    # ── 推理 ──────────────────────────────────────────────────────────────────
+    def _infer_impl(self, input_data: Union[str, Path, "np.ndarray"]) -> dict:
+        """一段音频(wav 路径 / 16kHz mono float32 数组)→ ``{speech, singing, choir, rapping, music}``
+        官方标签概率。**不判唱说**:比大小与边界在管线算法层(见模块文档)。"""
+        import librosa
 
         if isinstance(input_data, np.ndarray):
             y = input_data.astype("float32")
@@ -106,8 +103,8 @@ class SingingDetectEngine(BaseModel[dict]):
             y = y.astype("float32")
 
         n = int(y.shape[0])
-        if n == 0:                        # 空段(不该发生:输入是 VAD 有声段)→ 中性默认判说话,不误当唱段丢配音
-            return {k: (1.0 if k == "speech" else 0.0) for k in _TARGET_MIDS} | {"is_singing": False}
+        if n == 0:                        # 空段(不该发生:边界由算法层定)→ 中性默认说话,不误当唱段丢配音
+            return {k: (1.0 if k == "speech" else 0.0) for k in _TARGET_MIDS}
         if n > self._MAX_SAMPLES:         # 防御:超长片取**中央窗**(clip 级池化标签无需全片)→ 免 O(L²) OOM
             off = (n - self._MAX_SAMPLES) // 2
             y = y[off: off + self._MAX_SAMPLES]
@@ -115,21 +112,5 @@ class SingingDetectEngine(BaseModel[dict]):
         if n < self._MIN_SAMPLES:         # 极短单元:循环平铺到最小长度(保谱内容,全局池化下等价,不像补零稀释)
             y = np.tile(y, -(-self._MIN_SAMPLES // n))[: self._MIN_SAMPLES]
 
-        with torch.no_grad():
-            x = torch.from_numpy(y[None, :]).to(self.device)
-            wav_lens = torch.ones(1, device=self.device)      # speechbrain 相对长度(单段=满长)
-            _feat, lprobs, _mask = self.model(x, wav_lens)    # 微调头返回 (特征, sigmoid 527 概率, mask)
-            clip = lprobs[0].detach().cpu().numpy()
-
-        sc = {k: float(clip[i]) for k, i in self._idx.items()}
-        sp, mu, rp = sc["speech"], sc["music"], sc["rapping"]
-        if rp > self.RAP_SING:               # 说唱:rapping 高 → 唱段直通(优先门,不与 speech 比大小)
-            sing = True
-        elif sp < self.SPEECH_SING:          # 非说话式发声 → 唱(含清唱)
-            sing = True
-        elif sp >= self.SPEECH_SPEAK:        # 强说话式 → 说(叠音乐也配音)
-            sing = False
-        else:                                # 中间带:唱腔和声性(music)裁决
-            sing = mu > self.MUSIC_MIN
-        sc["is_singing"] = sing
-        return sc
+        clip = self._probs(y[None, :])[0]
+        return {k: float(clip[i]) for k, i in self._idx.items()}

@@ -34,23 +34,22 @@ class SpeakerEngine(BaseModel):
         "max_speakers": None,
     }
 
-    # Pyannote 3.1 默认超参数（来自 config.yaml），在此基础上做精度调优。
-    # clustering.threshold: 余弦距离阈值，值越高越激进合并相似声音（默认 0.7046）
-    # clustering.min_cluster_size: 低于此帧数的 speaker 视为 ghost，自动丢弃（默认 12）
-    # segmentation.min_duration_off: 合并相邻发话段之间的最短静音（默认 0.0 = 不合并）
+    # **Pyannote 3.1 官方默认超参数**(config.yaml 原值,显式写出防上游默认漂移)。
+    # 曾调成 min_duration_off=0.5 / min_cluster_size=25 压幻影说话人,副作用是合并 0.5s 内的换人、吞无停顿短插话;
+    # 实测官方默认换人点召回更高(fb263054 57 vs 51 / 81)。幻影说话人改由 S02 在 diar ∩ 说话片段后收口
+    # (units.speaker_tracks.split_phantoms / absorb_phantoms),不在此调参。
     _DIARIZATION_PARAMS = {
         "clustering": {
             "method": "centroid",
-            "min_cluster_size": 25,   # 默认 12；提高可过滤仅出现数次的 ghost speaker
+            "min_cluster_size": 12,
             "threshold": 0.7045654963945799,
         },
         "segmentation": {
-            "min_duration_off": 0.5,  # 默认 0.0；合并 0.5s 内的相邻发话，减少碎片段
+            "min_duration_off": 0.0,
         },
     }
 
     # 后处理：短于此时长的说话人段合并到最近主说话人（双重保险）
-    _MIN_SEGMENT_SEC = 2.0
 
     def __init__(self, device_id: Optional[int] = None):
         """初始化说话人分离引擎。
@@ -139,7 +138,6 @@ class SpeakerEngine(BaseModel):
                 "speaker": speaker,
             })
 
-        local_segments = self._merge_short_segments(local_segments)
 
         # VAD 过滤：剔除语音占比 < 30% 的段（Demucs 分离不干净残留的背景乐/噪声）
         vad_intervals = get_speech_timestamps(local_audio_path)
@@ -168,7 +166,4 @@ class SpeakerEngine(BaseModel):
             "num_speakers": len(set(s["speaker"] for s in local_segments)),
             "vad_intervals": vad_intervals,
         }
-
-    def _merge_short_segments(self, segments: list[dict]) -> list[dict]:
-        return segments
 
