@@ -1,0 +1,28 @@
+# 专属依赖环境 qwen21 —— 供 ENV="qwen21" 的引擎在独立子进程里使用。
+#
+# **为何必须独立**:Qwen-Image-2.1 的 TE 是 Qwen3-VL,要 transformers>=5.17;而本域的语音链
+# (Whisper / LangId / wespeaker / pyannote / IndexTTS / BEATs)钉死 transformers==4.52.4。
+# 两者在同一环境无解——不是"未优化",是不可满足。故不并入 requirements.txt,单列一张清单,
+# 由 build_envs.py 建成 <变体根>/.venvs/qwen21/,引擎的 spawn 子进程换到该解释器上跑。
+#
+# **磁盘代价接近零**:torch 与主环境同版本,uv 以硬链接复用缓存(实测大 .so 的 nlink=2,
+# 块与 ~/.cache/uv 共享)。新增的只有版本不同的那几个包。
+#
+# 消费方式:不进变体 pyproject 的动态聚合(那是主环境的事),由 build_envs.py 单独 uv pip install。
+
+# ── 引导三件套:子进程要在这里反序列化引擎实例并写日志,缺一不可 ──────────────
+cloudpickle>=3.1
+atelier-core>=0.2.3
+torch==2.5.1              # 与主环境同版本 → uv 硬链接复用,不额外占盘
+torchvision==0.20.1
+
+# ── Qwen-Image-2.1 栈 ────────────────────────────────────────────
+# QwenImage21Pipeline 尚未进 diffusers 正式版,必须用 git;钉 commit 而非 main,
+# 避免上游改动静默改变出图行为(本轮全部实测都基于这个 commit)。
+diffusers @ git+https://github.com/huggingface/diffusers@0377f0c1b34e3ff313d41edad1bd79c2ed8bb5ec
+transformers>=5.17,<6     # Qwen3-VL 文本编码器所需;与主环境的 4.52.4 不可共存
+accelerate>=1.13          # device_map 跨卡分片(TE 17G、transformer 13.2G 均超单卡)
+peft>=0.21                # 加速 LoRA 的 load_lora_adapter 依赖它
+safetensors>=0.8
+pillow>=11
+numpy<2                   # 与 torch 2.5.1 栈一致

@@ -30,6 +30,8 @@ class QwenImage21DenoiseEngine(BaseModel):
     """transformer + VAE(仅编码用)→ 潜变量。仅管线上下文可用。"""
 
     HEAVY_INFERENCE = True
+    ENV = "qwen21"          # 依赖与主环境不可共存:需 transformers>=5.17 + diffusers git main
+
     # transformer 13.2G + vae 1.3G + 去噪激活(实测单卡峰值 12.1G,双卡合计约 18G);
     # 不含解码大块(已拆给解码引擎)。声明值**超单卡容量**即基类的模型并行标记。
     VRAM_GB = 18.0
@@ -147,7 +149,13 @@ class QwenImage21DenoiseEngine(BaseModel):
         try:
             # turbo:步数/sigmas/cfg 由 LoRA 的训练配置决定,**不接受调用方覆盖**——
             # 动低噪三节点会让每张图明显变软,开 CFG 官方明说"does not help"。
+            # 正常路径下上游(ImageGenEngine)已解析好,这里同值静默;若真收到别的值,
+            # 说明有调用方绕过了上游,显式告警而不是无声改写(否则日志会自相矛盾)。
             if self.turbo:
+                if (steps, cfg) != (TURBO_STEPS, 1.0):
+                    logger.warning("QwenImage21DenoiseEngine: turbo 锁定 步=%d cfg=1.0,"
+                                   "忽略传入的 步=%d cfg=%.1f", TURBO_STEPS, steps, cfg,
+                                   layer="ENGINES", component="QwenImage21DenoiseEngine")
                 steps, cfg = TURBO_STEPS, 1.0
             kw: dict[str, Any] = {"output_type": "latent", "return_dict": False,
                                   "num_inference_steps": int(steps), "true_cfg_scale": float(cfg),

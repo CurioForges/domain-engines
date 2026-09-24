@@ -24,7 +24,7 @@ from atelier_core.core import logger
 
 from ...base import BaseModel
 from ._common import (COND_RESOLUTION_MAX, DECODE_TILING_MP, NEG, OUTPUT_RESOLUTION,
-                      resize_conditions, target_size)
+                      TURBO_STEPS, resize_conditions, target_size)
 
 
 class ImageGenEngine(BaseModel):
@@ -32,6 +32,10 @@ class ImageGenEngine(BaseModel):
 
     HEAVY_INFERENCE = True     # 内部按需起三个重引擎
     VRAM_GB = 0.0              # 自身不载权重;显存由子引擎各自声明
+    # 本编排器**自身**也要那套依赖:它算出图尺寸时用的是官方 calculate_dimensions
+    # (刻意引用官方实现以免尺寸口径分叉,见 _common),而那在主环境里不存在。
+    # 所以它和三个子引擎同属 qwen21 环境,不是"只编排不碰依赖"的纯壳。
+    ENV = "qwen21"
 
     def _load_impl(self, device_id: Optional[str] = None) -> None:
         self.model = True
@@ -71,6 +75,13 @@ class ImageGenEngine(BaseModel):
         from .denoise import QwenImage21DenoiseEngine
         from .text_encode import QwenImage21TextEncodeEngine
 
+        if turbo and (steps, cfg) != (TURBO_STEPS, 1.0):
+            # turbo 的步数/sigmas/cfg 由 LoRA 训练配置锁死,不可调(动低噪节点会让每张图明显变软,
+            # 开 CFG 官方明说无用)。**在此就地解析**而不是让下游默默改写 —— 否则入口日志会打出
+            # 调用方传的 40 步、出口打 6 步,同一次推理两行日志自相矛盾。
+            logger.info("ImageGenEngine: turbo 锁定 步=%d cfg=1.0(忽略传入的 步=%d cfg=%.1f)",
+                        TURBO_STEPS, steps, cfg, layer="ENGINES", component="ImageGenEngine")
+            steps, cfg = TURBO_STEPS, 1.0
         if turbo and negative:
             logger.info("ImageGenEngine: turbo 不做 CFG,负面提示词不生效,已忽略",
                         layer="ENGINES", component="ImageGenEngine")
