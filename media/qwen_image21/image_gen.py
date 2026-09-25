@@ -108,11 +108,14 @@ class ImageGenEngine(BaseModel):
         # ② 去噪:逐画幅(尺寸不同,不能合批);transformer 只加载一次
         lat: dict[str, Any] = {}
         with QwenImage21DenoiseEngine(turbo=turbo) as dn:
-            for k in keys:
+            for i, k in enumerate(keys):
                 # 管线内部只用这个值 resize 条件图(出图尺寸由 size 显式给定后不再看它),
                 # 必须与上面预 resize 同值 → TE 与去噪看到的条件图完全一致。
+                # **每画幅独立抽签**:seed + i。种子决定构图倾向(实测:同一底图同一提示词,
+                # 换种子能让标题从小字变成大字带底板),若四个画幅共用一个种子,一次坏抽签
+                # 就让四张一起坏;各自偏移则彼此独立,整批全废的概率大幅下降。
                 lat[k] = dn.infer(images=conds or None, size=sizes[k], steps=steps, cfg=cfg,
-                                  seed=seed, output_resolution=cond_res, **emb)
+                                  seed=int(seed) + i, output_resolution=cond_res, **emb)
 
         # ③ 解码:逐画幅;VAE 只加载一次。**tiling 由出图尺寸显式决定**——独占整卡也不够:
         # 解码的单次大块激活在 3.69MP 时要 3.96GiB 连续显存,实测爆卡。决定放在编排层而不是
