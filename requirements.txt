@@ -82,6 +82,13 @@ timm>=1.0.29
 # 钉 2.2.1:引擎只用官方 split() 调用;threshold 默认值(-sm=0.25)/长度约束等行为随版本变化,升级须重跑引擎稳定性测试。
 wtpsplit==2.2.1
 
+# ── 语速分析(media/speech_rate.py:De Jong & Wempe 音节核检测)──────
+# Praat 的 C++ Python 绑定。论文原实现就是 Praat 脚本,F0 浊音校验直接调它的自相关法
+# (To Pitch (ac)),既忠于原文又比 librosa.pyin 快 167×(实测 1260ms → 7.5ms/条;
+# pyin 的 Viterbi 轨迹平滑是纯 Python,占 99% 耗时)。
+# 依赖闭包只有 numpy,不碰 torch/transformers 等按 CUDA 锁死的栈(dry-run 已验:只装它自己)。
+praat-parselmouth>=0.4.7
+
 # ── LLM 调用(引擎 llm 簇:本地 ollama + 云端 openai 兼容端点)────
 ollama>=0.1.6
 openai>=3.0.0
