@@ -135,54 +135,38 @@ def voice_ref_score(samples: np.ndarray, sr: int, *,
     return voice_ref_components(samples, sr, dur_sweet=dur_sweet,
                                 level_sweet=level_sweet)["score"]
 
+def speech_rate(samples: np.ndarray, sr: int) -> float:
+    """估算语速(音节/秒),**无需 ASR** —— 委托 [[speech_rate]] 模块的发音速率(扣除停顿)。
 
-def speech_rate(samples: np.ndarray, sr: int, *,
-                frame: float = 0.025, hop: float = 0.010,
-                min_syllable_gap: float = 0.12, prominence_db: float = 3.0,
-                voiced_floor_db: float = 25.0) -> float:
-    """估算语速(音节/秒),**无需 ASR**——能量包络的音节核峰计数 / 有声时长。
+    **本函数不再自带实现**(铁律#1):原先这里有一份"轻量版 De Jong-Wempe"启发式,与
+    ``media/speech_rate.py`` 的完整实现并存 = 两套口径。实测 600 条真人声样本(真值=汉字数/
+    净发音时长),旧启发式系统性高估 28.2%、与真值相关仅 r=0.33,且**几乎所有候选都落进
+    speech_rate_score 的甜区 (3.0,7.0) → 该评分项形同虚设**;完整实现偏差 +3.3%、r=0.78。
+    故整份删除改为委托,S02 与 S05 共用同一口径。
 
-    轻量版 De Jong-Wempe:逐帧 RMS(dB)→ 有声帧(峰值 -voiced_floor_db 内)→ 平滑包络上找显著
-    局部峰(相对邻谷突起 ≥ prominence_db、峰间距 ≥ min_syllable_gap≈上限语速)= 音节核。返回
-    峰数/有声秒。纯启发式(非精确测速,仅供参考选型偏好自然语速);太短/无声返回 0。"""
+    参数只留 ``samples``/``sr``:旧的 prominence_db/min_syllable_gap 等是那套启发式的调参旋钮,
+    随实现一并移除(唯一调用方 s02_speaker_tracks 本就只传位置参数)。
+    测不出(太短/无声/无音节核)返回 0.0,与旧行为一致 —— ``speech_rate_score`` 据此给中性分。
+    """
+    from .speech_rate import analyze
+
     x = np.asarray(samples, dtype=np.float32)
     if x.ndim > 1:
         x = x.mean(axis=1)
     if sr <= 0 or x.size < int(0.25 * sr):
         return 0.0
-    win, hp = max(1, int(frame * sr)), max(1, int(hop * sr))
-    nf = 1 + (x.size - win) // hp
-    if nf < 5:
+    try:
+        return float(analyze(x, sr).articulation_rate)
+    except Exception:  # noqa: BLE001 — 打分是择优辅助,测不出就交给中性分,不该拖垮选参考
         return 0.0
-    idx = np.arange(win)[None, :] + hp * np.arange(nf)[:, None]
-    rms = np.sqrt((x[idx] ** 2).mean(axis=1) + 1e-12)
-    db = 20.0 * np.log10(rms + 1e-9)
-    peak = float(db.max())
-    voiced = db >= (peak - voiced_floor_db)
-    voiced_sec = float(voiced.sum()) * (hp / sr)
-    if voiced_sec < 0.3:
-        return 0.0
-    env = np.convolve(db, np.ones(3) / 3.0, mode="same")            # 3 帧平滑
-    gap = max(1, int(min_syllable_gap * sr / hp))
-    loc = np.where((env[1:-1] > env[:-2]) & (env[1:-1] >= env[2:]))[0] + 1  # 局部极大候选
-    order = loc[np.argsort(env[loc])[::-1]]                          # 高峰优先(贪心保最小峰距)
-    taken = np.zeros(nf, dtype=bool)
-    count = 0
-    for k in order:
-        if not voiced[k]:
-            continue
-        lo, hi = max(0, k - gap), min(nf, k + gap + 1)
-        if env[k] - float(env[lo:hi].min()) < prominence_db:        # 突起不够 → 非音节核
-            continue
-        if taken[lo:hi].any():                                       # 距已选峰太近 → 跳
-            continue
-        taken[k] = True
-        count += 1
-    return count / max(voiced_sec, 1e-6)
 
 
-def speech_rate_score(rate: float, *, sweet: tuple[float, float] = (3.0, 7.0)) -> float:
-    """语速正常度 ∈[0,1]:落 sweet 带满分,偏离两侧线性/反比降;rate=0(测不出)→ 中性 0.5。"""
+def speech_rate_score(rate: float, *, sweet: tuple[float, float] = (4.0, 7.0)) -> float:
+    """语速正常度 ∈[0,1](音节/秒):落 sweet 带满分,偏离两侧线性/反比降;rate=0(测不出)→ 中性 0.5。
+
+    下限 3.0→4.0(2026-09-26):旧下限配的是 ``speech_rate`` 那份系统性高估 28% 的启发式,
+    换成准确测量后 3.0 太松——实测真人声中位 4.06、p10 2.74,下限 3.0 等于把偏慢的候选
+    也判满分。抬到 4.0 让"明显偏慢"的参考真正被扣分。"""
     if rate <= 0:
         return 0.5
     lo, hi = sweet

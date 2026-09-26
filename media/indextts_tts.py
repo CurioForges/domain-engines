@@ -88,6 +88,19 @@ class IndexTTSEngine(BaseModel):
     _TTS_RUNAWAY_MULT = 2.5       # 实际 > 期望×此 → 判跑飞
     _TTS_RUNAWAY_MIN = 8.0        # 跑飞判定绝对下限(秒):短于此不判(短文本估计不稳)
     _TTS_MAX_RETRY = 2           # 跑飞最多重试次数(仍跑飞则用最短的一次)
+    # ── 语速自检(内建):跑飞护栏只管"吐得太长",管不到"字都对、就是念得拖沓"。
+    # 用音节核检测(media/speech_rate.py,De Jong & Wempe)量**发音速率**(扣除停顿),
+    # 低于目标即按比例收紧 duration_factor 重合成。目标 4.0 音节/秒:实测真人声中位 4.06,
+    # 低于 4 主观上已明显拖沓。**注意与 _TTS_CHARS_PER_SEC(4.0)无关**——那是按文本量估
+    # 期望时长的粗口径(含停顿),这里是音频实测的纯发音速率,两者同值属巧合。
+    _TTS_MIN_RATE = 4.0           # 目标发音速率(音节/秒),低于此触发重合成
+    _TTS_RATE_MAX_FIX = 2         # 语速修正最多重合成次数(每次按实测比例收紧 df)
+    # duration_factor 有 0.5 的硬下限(引擎侧),实测最慢的短句压到底仍只有 2.7–3.7 音节/秒、
+    # 够不到目标 → 残差交给 ffmpeg 直接调总长(rubberband 保音高,与 S08 对齐用的同一条路径)。
+    # **这是兜底不是主力**:生成层面压缩(df)音质优于事后变速,能用 df 解决的绝不走这里。
+    # 下限 0.6:df 已承担大部分压缩,残差实测只需 0.67–0.92;压过 0.6(>1.67×)听感开始发飘,
+    # 撞到即告警并只压到 0.6,不再追求达标(显式失败,不静默做出难听的东西)。
+    _TTS_TEMPO_FLOOR = 0.6        # 事后变速的最短压缩比(相对原时长)
     # 尾静音裁切(IndexTTS 偶发在结尾吐大段死静音,实录一句 7s 语音后拖 13s 静音,骗过跑飞护栏)。
     # **极保守,专治异常大段静音**:尾静音 ≤_TAIL_TRIM_ABOVE 一律不动(正常输出尾 <0.3s,杜绝过切);
     # 超阈才裁到"最后有声 +_TAIL_PAD",且切点落深静音区 + _TAIL_FADE 淡出(防硬切爆音)。
@@ -295,37 +308,119 @@ class IndexTTSEngine(BaseModel):
                 torch.cuda.manual_seed_all(int(seed))
 
         self._infer_progress_hint = "GPT 推理"
-        # 跑飞护栏:实际时长远超按文本量估的期望 → 判 IndexTTS 循环/退化,重试(采样随机);仍跑飞用最短一次。
-        cap = max(self._TTS_RUNAWAY_MIN, self._expected_dur(text) * self._TTS_RUNAWAY_MULT)
-        tmp = output_path.with_suffix(".try.wav")
-        best_dur: float | None = None
+        synth = dict(ref=str(ref_path), text=text, lang=lang, emo=emo_path, alpha=emo_alpha)
+
+        # ── 输出自检 ①:跑飞(太长)────────────────────────────────────────
+        best_dur = self._synth_guarded(synth, df, output_path)
+
+        # ── 输出自检 ②:语速太慢 ────────────────────────────────────────
+        # 跑飞护栏只管"吐得太长",管不到"字都对、就是念得拖沓"。用音节核检测量**发音速率**
+        # (扣除停顿,见 media/speech_rate.py),低于目标就按比例收紧 duration_factor 重合成。
+        # 为何是发音速率而非总语速:停顿多不该靠压语速去治(那会把话说快、停顿还在),
+        # 二者需要不同处置,这里只管"念得慢"这一种。
+        rate = self._measure_rate(output_path)
+        for _ in range(self._TTS_RATE_MAX_FIX):
+            if rate <= 0 or rate >= self._TTS_MIN_RATE:
+                break
+            # df 缩放 mel 目标长度 → 时长近似按 df 等比缩放,故速率近似按 1/df 变化。
+            # 要把 rate 拉到 MIN_RATE,需要的新 df = 当前 df × (rate / 目标)。
+            new_df = max(0.5, df * (rate / self._TTS_MIN_RATE))
+            if new_df >= df - 1e-3:          # 已在下限 0.5,压不动了 —— 硬约束,不是失败
+                logger.info("IndexTTS 语速 %.2f 音节/秒 低于目标 %.1f,但 duration_factor 已达下限 "
+                            "0.5,无法再压(文本 %d 字)", rate, self._TTS_MIN_RATE, len(text),
+                            layer="ENGINES")
+                break
+            cand = output_path.with_suffix(".rate.wav")
+            cand_dur = self._synth_guarded(synth, new_df, cand)
+            cand_rate = self._measure_rate(cand)
+            logger.info("IndexTTS 语速修正:%.2f → %.2f 音节/秒(目标 %.1f)df %.3f→%.3f 文本 %d 字",
+                        rate, cand_rate, self._TTS_MIN_RATE, df, new_df, len(text), layer="ENGINES")
+            if cand_rate > rate:             # 只在**确实变快**时采纳,否则保留原take(重合成有随机性)
+                cand.replace(output_path)
+                best_dur, rate, df = cand_dur, cand_rate, new_df
+            else:
+                cand.unlink(missing_ok=True)
+                break
+
+        # ── 输出自检 ③:df 压不动的残差,用 ffmpeg 直接调总长 ──────────────
+        # 走到这里 = 重合成已尽力(df 触底或不再变快)仍偏慢。整条等比压缩:发音时长与总时长
+        # 同比缩短 → 发音速率按 1/ratio 上升,不需要单独处理停顿。
+        if 0 < rate < self._TTS_MIN_RATE and best_dur > 0:
+            ratio = rate / self._TTS_MIN_RATE
+            if ratio < self._TTS_TEMPO_FLOOR:
+                logger.warning("IndexTTS 语速 %.2f 需压到 %.2f× 才达标,超出事后变速下限 %.2f → "
+                               "只压到下限(文本 %d 字)", rate, ratio, self._TTS_TEMPO_FLOOR,
+                               len(text), layer="ENGINES")
+                ratio = self._TTS_TEMPO_FLOOR
+            best_dur = self._fit_duration(output_path, best_dur * ratio, rate)
+
+        # 音频后处理仅保留**异常尾静音裁切**(见 _trim_tail_silence,极保守只治偶发大段死静音);
+        # 其余后处理(裁语速/呼吸声等)仍不做——引擎出接近裸的合成音频。
+        return {"path": str(output_path), "duration": float(best_dur or 0.0)}
+
+    def _fit_duration(self, path: Path, target_dur: float, rate_before: float) -> float:
+        """rubberband 把 ``path`` 等比压到 target_dur(保音高),原地替换。返回实际时长。
+
+        失败不抛:变速是兜底增强,坏了应保留原产出而不是让整句合成失败(原时长照常返回)。
+        """
+        from .ffmpeg_tools import FfmpegTools
+
+        tmp = path.with_suffix(".fit.wav")
+        try:
+            FfmpegTools.fit_audio_duration(path, tmp, target_dur)
+            tmp.replace(path)
+            after = self._measure_rate(path)
+            logger.info("IndexTTS 事后变速:%.2f → %.2f 音节/秒(目标 %.1f)时长 →%.2fs",
+                        rate_before, after, self._TTS_MIN_RATE, target_dur, layer="ENGINES")
+            return float(target_dur)
+        except Exception as exc:  # noqa: BLE001
+            tmp.unlink(missing_ok=True)
+            logger.warning("IndexTTS 事后变速失败,保留原产出:%s", exc, layer="ENGINES")
+            return float(sf.info(str(path)).duration)
+
+    def _synth_guarded(self, synth: dict, df: float, out_path: Path) -> float:
+        """合成一次并过跑飞护栏(内部重试),产物落 ``out_path``,返回其时长(秒)。
+
+        抽成方法是为了让语速自检能**用同一条路径**重合成——否则修正产出会绕过跑飞护栏,
+        变成"治好了慢、放进来一个跑飞"(单一逻辑)。
+        """
+        cap = max(self._TTS_RUNAWAY_MIN, self._expected_dur(synth["text"]) * self._TTS_RUNAWAY_MULT)
+        tmp = out_path.with_suffix(".try.wav")
+        best: float | None = None
         for attempt in range(self._TTS_MAX_RETRY + 1):
             with self._quiet_wetext_loggers():
                 self.model.infer(
-                    spk_audio_prompt=str(ref_path),
-                    text=text,
+                    spk_audio_prompt=synth["ref"],
+                    text=synth["text"],
                     output_path=str(tmp),
-                    lang=lang,
-                    emo_audio_prompt=emo_path,
-                    emo_alpha=emo_alpha if emo_path else 0.8,
+                    lang=synth["lang"],
+                    emo_audio_prompt=synth["emo"],
+                    emo_alpha=synth["alpha"] if synth["emo"] else 0.8,
                     duration_factor=df,
                 )
             self._trim_tail_silence(tmp)   # 先裁异常尾静音 → dur 反映**有效语音**长度,跑飞护栏不再被尾静音骗
             dur = len(sf.read(str(tmp))[0]) / sf.info(str(tmp)).samplerate
-            if dur <= cap or best_dur is None or dur < best_dur:   # 合格 / 目前最短 → 存为产出
-                tmp.replace(output_path)
-                best_dur = dur
+            if dur <= cap or best is None or dur < best:   # 合格 / 目前最短 → 存为产出
+                tmp.replace(out_path)
+                best = dur
             else:
                 tmp.unlink(missing_ok=True)
             if dur <= cap:
                 break
             logger.warning("IndexTTS 跑飞:文本 %d 字 期望≈%.1fs 实 %.1fs(>门 %.1fs)→ 重试 %d/%d",
-                           len(text), self._expected_dur(text), dur, cap, attempt + 1,
-                           self._TTS_MAX_RETRY, layer="ENGINES")
+                           len(synth["text"]), self._expected_dur(synth["text"]), dur, cap,
+                           attempt + 1, self._TTS_MAX_RETRY, layer="ENGINES")
+        return float(best or 0.0)
 
-        # 音频后处理仅保留**异常尾静音裁切**(见 _trim_tail_silence,极保守只治偶发大段死静音);
-        # 其余后处理(裁语速/呼吸声等)仍不做——引擎出接近裸的合成音频。
-        return {"path": str(output_path), "duration": float(best_dur or 0.0)}
+    @staticmethod
+    def _measure_rate(path: Path) -> float:
+        """测该音频的发音速率(音节/秒,扣除停顿)。测不出返回 0.0(调用方据此跳过修正)。"""
+        from .speech_rate import analyze_file
+        try:
+            return float(analyze_file(path).articulation_rate)
+        except Exception as exc:  # noqa: BLE001 — 自检失败不该让合成失败,降级为"不修正"
+            logger.warning("IndexTTS 语速自检失败,跳过修正:%s", exc, layer="ENGINES")
+            return 0.0
 
     def _release_resources(self) -> None:
         # getattr 兜底:__init__ 若在 super().__init__() 前抛错,self.model 未设,
