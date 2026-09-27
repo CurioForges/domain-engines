@@ -1,14 +1,17 @@
-"""语义无损切分预测器 —— 基于 spaCy 依存句法分析。
-(自 src/engines/split_predictor.py 移植,业务逻辑零改动;模型根目录硬编码
-checkpoints/——对齐旧 config.toml [models] 生产实值,纯引擎不够 config。)
+"""语义无损切分预测器 —— 基于 spaCy 依存句法分析。CPU 轻引擎 ``SplitPredictorEngine``。
+(自 src/engines/split_predictor.py 移植;2026-09-27 按铁律 5「引擎按设备分级,一律不常驻」封装为
+CPU_ONLY 引擎类——此前 spaCy 模型存进模块级 ``_spacy_cache`` 永不释放。打分逻辑零改动。)
 
-当 ASR 产出的片段超过 max_duration 且无句终标点时，
-利用 POS + DEP 标签评估每个词边界的"切分安全分数"，
-选择语法耦合度最低的位置切断，避免在冠词-名词、
-助动词-实义动词、介词-宾语等紧密结构中间断句。
+当 ASR 产出的片段过长且无句终标点时,利用 POS + DEP 标签评估每个词边界的"切分安全分数",
+选择语法耦合度最低的位置切断,避免在冠词-名词、助动词-实义动词、介词-宾语等紧密结构中间断句。
 
-依赖：spacy >= 3.7（可选）。如果不可用则由调用方回退到
-_FUNC_WORDS 黑名单方式。
+用法::
+
+    if SplitPredictorEngine.supports(lang):          # 纯文件检查,不载模型
+        with SplitPredictorEngine(lang) as sp:
+            scores = sp.score_boundaries(words)
+
+依赖 spacy >= 3.7 + ``<models_dir>/spacy/<模型名>``;不支持的语种由调用方回退(不打分)。
 """
 
 from __future__ import annotations
@@ -16,8 +19,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from atelier_core.core import logger
-from ..base import models_dir
+from ..base import BaseModel, models_dir
 
 # ---------------------------------------------------------------------------
 # 二级目录名（模型根目录由 config.toml [models].models_dir 决定）
@@ -53,118 +55,6 @@ _LANG_TO_MODEL: dict[str, str] = {
     "mk": "mk_core_news_sm",
     "sl": "sl_core_news_sm",
 }
-
-# 预装模型列表（安装时下载）
-PREINSTALL_LANGS = ("en", "de", "fr", "es", "it", "pt", "ru", "zh", "ja", "ko")
-
-# ---------------------------------------------------------------------------
-# 模块级缓存
-# ---------------------------------------------------------------------------
-_spacy_available: bool | None = None  # None=未检测
-_spacy_cache: dict[str, Any | None] = {}  # lang -> nlp | None
-
-
-def _check_spacy() -> bool:
-    """延迟检测 spaCy 是否可用。"""
-    global _spacy_available
-    if _spacy_available is None:
-        try:
-            import spacy  # noqa: F401
-            _spacy_available = True
-        except ImportError:
-            _spacy_available = False
-            logger.warning(
-                "spaCy 未安装，切分预测器不可用，将回退到功能词黑名单",
-                layer="MODEL", component="SplitPredictor",
-            )
-    return _spacy_available
-
-
-def _load_model(lang: str) -> Any | None:
-    """从 <models_dir>/spacy/<model_name> 加载并缓存指定语言的 spaCy 模型。"""
-    if lang in _spacy_cache:
-        return _spacy_cache[lang]
-
-    model_name = _LANG_TO_MODEL.get(lang)
-    if model_name is None:
-        logger.debug(
-            "语言 %s 无对应 spaCy 模型，跳过", lang,
-            layer="MODEL", component="SplitPredictor",
-        )
-        _spacy_cache[lang] = None
-        return None
-
-    local_model_path = models_dir() / _SPACY_SUBDIR / model_name
-
-    if not local_model_path.exists():
-        logger.warning(
-            "spaCy 模型 %s 未找到，请运行 preload_models() 下载", model_name,
-            layer="MODEL", component="SplitPredictor",
-        )
-        _spacy_cache[lang] = None
-        return None
-
-    try:
-        import spacy
-        nlp = spacy.load(str(local_model_path))
-        _spacy_cache[lang] = nlp
-        logger.info(
-            "已加载 spaCy 模型: %s", model_name,
-            layer="MODEL", component="SplitPredictor",
-        )
-        return nlp
-    except Exception as exc:
-        logger.warning(
-            "spaCy 模型 %s 加载失败: %s", model_name, exc,
-            layer="MODEL", component="SplitPredictor",
-        )
-        _spacy_cache[lang] = None
-        return None
-
-
-def preload_models(langs: tuple[str, ...] = PREINSTALL_LANGS) -> None:
-    """下载缺失的 spaCy 模型到 checkpoints/spacy/ 并预热缓存。"""
-    if not _check_spacy():
-        return
-
-    import spacy
-    import subprocess
-    import sys
-
-    spacy_dir = models_dir() / _SPACY_SUBDIR
-    spacy_dir.mkdir(parents=True, exist_ok=True)
-
-    for lang in langs:
-        model_name = _LANG_TO_MODEL.get(lang)
-        if model_name is None:
-            continue
-        local_model_path = spacy_dir / model_name
-        if not local_model_path.exists():
-            logger.info(
-                "下载 spaCy 模型: %s → %s", model_name, local_model_path,
-                layer="MODEL", component="SplitPredictor",
-            )
-            try:
-                subprocess.check_call(
-                    [sys.executable, "-m", "spacy", "download", model_name],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                )
-                nlp = spacy.load(model_name)
-                nlp.to_disk(str(local_model_path))
-                logger.info(
-                    "已保存 spaCy 模型: %s → %s", model_name, local_model_path,
-                    layer="MODEL", component="SplitPredictor",
-                )
-            except Exception as exc:
-                logger.warning(
-                    "spaCy 模型 %s 下载失败: %s", model_name, exc,
-                    layer="MODEL", component="SplitPredictor",
-                )
-                continue
-        if lang not in _spacy_cache:
-            _load_model(lang)
-
 
 # ---------------------------------------------------------------------------
 # Token 对齐：spaCy tokens ↔ WhisperX words
@@ -342,10 +232,7 @@ def _score_comma(left_tokens: list) -> float:
 
 
 class SplitPredictor:
-    """基于 spaCy 依存句法的切分点预测器。
-
-    实例按语言创建，通过 ``get_predictor(lang)`` 工厂获取。
-    """
+    """基于 spaCy 依存句法的切分点预测器(纯逻辑,持有传入的 nlp;由 SplitPredictorEngine 在子进程内构造)。"""
 
     def __init__(self, nlp: Any, lang: str) -> None:
         self._nlp = nlp
@@ -469,20 +356,48 @@ class SplitPredictor:
 
 
 # ---------------------------------------------------------------------------
-# 工厂函数
+# 引擎
 # ---------------------------------------------------------------------------
 
 
-def get_predictor(lang: str) -> SplitPredictor | None:
-    """获取指定语言的切分预测器（带缓存）。
+class SplitPredictorEngine(BaseModel):
+    """spaCy 依存句法切分打分。CPU 推理,子进程屏蔽 GPU;一个 with 内多次打分复用一次载入,用完即释放。"""
 
-    如果 spaCy 不可用或语言模型加载失败，返回 None。
-    """
-    if not _check_spacy():
-        return None
+    CPU_ONLY = True
+    RAM_GB = 0.5                 # 实测子进程峰值 RSS 0.48G(en_core_web_sm,10 窗×60 词)
 
-    nlp = _load_model(lang)
-    if nlp is None:
-        return None
+    def __init__(self, lang: str) -> None:
+        super().__init__()
+        self.lang = lang
 
-    return SplitPredictor(nlp, lang)
+    @staticmethod
+    def _model_path(lang: str) -> Path | None:
+        name = _LANG_TO_MODEL.get(lang)
+        return models_dir() / _SPACY_SUBDIR / name if name else None
+
+    @classmethod
+    def supports(cls, lang: str) -> bool:
+        """该语种能否打分:spaCy 已安装 + 本地有对应 sm 模型。纯检查,不载模型、不留状态。"""
+        import importlib.util
+        p = cls._model_path(lang)
+        return bool(p is not None and p.exists() and importlib.util.find_spec("spacy") is not None)
+
+    def _describe_model(self) -> str:
+        return _LANG_TO_MODEL.get(self.lang, f"spacy:{self.lang}")
+
+    def _load_impl(self, device_id: str | None = None) -> None:
+        p = self._model_path(self.lang)
+        if p is None or not p.exists():             # 调用方应先 supports();到这里=前置条件缺失,显式失败
+            raise RuntimeError(f"语种 {self.lang} 无本地 spaCy 模型({p}),请先确认 supports(lang)")
+        import spacy
+        self.model = SplitPredictor(spacy.load(str(p)), self.lang)
+        self._model_source = str(p)
+
+    def score_boundaries(self, words: list[dict]) -> list[float]:
+        """``scores[i]`` = 第 i 词之后切分的安全度,长度 ``len(words)-1``,范围 [-1, +1],越高越安全。"""
+        return self.infer(words=words)
+
+    def _infer_impl(self, words: list[dict]) -> list[float]:  # type: ignore[override]
+        if self.model is None:
+            raise RuntimeError("SplitPredictorEngine 未加载(请在 with 内调用)")
+        return self.model.score_boundaries(words)

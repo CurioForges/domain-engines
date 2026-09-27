@@ -362,9 +362,17 @@ class BaseModel(Generic[_R], abc.ABC):
     # 不打周期心跳——执行/载入计时的动态显示是前端的事(SSE/任务进度),不是日志的。
     _RECLAIM_AFTER_INFER: bool = True
 
-    # 重推理引擎子类置 True(载权重上 GPU):__enter__ 只在管线上下文内放行。
-    # 标记须与静态识别(import 推理框架)一致——test_import_discipline 对拍执法。
+    # 引擎分级(宪法铁律 5「引擎按设备分级,一律不常驻」,见 atelier-core docs/domains.md):
+    # **载模型的引擎类须二选一声明**,静态执法见 tests/test_engine_discipline.py。
+    # · GPU 重引擎置 HEAVY_INFERENCE=True(本进程载权重上 GPU):__enter__ 只在管线上下文内放行;
+    # · CPU 轻引擎置 CPU_ONLY=True(用推理框架跑 CPU):任何域可调,**强制**独立子进程(内存完美回收)
+    #   且子进程屏蔽 GPU(CUDA_VISIBLE_DEVICES="",物理上碰不到显卡),须声明 RAM_GB。
+    # 只调外部服务(ollama 等)的引擎两者皆不置。
     HEAVY_INFERENCE: bool = False
+    CPU_ONLY: bool = False
+
+    # CPU_ONLY 引擎子进程的峰值常驻内存(GB,实测填)。本机与生产同机,内存是和生产任务共享的资源。
+    RAM_GB: float = 0.0
 
     # 专属依赖环境名。空=用当前解释器(默认,现有引擎一律不动);非空=该引擎的重依赖与主环境
     # **不可共存**(如 Qwen-Image-2.1 要 transformers>=5.17,而语音链钉死 4.52),
@@ -398,6 +406,13 @@ class BaseModel(Generic[_R], abc.ABC):
         重引擎(HEAVY_INFERENCE=True)默认走子进程(故障隔离+显存回收);显式 opt-out 进程内
         (SUBPROCESS_INFER=False)必须声明 SUBPROCESS_INFER_OPTOUT 硬理由,否则=配置错误,拒绝。"""
         super().__init_subclass__(**kwargs)
+        if cls.HEAVY_INFERENCE and cls.CPU_ONLY:
+            raise TypeError(f"{cls.__name__} 配置错误:HEAVY_INFERENCE(GPU)与 CPU_ONLY 互斥,只能二选一")
+        if cls.CPU_ONLY and not (cls.RAM_GB > 0):
+            raise TypeError(f"{cls.__name__} 配置错误:CPU_ONLY 引擎须声明 RAM_GB>0(子进程峰值内存,实测填)")
+        if cls.CPU_ONLY and cls.SUBPROCESS_INFER is False:
+            raise TypeError(f"{cls.__name__} 配置错误:CPU_ONLY 引擎强制走子进程(内存回收 + 屏蔽 GPU),"
+                            "不得置 SUBPROCESS_INFER=False")
         if (cls.HEAVY_INFERENCE and cls.SUBPROCESS_INFER is False
                 and not str(getattr(cls, "SUBPROCESS_INFER_OPTOUT", "") or "").strip()):
             raise TypeError(
@@ -626,8 +641,9 @@ class BaseModel(Generic[_R], abc.ABC):
         try:
             _install_output_proxies()
             BaseModel._ensure_model_cache_env()
-            device = (self._get_best_device()
-                      if self.device in (None, "", "auto") else self.device)
+            device = ("cpu" if self.CPU_ONLY
+                      else self._get_best_device() if self.device in (None, "", "auto")
+                      else self.device)
             with type(self)._get_class_load_lock():
                 with BaseModel._get_device_load_lock(str(device)):
                     self.device = str(device)
@@ -669,6 +685,8 @@ class BaseModel(Generic[_R], abc.ABC):
     # ── 单次推理子进程模式(重引擎:故障隔离 + 完美回收)────────────────────────────
     def _subprocess_enabled(self) -> bool:
         """本引擎单次推理是否走子进程。SUBPROCESS_INFER 未声明(None)则取 HEAVY_INFERENCE。"""
+        if self.CPU_ONLY:                   # CPU 轻引擎恒走子进程(内存回收 + 屏蔽 GPU)
+            return True
         v = self.SUBPROCESS_INFER
         return self.HEAVY_INFERENCE if v is None else bool(v)
 
@@ -706,7 +724,7 @@ class BaseModel(Generic[_R], abc.ABC):
             try:
                 proc = mpctx.Process(
                     target=_mp_rpc_worker,
-                    args=(blob, req_q, res_q, log_q, ready_q, child_sp), daemon=False)
+                    args=(blob, req_q, res_q, log_q, ready_q, child_sp, self.CPU_ONLY), daemon=False)
                 proc.start()
             finally:
                 if child_py:
@@ -1321,7 +1339,7 @@ def _mp_worker(cls: type, device_id: Optional[int], init_kwargs: dict,
 
 
 def _mp_rpc_worker(self_blob: bytes, req_q: Any, res_q: Any,
-                   log_q: Any, ready_q: Any, site_dir: str = "") -> None:
+                   log_q: Any, ready_q: Any, site_dir: str = "", hide_gpu: bool = False) -> None:
     """单次推理子进程入口:载入送来的(未加载)引擎实例,常驻服务 infer 请求。
 
     与 _mp_worker(批量)的区别:这里是**一个常驻实例 + RPC 循环**——模型每 context 只载一次、
@@ -1329,6 +1347,8 @@ def _mp_rpc_worker(self_blob: bytes, req_q: Any, res_q: Any,
     (不再嵌套 spawn)。原生崩溃(SIGABRT)直接带走本子进程,父进程从 res_q 超时+liveness 侦测到、
     抛干净错误,task-worker 存活。
     """
+    if hide_gpu:                    # CPU_ONLY:在任何 CUDA 初始化之前屏蔽显卡 → 本进程物理上碰不到 GPU
+        os.environ["CUDA_VISIBLE_DEVICES"] = ""
     if site_dir:                    # 跨环境:必须在 import cloudpickle / 反序列化实例**之前**换路径,
         _rebind_site_packages(site_dir)   # 否则引擎模块的重依赖会从父环境解析(见该函数文档)
     import traceback

@@ -114,7 +114,7 @@ class SpeakerEngine(BaseModel):
         min_speakers: Optional[int] = None,
         max_speakers: Optional[int] = None,
     ) -> dict:
-        from .vad import get_speech_timestamps, speech_ratio
+        from .vad import SileroVadEngine, speech_ratio
 
         local_audio_path = Path(input_data)
         if not local_audio_path.exists():
@@ -140,7 +140,8 @@ class SpeakerEngine(BaseModel):
 
 
         # VAD 过滤：剔除语音占比 < 30% 的段（Demucs 分离不干净残留的背景乐/噪声）
-        vad_intervals = get_speech_timestamps(local_audio_path)
+        with SileroVadEngine() as vad:
+            vad_intervals = vad.timestamps(local_audio_path)
         if vad_intervals:
             filtered = [
                 s for s in local_segments
