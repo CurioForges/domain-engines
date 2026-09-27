@@ -19,7 +19,7 @@ def _prepend_dir_to_path(bin_dir: str) -> None:
     p = Path(bin_dir)
     if not p.is_dir():
         return
-    ffmpeg_exe = p / ("ffmpeg.exe" if os.name == "nt" else "ffmpeg")
+    ffmpeg_exe = p / "ffmpeg"                      # Linux only(宪法 M11)
     if not ffmpeg_exe.is_file():
         return
     current = os.environ.get("PATH", "")

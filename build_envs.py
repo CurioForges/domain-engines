@@ -29,6 +29,14 @@ import subprocess
 import sys
 from pathlib import Path
 
+
+def _say(*parts, file=None) -> None:
+    """命令行输出一律走 logger(宪法 M10 禁裸 print);原 print(..., file=sys.stderr) 记 warning。"""
+    from atelier_core.core import logger
+    text = " ".join(str(p) for p in parts)
+    if text.strip():
+        (logger.warning if file is not None else logger.info)("%s", text, layer="ENGINES", component="build_envs")
+
 _HERE = Path(__file__).resolve().parent          # src/engines
 _ROOT = _HERE.parents[1]                         # 变体根
 _VENVS = _ROOT / ".venvs"
@@ -54,7 +62,7 @@ def discover_envs() -> dict[str, list[str]]:
         try:
             m = importlib.import_module(mod.name)
         except Exception as exc:                 # noqa: BLE001
-            print(f"  (跳过 {mod.name}: {type(exc).__name__} {exc})", file=sys.stderr)
+            _say(f"  (跳过 {mod.name}: {type(exc).__name__} {exc})", file=sys.stderr)
             continue
         for name in dir(m):
             obj = getattr(m, name)
@@ -124,20 +132,20 @@ def main() -> int:
 
     envs = discover_envs()
     if not envs:
-        print("没有引擎声明 ENV,无需建任何专属环境。")
+        _say("没有引擎声明 ENV,无需建任何专属环境。")
         return 0
-    print("引擎声明的专属环境:")
+    _say("引擎声明的专属环境:")
     for env, engines in sorted(envs.items()):
-        print(f"  {env}: {', '.join(sorted(engines))}")
+        _say(f"  {env}: {', '.join(sorted(engines))}")
 
     missing = [e for e in envs if not (_VENVS / e).exists()]
     if a.check:
-        print(f"\n缺失:{missing or '无'}")
+        _say(f"\n缺失:{missing or '无'}")
         return 1 if missing else 0
-    print()
+    _say()
     for env in sorted(envs):
         build(env, force=a.force)
-    print("\n完成。")
+    _say("\n完成。")
     return 0
 
 

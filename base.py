@@ -363,7 +363,7 @@ class BaseModel(Generic[_R], abc.ABC):
     _RECLAIM_AFTER_INFER: bool = True
 
     # 引擎分级(宪法铁律 5「引擎按设备分级,一律不常驻」,见 atelier-core docs/domains.md):
-    # **载模型的引擎类须二选一声明**,静态执法见 tests/test_engine_discipline.py。
+    # **载模型的引擎类须二选一声明**,静态执法在内核 atelier_core.discipline(变体根 python -m atelier_core.discipline src)。
     # · GPU 重引擎置 HEAVY_INFERENCE=True(本进程载权重上 GPU):__enter__ 只在管线上下文内放行;
     # · CPU 轻引擎置 CPU_ONLY=True(用推理框架跑 CPU):任何域可调,**强制**独立子进程(内存完美回收)
     #   且子进程屏蔽 GPU(CUDA_VISIBLE_DEVICES="",物理上碰不到显卡),须声明 RAM_GB。
