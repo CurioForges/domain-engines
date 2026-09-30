@@ -1,0 +1,442 @@
+"""引擎核心:BaseModel 生命周期(载入/释放/加载锁/噪音抑制)与统一推理入口。
+
+单次推理子进程与批量并发的实现分别在 subprocess_infer.py / concurrent.py,经 mixin 并入 BaseModel。"""
+
+from __future__ import annotations
+
+import abc
+import contextlib
+import logging
+import os
+import threading
+import time
+import uuid
+from contextlib import AbstractContextManager, nullcontext
+from pathlib import Path
+from typing import Any, Callable, Generic, Iterator, Optional, Self, TypeVar
+
+from atelier_core.core import logger
+
+from . import quiet as _quiet_mod   # 别名:infer() 有同名参数 quiet,直接叫 quiet 会被遮蔽
+from .concurrent import _ConcurrentMixin
+from .device import best_device, reclaim_memory
+from .gates import _heavy_gate_open
+from .quiet import _install_output_proxies, _SuppressTransformersNoise, _ThreadLocalStderr, _ThreadLocalStdout
+from .subprocess_infer import _SubprocessInferMixin
+from .weights import models_dir
+
+_R = TypeVar("_R")
+
+
+def _summarize_infer_result(result: Any) -> str:
+    """推理结果的日志摘要(与原版同构)。"""
+    try:
+        if result is None:
+            return "result=None"
+        if isinstance(result, str):
+            return f"result='{result.strip()}'".replace("\n", " ")   # 不截断:全文通前端,展示层自适应
+        if isinstance(result, (int, float, bool)):
+            return f"result={result}"
+        if isinstance(result, Path):
+            return f"result_path={result}"
+        if isinstance(result, dict):
+            parts = [f"{k}={result[k]}" for k in
+                     ("path", "output", "output_path", "duration", "text") if k in result]
+            return f"result_dict({', '.join(parts) if parts else f'keys={list(result)}'})"
+        if isinstance(result, list):
+            return f"result_list(len={len(result)})"
+        return f"result_type={type(result).__name__}"
+    except Exception as exc:  # noqa: BLE001
+        return f"result_summary_error={exc}"
+
+
+class BaseModel(_SubprocessInferMixin, _ConcurrentMixin, Generic[_R], abc.ABC):
+    """所有引擎的基类:统一接口、生命周期、并发规则(与原版契约一致)。
+
+    【子类实现规则】
+    1. _load_impl:模型赋给 self.model,末尾置推理模式(.eval());
+    2. _infer_impl:**无状态**——禁改 self,仅局部变量;输入走参数,输出走 return;
+    3. _release_resources:框架特定清理(del self.model 等),状态标记基类管;
+    4. 遵守无状态规则则同实例可多线程并发 infer。
+    """
+
+    # 日志纪律:只打「开始行(什么+在哪)+ 收口行(耗时+摘要)」两条。
+    # 不打周期心跳——执行/载入计时的动态显示是前端的事(SSE/任务进度),不是日志的。
+    _RECLAIM_AFTER_INFER: bool = True
+
+    # 引擎分级(宪法铁律 5「引擎按设备分级,一律不常驻」,见 atelier-core docs/domains.md):
+    # **载模型的引擎类须二选一声明**,静态执法在内核 atelier_core.discipline(变体根 python -m atelier_core.discipline src)。
+    # · GPU 重引擎置 HEAVY_INFERENCE=True(本进程载权重上 GPU):__enter__ 只在管线上下文内放行;
+    # · CPU 轻引擎置 CPU_ONLY=True(用推理框架跑 CPU):任何域可调,**强制**独立子进程(内存完美回收)
+    #   且子进程屏蔽 GPU(CUDA_VISIBLE_DEVICES="",物理上碰不到显卡),须声明 RAM_GB。
+    # 只调外部服务(ollama 等)的引擎两者皆不置。
+    HEAVY_INFERENCE: bool = False
+    CPU_ONLY: bool = False
+
+    # CPU_ONLY 引擎子进程的峰值常驻内存(GB,实测填)。本机与生产同机,内存是和生产任务共享的资源。
+    RAM_GB: float = 0.0
+
+    # 专属依赖环境名。空=用当前解释器(默认,现有引擎一律不动);非空=该引擎的重依赖与主环境
+    # **不可共存**(如 Qwen-Image-2.1 要 transformers>=5.17,而语音链钉死 4.52),
+    # 其子进程改用 ``<变体根>/.venvs/<ENV>/`` 那套解释器与包。
+    #
+    # 成立的前提(缺一失效):
+    #   · 引擎模块**顶层不得 import 重依赖**(torch/transformers/diffusers 等放方法内),
+    #     否则父进程光是 import 引擎类就会炸;
+    #   · 子环境须装 cloudpickle + atelier_core + torch(实例要在那边反序列化重建);
+    #   · 入参/返回仍须纯数据(既有硬约束)。
+    ENV: str = ""
+
+    # 单实例峰值显存需求(GB,跨其占用的所有卡合计);0=未声明/轻量,不约束并发。
+    # 用途:map_concurrent 据此判能否 per-card 复制多实例——若 > 单卡容量,该实例已属
+    # 模型并行(自管多卡,如 TextErase/FireRedEdit),无法在同一批卡上复制 → 显式拒绝并发。
+    VRAM_GB: float = 0.0
+
+    # 单次推理是否在独立子进程里跑(故障隔离 + 完美显存回收)。None=取 HEAVY_INFERENCE
+    # (重引擎默认走子进程,轻引擎进程内)。IPC 不友好的重引擎(张量返回/自带多卡子进程池)
+    # 显式置 False 留进程内。子进程内的实例标 _in_worker=True 走进程内路径防递归 spawn。
+    SUBPROCESS_INFER: Optional[bool] = None
+
+    # 重引擎 opt-out 子进程(HEAVY_INFERENCE=True 且 SUBPROCESS_INFER=False)时**必填的正当理由**。
+    # 见 __init_subclass__ 自审:GPU 权重引擎默认须走子进程(故障隔离+显存回收),留进程内必须有硬理由
+    # (如"自带多卡子进程池,再套 spawn 会嵌套")——**不能**因"以为是轻模型/想省 spawn 开销"就塞进程内
+    # (轻模型=CPU 可快跑、无 GPU 权重,即 HEAVY_INFERENCE=False)。空=未声明理由 → 自审拒绝。
+    SUBPROCESS_INFER_OPTOUT: str = ""
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        """引擎配置自审(类定义即执法,import 期 fail-fast):**GPU 重引擎不得当轻模型塞进程内**。
+        重引擎(HEAVY_INFERENCE=True)默认走子进程(故障隔离+显存回收);显式 opt-out 进程内
+        (SUBPROCESS_INFER=False)必须声明 SUBPROCESS_INFER_OPTOUT 硬理由,否则=配置错误,拒绝。"""
+        super().__init_subclass__(**kwargs)
+        if cls.HEAVY_INFERENCE and cls.CPU_ONLY:
+            raise TypeError(f"{cls.__name__} 配置错误:HEAVY_INFERENCE(GPU)与 CPU_ONLY 互斥,只能二选一")
+        if cls.CPU_ONLY and not (cls.RAM_GB > 0):
+            raise TypeError(f"{cls.__name__} 配置错误:CPU_ONLY 引擎须声明 RAM_GB>0(子进程峰值内存,实测填)")
+        if cls.CPU_ONLY and cls.SUBPROCESS_INFER is False:
+            raise TypeError(f"{cls.__name__} 配置错误:CPU_ONLY 引擎强制走子进程(内存回收 + 屏蔽 GPU),"
+                            "不得置 SUBPROCESS_INFER=False")
+        if (cls.HEAVY_INFERENCE and cls.SUBPROCESS_INFER is False
+                and not str(getattr(cls, "SUBPROCESS_INFER_OPTOUT", "") or "").strip()):
+            raise TypeError(
+                f"{cls.__name__} 配置错误:重引擎(HEAVY_INFERENCE=True,载 GPU 权重)opt-out 子进程"
+                f"(SUBPROCESS_INFER=False)必须声明 SUBPROCESS_INFER_OPTOUT 正当理由(如'自带多卡子进程池')。"
+                f"GPU 权重引擎不是轻模型——若只想省 spawn 开销,应保持 SUBPROCESS_INFER=None(默认子进程,"
+                f"故障隔离+显存回收);真正的轻模型(CPU 可快跑、无 GPU 权重)请置 HEAVY_INFERENCE=False。")
+
+    _LOAD_LOCKS_GUARD = threading.Lock()
+    _CLASS_LOAD_LOCKS: dict[type, threading.RLock] = {}
+    _DEVICE_LOAD_LOCKS: dict[str, threading.RLock] = {}
+
+    _LOAD_QUIET_LOGGERS: tuple[str, ...] = (
+        "whisperx", "faster_whisper", "whisper", "pyannote", "speechbrain",
+        "transformers", "diffusers", "huggingface_hub", "silero", "torch",
+        "demucs", "accelerate",
+    )
+
+    def __init__(self) -> None:
+        self.model: Any = None
+        self.device: str = "auto"
+        self.model_name: str | None = None
+        self._model_source: str | None = None
+        self._model_cache_path: str | None = None
+        self._is_loaded = False
+        self._infer_progress_hint: str = ""
+        self._in_worker: bool = False   # True=本实例已在子进程内(map_concurrent/RPC worker),走进程内路径
+        # 单次推理子进程模式的句柄/队列/锁/线程(None=未起/进程内;Any 因跨进程构件无静态类型)
+        self._sp_proc: Any = None
+        self._sp_req_q: Any = None
+        self._sp_res_q: Any = None
+        self._sp_log_q: Any = None
+        self._sp_lock: Any = None
+        self._sp_stop_log: Any = None
+        self._sp_log_thread: Any = None
+
+    # ── 环境与资源 ───────────────────────────────────────────────────────────
+
+    @staticmethod
+    def _ensure_model_cache_env() -> None:
+        """模型下载缓存**强制**钉进权重根目录(models_dir),让所有引擎的权重目录唯一。
+
+        用**强制赋值**(非 setdefault):否则环境预设的 HF_HOME/HF_HUB_CACHE/TRANSFORMERS_CACHE
+        (conda/HF 环境常见)会赢,使"靠 HF env 定位权重"的引擎(speaker/overlap/text_erase…)
+        脱离 checkpoints/、与显式 models_dir() 的引擎(rife/singing/…)分裂成两根。force 保证
+        "权重钉死 checkpoints/"对任何环境成立。(indextts 另有 workaround:infer_v2_5 import 期
+        又把 HF_HUB_CACHE 设成相对路径,故其内部还会再 force 一次,与此处不冲突。)"""
+        hf = str((models_dir() / "hf_cache").resolve())
+        (models_dir() / "hf_cache").mkdir(parents=True, exist_ok=True)
+        for var in ("HF_HOME", "HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE",
+                    "TRANSFORMERS_CACHE"):
+            os.environ[var] = hf
+        torch_cache = models_dir() / "torch_cache"
+        torch_cache.mkdir(parents=True, exist_ok=True)
+        os.environ["TORCH_HOME"] = str(torch_cache.resolve())
+        paddlex = models_dir() / "paddlex"
+        paddlex.mkdir(parents=True, exist_ok=True)
+        os.environ["PADDLE_PDX_CACHE_HOME"] = str(paddlex.resolve())
+
+    # 拆分后实现在 base/device.py(load_local_first 等也要用,置于依赖图底层);此处保留原方法名与静态调用语义
+    _reclaim_memory = staticmethod(reclaim_memory)
+
+    _get_best_device = staticmethod(best_device)
+
+    @classmethod
+    def _get_class_load_lock(cls) -> threading.RLock:
+        with BaseModel._LOAD_LOCKS_GUARD:
+            lock = BaseModel._CLASS_LOAD_LOCKS.get(cls)
+            if lock is None:
+                lock = threading.RLock()
+                BaseModel._CLASS_LOAD_LOCKS[cls] = lock
+            return lock
+
+    @staticmethod
+    def _get_device_load_lock(device_key: str) -> threading.RLock:
+        with BaseModel._LOAD_LOCKS_GUARD:
+            lock = BaseModel._DEVICE_LOAD_LOCKS.get(device_key)
+            if lock is None:
+                lock = threading.RLock()
+                BaseModel._DEVICE_LOAD_LOCKS[device_key] = lock
+            return lock
+
+    @staticmethod
+    @contextlib.contextmanager
+    def _quiet_third_party_loggers() -> Iterator[None]:
+        """加载期:第三方 logger 断传播挂 NullHandler(防写已关闭的流)。"""
+        saved: list[tuple[logging.Logger, bool]] = []
+        null_h = logging.NullHandler()
+        for name in BaseModel._LOAD_QUIET_LOGGERS:
+            lg = logging.getLogger(name)
+            saved.append((lg, lg.propagate))
+            lg.propagate = False
+            if not lg.handlers:
+                lg.addHandler(null_h)
+        try:
+            yield
+        finally:
+            for lg, orig in saved:
+                lg.propagate = orig
+                if null_h in lg.handlers:
+                    lg.removeHandler(null_h)
+
+    # ── 生命周期 ─────────────────────────────────────────────────────────────
+
+    def _describe_model(self) -> str:
+        """可覆写:载入开始行的"载入了什么"。默认探常见模型标识属性。"""
+        for attr in ("_MODEL_ID", "MODEL_ID", "_MODEL_NAME", "MODEL_NAME",
+                     "model_name", "_model_name", "_model"):
+            v = getattr(self, attr, None)
+            if isinstance(v, str) and v.strip():
+                return v.strip()
+        return ""
+
+    def load(self, device_id: Optional[str] = None) -> None:
+        """加载:开始行(什么+在哪)+ 带计时/来源的收口行,两条,无心跳。"""
+        eng = self.__class__.__name__
+        device_label = device_id if device_id not in (None, "") else self.device
+        BaseModel._ensure_model_cache_env()
+        desc = self._describe_model()
+        op_id = uuid.uuid4().hex[:8]   # 与收口行精确配对(结构化 phase,不猜文本)
+        logger.info("载入开始%s → 设备=%s",
+                    f":{desc}" if desc else "", device_label,
+                    layer="ENGINES", component=eng, phase=f"load:start:{op_id}")
+        t0 = time.perf_counter()
+        ok = False
+        tf_filter = _SuppressTransformersNoise()
+        targets = list(logging.getLogger("transformers").handlers) \
+            + list(logging.getLogger().handlers)
+        for h in targets:
+            h.addFilter(tf_filter)
+        try:
+            # 抑制窗口只包重活:第三方库载入时的裸 print/进度条不进终端,
+            # 本引擎自己的开始/收口日志在窗口外,终端可见
+            _ThreadLocalStdout.suppress()
+            _ThreadLocalStderr.suppress()
+            try:
+                self._load_impl(device_id)
+            finally:
+                _ThreadLocalStdout.restore()
+                _ThreadLocalStderr.restore()
+            ok = True
+        finally:
+            for h in targets:
+                with contextlib.suppress(Exception):
+                    h.removeFilter(tf_filter)
+            elapsed = time.perf_counter() - t0
+            logger.info("%s,耗时 %.2f 秒 device=%s source=%s cache=%s",
+                        "载入完成" if ok else "载入失败", elapsed, device_label,
+                        self._model_source or "unset",
+                        self._model_cache_path or "unset",
+                        layer="ENGINES", component=eng, phase=f"load:finish:{op_id}")
+
+    @abc.abstractmethod
+    def _load_impl(self, device_id: Optional[str] = None) -> None:
+        """子类实现实际加载。必须赋值 self.model 并置推理模式。"""
+
+    def __enter__(self) -> Self:
+        if self._is_loaded:
+            return self
+        if (self.HEAVY_INFERENCE and not _heavy_gate_open()
+                and os.environ.get("GCP_ALLOW_HEAVY_OUTSIDE_PIPELINE") != "1"):
+            raise RuntimeError(
+                f"{type(self).__name__} 是重推理引擎(载权重上 GPU),只准在 task 管线"
+                "上下文内使用(heavy_inference_scope)——域服务/handler 直调会与运行中"
+                "的任务抢显卡。手工排障可显式设 GCP_ALLOW_HEAVY_OUTSIDE_PIPELINE=1 放行")
+        # 重引擎单次推理在**独立子进程**里跑(故障隔离 + 完美显存回收);已在子进程内
+        # (_in_worker:map_concurrent worker / 本模式 RPC 子进程)则进程内直载,防递归 spawn。
+        if self._subprocess_enabled() and not self._in_worker:
+            self._enter_subprocess()
+            return self
+        try:
+            _install_output_proxies()
+            BaseModel._ensure_model_cache_env()
+            device = ("cpu" if self.CPU_ONLY
+                      else self._get_best_device() if self.device in (None, "", "auto")
+                      else self.device)
+            with type(self)._get_class_load_lock():
+                with BaseModel._get_device_load_lock(str(device)):
+                    self.device = str(device)
+                    # stdout 抑制窗口在 load() 内只包 _load_impl:
+                    # 开始/收口两行日志必须到终端(此前包整个 load 把它们也吞了)
+                    with BaseModel._quiet_third_party_loggers():
+                        self.load(device_id=self.device)
+            self._is_loaded = True
+        except Exception as e:
+            self._release_resources()
+            raise RuntimeError(f"Model load failed: {e}") from e
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> bool:
+        self.release()
+        return False
+
+    def __del__(self) -> None:
+        self.release()
+
+    def unload(self) -> None:
+        self.release()
+
+    def release(self) -> None:
+        """幂等释放(与原版一致):清资源 → 归零状态 → 统一回收内存。
+
+        子进程模式:杀子进程即整块回收其显存(不必逐资源清),父进程只拆队列/线程。
+        """
+        if self._sp_proc is not None:
+            self._sp_teardown()
+            self._is_loaded = False
+            return
+        if self._is_loaded:
+            self._release_resources()
+            self._is_loaded = False
+            self.model = None
+            self._reclaim_memory()
+
+    # 单次推理子进程方法 → base/subprocess_infer.py(_SubprocessInferMixin)
+    # 批量并发 map_concurrent → base/concurrent.py(_ConcurrentMixin)
+
+    def _release_resources(self) -> None:
+        """子类重写:del self.model / empty_cache 等。基类管状态标记。"""
+
+    def _get_inference_context(self) -> AbstractContextManager:
+        """PyTorch 子类可重写为 torch.no_grad();默认 nullcontext。
+
+        返回类型注解成"任意上下文管理器"(而非默认实现的具体 nullcontext)——本方法是
+        多态扩展点,子类返回 torch.no_grad()/inference_mode() 均合规,不触发 override 类型告警。
+        """
+        return nullcontext()
+
+    def _format_infer_result_summary(self, result: Any, *, args: tuple,
+                                     kwargs: dict) -> str:
+        """可覆写:为"执行完成"日志提供引擎级结果摘要。"""
+        return _summarize_infer_result(result)
+
+    # ── 推理 ─────────────────────────────────────────────────────────────────
+
+    def _describe_infer(self, args: tuple, kwargs: dict) -> str:
+        """可覆写:执行开始行的"执行什么"。给入参摘要。
+
+        **不做字符截断**:日志全量通到前端(卡片自适应长文本),截断的活归展示层,
+        源头留全文——源头截了就永久看不到全貌。仍限"个数"(前 2 位置参 + 前 4 关键字、
+        容器只列前几项):那是控噪声、不是丢内容。Path 显示真实路径(排障要落盘位置)。"""
+        parts: list[str] = []
+        for a in args[:2]:
+            if isinstance(a, str):
+                parts.append(a)
+            elif isinstance(a, (int, float, bool)):
+                parts.append(str(a))
+            elif isinstance(a, Path):
+                parts.append(str(a))
+            elif isinstance(a, (list, tuple, set)):
+                parts.append(f"{type(a).__name__}[{len(a)}]")
+            elif isinstance(a, dict):
+                parts.append(f"dict({', '.join(str(x) for x in list(a)[:4])})")   # 键未必是 str(如整数键)
+            else:
+                parts.append(type(a).__name__)
+        for k, v in list(kwargs.items())[:4]:
+            if isinstance(v, str):
+                parts.append(f"{k}={v}")
+            elif isinstance(v, (int, float, bool)) or v is None:
+                parts.append(f"{k}={v}")
+            elif isinstance(v, Path):
+                parts.append(f"{k}={v}")
+            elif isinstance(v, (list, tuple, set)):
+                parts.append(f"{k}[{len(v)}]")
+            elif isinstance(v, dict):
+                parts.append(f"{k}{{{', '.join(str(x) for x in list(v)[:4])}}}")   # 键未必是 str(如整数键)
+            else:
+                parts.append(f"{k}=<{type(v).__name__}>")
+        return " ".join(parts)
+
+    def infer(self, *args: Any, suppress_logs: bool = True, quiet: bool = False,
+              cancelled: Optional[Callable[[], bool]] = None, **kwargs: Any) -> _R:
+        """统一推理入口:开始行(执行什么+在哪)+ 带计时/摘要的收口行,两条,
+        无心跳;推理后按 _RECLAIM_AFTER_INFER 回收缓存。
+
+        ``quiet=True``:跳过逐次 start/finish 生命周期行——供**紧循环批量调用**(如 S03
+        声纹纠错逐段算嵌入,几十上百次 ×0.05s)用,避免刷爆 hub_logs;调用方自行发
+        一条 ``logger.progress`` live 进度 + 一条汇总即可。回收/上下文等行为不变。"""
+        if not self._is_loaded:
+            raise RuntimeError("Model is not loaded. Use 'with' statement.")
+        # 子进程模式:参数送子进程内跑真 infer(其 start/finish 日志经队列中继回来);
+        # 子进程内本身(_in_worker)则直跑,不再转发(否则递归)。
+        if self._sp_proc is not None and not self._in_worker:
+            return self._rpc_infer(args, kwargs, quiet, suppress_logs, cancelled)
+        eng = self.__class__.__name__
+        desc = self._describe_infer(args, kwargs)
+        op_id = uuid.uuid4().hex[:8]   # 与收口行精确配对(结构化 phase,不猜文本)
+        if not quiet:
+            logger.info("执行开始%s @ %s",
+                        f":{desc}" if desc else "", self.device or "cpu",
+                        layer="ENGINES", component=eng, phase=f"infer:start:{op_id}")
+        t0 = time.perf_counter()
+        summary = "result=<none>"
+        try:
+            if suppress_logs and _quiet_mod._PROXIES_INSTALLED:
+                _ThreadLocalStdout.suppress()
+                _ThreadLocalStderr.suppress()
+                try:
+                    with self._get_inference_context():
+                        result = self._infer_impl(*args, **kwargs)
+                finally:
+                    _ThreadLocalStdout.restore()
+                    _ThreadLocalStderr.restore()
+            else:
+                with self._get_inference_context():
+                    result = self._infer_impl(*args, **kwargs)
+            try:
+                summary = self._format_infer_result_summary(
+                    result, args=args, kwargs=kwargs)
+            except Exception:  # noqa: BLE001
+                summary = _summarize_infer_result(result)
+            return result
+        finally:
+            self._infer_progress_hint = ""
+            elapsed = time.perf_counter() - t0
+            if not quiet:
+                logger.info("执行完成,耗时 %.2f 秒 %s", elapsed, summary,
+                            layer="ENGINES", component=eng, phase=f"infer:finish:{op_id}")
+            if self._RECLAIM_AFTER_INFER:
+                with contextlib.suppress(Exception):
+                    self._reclaim_memory()
+
+    @abc.abstractmethod
+    def _infer_impl(self, *args: Any, **kwargs: Any) -> _R:
+        """具体推理逻辑。【强制】无状态:禁改 self,仅局部变量。"""
