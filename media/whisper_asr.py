@@ -25,6 +25,16 @@ _PHANTOM_RE = re.compile(
     re.I)
 _PHANTOM_COMPRESSION = 3.0     # segment compression_ratio > 此 = 退化重复(循环幻觉),丢弃
 
+# **出口覆盖护栏(漏转补转)**:openai-whisper 在一个 30s 窗口里一旦吐出结束符,窗口余下部分整段跳过、
+# 不报错(实录 job ec0732a0 一个 23s clip 只转首句,后 20.5s 有声无词;把尾段单独喂即全出)。故转完
+# 自检:有声却无词覆盖 ≥_MISS_MIN 秒的区间 → 官方 ``clip_timestamps`` 只重转这些区间,最多 _COVER_ROUNDS 轮。
+# 有声判定为**非官方自定口径**(与 S03 句边界口径一致:0.1s 帧 RMS,低于该音频 p95 帧响度 −30dB 即静音)。
+_MISS_MIN = 2.0                # 连续有声无词 ≥ 此秒 = 漏转(与 S03 漏转告警同口径)
+_COVER_ROUNDS = 3              # 补转轮数上限(补不出新词即停;有上限不会无限重试)
+_VOICE_FRAME = 0.1             # 有声判定帧长(秒)
+_VOICE_REL_DB = -30.0          # 相对 p95 帧响度的静音阈
+_WORD_PAD = 0.3                # 词覆盖外扩(秒):词级戳边界误差 + 词间自然停顿不算漏转
+
 
 class WhisperEngine(BaseModel):
     """openai-whisper 全文件单次推理 ASR 引擎。"""
@@ -123,25 +133,48 @@ class WhisperEngine(BaseModel):
                 logger.warning("WhisperEngine 语种码 %r 不被支持 → 退回自动检测", language, layer="ENGINES")
                 lang = None
 
-        def _run(prompt: Optional[str]) -> dict:
+        def _run(prompt: Optional[str], clips: Union[str, list[float]] = "0") -> dict:
             # 抗幻觉/防漏转:condition_on_previous_text=False 切断"前段坏文本→后段跟着崩"的幻觉传播;
             # temperature 元组=失败回退(compression/logprob 超阈自动升温重试)。
+            # clips=官方 clip_timestamps(默认 "0"=整条);补转时只转指定区间,时间戳仍在原轴上。
             return self.model.transcribe(
                 audio, language=lang, word_timestamps=True, verbose=False,
                 initial_prompt=prompt, condition_on_previous_text=False,
-                temperature=(0.0, 0.2, 0.4, 0.6, 0.8, 1.0))
+                temperature=(0.0, 0.2, 0.4, 0.6, 0.8, 1.0), clip_timestamps=clips)
 
         # **出口幻觉护栏(诊断→重试→过滤)**:①诊断——任一 segment 命中幻觉黑名单/退化重复;②重试——
         # 若诊断出幻觉且本次带了 initial_prompt(专名 prompt 会诱发署名幻觉),去掉 prompt 重跑一次;
         # ③过滤——最终仍是幻觉的 segment 直接丢(该区无文本 → 下游原声直通,不凭空造字幕)。
         result = _run(initial_prompt)
+        prompt = initial_prompt
         if initial_prompt and any(self._is_hallucinated(s) for s in result.get("segments", [])):
             logger.warning("WhisperEngine 检出幻觉段 → 去 prompt 重试", layer="ENGINES")
+            prompt = None
             result = _run(None)
-        n_drop = 0
+        raw_segs = list(result.get("segments", []))
 
+        # **出口覆盖护栏**(见 _MISS_MIN 注):有声无词 ≥_MISS_MIN 的区间只重转这些区间,补回的段并入。
+        voiced = self._voiced_spans(audio)
+        for rnd in range(1, _COVER_ROUNDS + 1):
+            miss = self._missed_spans(raw_segs, voiced)
+            if not miss:
+                break
+            logger.warning("WhisperEngine 漏转自检 第%d轮:有声无词 %s → 重转", rnd,
+                           [(round(a, 2), round(b, 2)) for a, b in miss], layer="ENGINES")
+            got = [s for s in _run(prompt, [t for ab in miss for t in ab]).get("segments", [])
+                   if str(s.get("text", "")).strip()]
+            if not got:
+                break
+            raw_segs = sorted(raw_segs + got, key=lambda s: float(s["start"]))
+        else:
+            miss = self._missed_spans(raw_segs, voiced)
+        if miss:   # 显式留痕:补转后仍有声无词(可能是非语音人声/笑声/器乐残留),交下游判断
+            logger.warning("WhisperEngine 补转后仍有声无词 %s",
+                           [(round(a, 2), round(b, 2)) for a, b in miss], layer="ENGINES")
+
+        n_drop = 0
         segments: list[dict] = []
-        for seg in result.get("segments", []):
+        for seg in raw_segs:
             if self._is_hallucinated(seg):               # 过滤:幻觉署名/退化重复段丢弃
                 n_drop += 1
                 continue
@@ -170,6 +203,55 @@ class WhisperEngine(BaseModel):
             "text":     " ".join(s["text"] for s in segments).strip(),
             "segments": segments,
         }
+
+    @staticmethod
+    def _voiced_spans(audio) -> list[tuple[float, float]]:
+        """有声区间(秒):0.1s 帧 RMS dB ≥ p95 帧响度 + _VOICE_REL_DB(非官方自定口径,见模块注)。"""
+        import numpy as np
+        from whisper.audio import SAMPLE_RATE
+
+        n = int(_VOICE_FRAME * SAMPLE_RATE)
+        k = len(audio) // n
+        if k == 0:
+            return []
+        rms = np.sqrt(np.mean(np.square(audio[:k * n].reshape(k, n)), axis=1))
+        db = 20.0 * np.log10(rms + 1e-10)
+        on = db >= np.percentile(db, 95) + _VOICE_REL_DB
+        spans: list[tuple[float, float]] = []
+        i = 0
+        while i < k:
+            if on[i]:
+                j = i
+                while j < k and on[j]:
+                    j += 1
+                spans.append((i * _VOICE_FRAME, j * _VOICE_FRAME))
+                i = j
+            else:
+                i += 1
+        return spans
+
+    @staticmethod
+    def _missed_spans(segs: list[dict], voiced: list[tuple[float, float]]) -> list[tuple[float, float]]:
+        """有声却无词覆盖的区间:各无词空档(词区外扩 _WORD_PAD)内的有声部分,首末有声帧收边,
+        空档内有声总量 ≥_MISS_MIN 才算漏转。空文本段不算覆盖。"""
+        cover = sorted((float(w["start"]) - _WORD_PAD, float(w["end"]) + _WORD_PAD)
+                       for s in segs if str(s.get("text", "")).strip()
+                       for w in (s.get("words") or [{"start": s["start"], "end": s["end"]}]))
+        end = voiced[-1][1] if voiced else 0.0
+        gaps: list[tuple[float, float]] = []
+        cur = 0.0
+        for a, b in cover:
+            if a > cur:
+                gaps.append((cur, a))
+            cur = max(cur, b)
+        if cur < end:
+            gaps.append((cur, end))
+        out: list[tuple[float, float]] = []
+        for ga, gb in gaps:
+            parts = [(max(a, ga), min(b, gb)) for a, b in voiced if min(b, gb) > max(a, ga)]
+            if parts and sum(b - a for a, b in parts) >= _MISS_MIN:
+                out.append((parts[0][0], parts[-1][1]))
+        return out
 
     @staticmethod
     def _is_hallucinated(seg: dict) -> bool:
