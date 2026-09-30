@@ -170,6 +170,87 @@ def fetch_hf(repo_id: str, filename: str, dest_dir: Path, *, desc: str = "") -> 
     return Path(hf_hub_download(repo_id=repo_id, filename=filename, local_dir=str(dest_dir)))
 
 
+def fetch_http_segmented(url: str, dest: Path, sha256: str, *, size: Optional[int] = None,
+                         connections: int = 8, desc: str = "") -> Path:
+    """引擎自管权重下载 —— 大文件多连接分段下载 + sha256 校验(单连接慢、服务器支持 Range 时用,如 ModelScope 镜像)。
+
+    预分配 ``<dest>.part``,N 个线程各取一段按偏移写入;每段进度记在 ``<dest>.part.json``,中断后重调只补缺;
+    全部下完校验 sha256,**通过才改名为正式文件名**,不通过显式失败(保留 .part 供排查)——不留"看似就绪"的半截文件。
+    已存在的正式文件直接返回(调用方负责是否复验)。
+    """
+    import hashlib
+    import json
+    import requests
+
+    dest = Path(dest)
+    if dest.is_file():
+        return dest
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    head = requests.get(url, headers={"Range": "bytes=0-0"}, timeout=60, stream=True)
+    head.close()
+    cr = head.headers.get("Content-Range", "")
+    if head.status_code != 206 or "/" not in cr:
+        raise RuntimeError(f"服务器不支持分段下载({head.status_code} {cr!r}):{url}")
+    total = int(cr.rsplit("/", 1)[1])
+    if size is not None and total != size:
+        raise RuntimeError(f"远端大小 {total} 与期望 {size} 不符:{url}")
+    part, state_f = Path(str(dest) + ".part"), Path(str(dest) + ".part.json")
+    seg = -(-total // connections)
+    state = (json.loads(state_f.read_text()) if state_f.is_file()
+             else {"total": total, "segs": [[i * seg, min((i + 1) * seg, total), i * seg] for i in range(connections)]})
+    if state["total"] != total:
+        raise RuntimeError(f"远端大小变了({state['total']} → {total}),删掉 {part} 与 {state_f} 后重下")
+    logger.info("自动下载权重(分段 ×%d)%s %.1fG → %s", len(state["segs"]), desc or url, total / 1e9, dest,
+                layer="ENGINES", component="ModelFetch")
+    fd = os.open(part, os.O_RDWR | os.O_CREAT)
+    os.ftruncate(fd, total)
+    lock = threading.Lock()
+    errors: list[str] = []
+
+    def work(i: int) -> None:
+        _, end, pos = state["segs"][i]
+        for attempt in range(1, 21):
+            if pos >= end:
+                return
+            try:
+                with requests.get(url, headers={"Range": f"bytes={pos}-{end - 1}"}, stream=True, timeout=60) as r:
+                    if r.status_code != 206:
+                        raise RuntimeError(f"HTTP {r.status_code}")
+                    for b in r.iter_content(8 << 20):
+                        os.pwrite(fd, b, pos)
+                        pos += len(b)
+                        with lock:
+                            state["segs"][i][2] = pos
+                return
+            except Exception as e:  # noqa: BLE001 —— 网络抖动:从断点重连,20 次仍败才算失败
+                logger.warning("分段 %d 第 %d 次中断:%s", i, attempt, str(e)[:120],
+                               layer="ENGINES", component="ModelFetch")
+                time.sleep(5)
+        errors.append(f"分段 {i} 重试 20 次仍失败")
+
+    threads = [threading.Thread(target=work, args=(i,), daemon=True) for i in range(len(state["segs"]))]
+    for t in threads:
+        t.start()
+    while any(t.is_alive() for t in threads):
+        time.sleep(15)
+        with lock:
+            state_f.write_text(json.dumps(state))
+    os.close(fd)
+    state_f.write_text(json.dumps(state))
+    if errors:
+        raise RuntimeError(f"下载失败 {desc or url}:{'; '.join(errors)}")
+    h = hashlib.sha256()
+    with part.open("rb") as f:
+        for b in iter(lambda: f.read(64 << 20), b""):
+            h.update(b)
+    if h.hexdigest() != sha256:
+        raise RuntimeError(f"sha256 不符 {desc or url}:{h.hexdigest()} ≠ {sha256}(保留 {part} 供排查)")
+    part.rename(dest)
+    state_f.unlink()
+    logger.info("权重下载并校验通过 → %s", dest, layer="ENGINES", component="ModelFetch")
+    return dest
+
+
 @contextlib.contextmanager
 def hf_offline() -> Iterator[None]:
     """运行期**真**关闭 HuggingFace 联网(库已 import 之后也生效),退出时强制写回原值。
@@ -1233,7 +1314,7 @@ class BaseModel(Generic[_R], abc.ABC):
             elif isinstance(a, (list, tuple, set)):
                 parts.append(f"{type(a).__name__}[{len(a)}]")
             elif isinstance(a, dict):
-                parts.append(f"dict({', '.join(list(a)[:4])})")
+                parts.append(f"dict({', '.join(str(x) for x in list(a)[:4])})")   # 键未必是 str(如整数键)
             else:
                 parts.append(type(a).__name__)
         for k, v in list(kwargs.items())[:4]:
@@ -1246,7 +1327,7 @@ class BaseModel(Generic[_R], abc.ABC):
             elif isinstance(v, (list, tuple, set)):
                 parts.append(f"{k}[{len(v)}]")
             elif isinstance(v, dict):
-                parts.append(f"{k}{{{', '.join(list(v)[:4])}}}")
+                parts.append(f"{k}{{{', '.join(str(x) for x in list(v)[:4])}}}")   # 键未必是 str(如整数键)
             else:
                 parts.append(f"{k}=<{type(v).__name__}>")
         return " ".join(parts)
