@@ -29,6 +29,7 @@
 from __future__ import annotations
 
 import abc
+import collections
 import contextlib
 import contextvars
 import gc
@@ -509,20 +510,12 @@ class BaseModel(Generic[_R], abc.ABC):
 
             if torch.cuda.is_available():
                 best, best_mem = 0, 0
-                try:
-                    import subprocess
-                    r = subprocess.run(
-                        ["nvidia-smi", "--query-gpu=memory.free",
-                         "--format=csv,noheader,nounits"],
-                        capture_output=True, text=True, timeout=5)
-                    if r.returncode == 0:
-                        for i, mb in enumerate(
-                                int(x.strip()) for x in r.stdout.strip().split("\n")):
-                            if mb > best_mem:
-                                best_mem, best = mb, i
-                        return f"cuda:{best}"
-                except Exception:  # noqa: BLE001
-                    pass
+                free = _gpu_free_mb()
+                if free is not None:
+                    for i, mb in free.items():
+                        if mb > best_mem:
+                            best_mem, best = mb, i
+                    return f"cuda:{best}"
                 for i in range(torch.cuda.device_count()):
                     mem = torch.cuda.mem_get_info(i)[0]
                     if mem > best_mem:
@@ -861,7 +854,7 @@ class BaseModel(Generic[_R], abc.ABC):
         on_progress: Optional[Callable[[int, int], None]] = None,
         **init_kwargs: Any,
     ) -> list:
-        """批量并发:每卡一**独立子进程**(spawn),抢占式取 item、跑 ``work(engine, item)``,
+        """批量并发:每卡一**独立子进程**(spawn),父进程逐项派活、跑 ``work(engine, item)``,
         按 ``items`` 原序返回 ``[work 返回值]``。单次推理仍走 ``with cls() as e: e.infer(...)``。
 
         **调用方式(重要):直接 ``cls.map_concurrent(...)`` 类方法调用,切勿套在 ``with cls()`` 里。**
@@ -894,6 +887,7 @@ class BaseModel(Generic[_R], abc.ABC):
         import multiprocessing as _mp
         import multiprocessing.spawn as _mp_spawn
         import queue as _queue
+        from multiprocessing.connection import wait as _mp_wait
 
         import cloudpickle
 
@@ -928,15 +922,27 @@ class BaseModel(Generic[_R], abc.ABC):
         mpctx = _mp.get_context("spawn")       # CUDA 必须 spawn(fork 带不动 CUDA 上下文)
         # 跨环境:声明了 ENV 则各 worker 换解释器 + 换 site-packages(与单次推理路径同一机制)
         child_py, child_sp = env_paths(cls.ENV) if getattr(cls, "ENV", "") else ("", "")
-        task_q = mpctx.Queue()
-        for pair in enumerate(items):
-            task_q.put(pair)
-        result_q = mpctx.Queue()
-        log_q = mpctx.Queue()
-        cancel_evt = mpctx.Event()
         load_lock = mpctx.Lock()   # 跨进程加载串行:防各进程同时解包权重撑爆 tmpfs + 同时抢显存
 
-        def _spawn(wid: int) -> Any:                    # 起(或重启)第 wid 张卡的 worker
+        # **父进程逐项派活**(每 worker 一条独立 Pipe;worker 做完**同步**回传结果再收下一项)。
+        # 不用所有 worker 共享的 mp.Queue 抢活,实录/实测三处缺陷:①非阻塞 get 在另一进程持读锁时
+        # 立即抛 Empty → worker 误判收工正常退出、另一卡独跑到底(生产 IndexTTS ~5% 批次);②共享队列
+        # 的读/写锁是跨进程信号量,进程持锁时被杀(OOM SIGKILL / 原生崩溃撞上 feeder 线程写)即永不释放,
+        # 其余 worker 取不到活或退出挂死;③结果经 feeder 线程异步写出,worker 做完一项紧接着下一项崩溃
+        # → 上一项结果随之丢失、被连坐重排。派活模型下:无共享锁、结果落管道才领下一项、父进程确知每个
+        # worker 手上是哪一项;并用 connection.wait 同时监听结果与进程退出句柄,worker 一死即刻侦知。
+        slots: list[Optional[dict]] = [None] * len(device_ids)
+        log_qs: list[Any] = []                  # 每 worker 一条日志队列(死进程攥不住别人的锁)
+        retired_qs: list[Any] = []              # 已死 worker 的日志队列:中继线程排空后关闭回收
+        log_lock = threading.Lock()
+
+        def _spawn(wid: int) -> dict:                   # 起(或重启)第 wid 张卡的 worker
+            dev = device_ids[wid]
+            free_before = (_gpu_free_mb() or {}).get(dev) if dev is not None else None
+            parent_conn, child_conn = mpctx.Pipe()
+            log_q = mpctx.Queue()
+            with log_lock:
+                log_qs.append(log_q)
             # set_executable 是 spawn 模块全局状态(非 per-context)→ 设置+还原必须在锁内,
             # 否则并发起不同 ENV 的引擎会互相踩(与 _enter_subprocess 同一处理)。
             with _SPAWN_EXEC_LOCK:
@@ -946,126 +952,242 @@ class BaseModel(Generic[_R], abc.ABC):
                 try:
                     p = mpctx.Process(
                         target=_mp_worker,
-                        args=(cls, device_ids[wid], init_kwargs, work_blob, task_q, result_q,
-                              log_q, cancel_evt, load_lock, wid, child_sp),
+                        args=(cls, device_ids[wid], init_kwargs, work_blob, child_conn,
+                              log_q, load_lock, child_sp),
                         daemon=False)
                     p.start()
                 finally:
                     if child_py:
                         mpctx.set_executable(prev_exe)
-            return p
+            child_conn.close()                          # 父端不持子端:子进程死 → 父端 recv 得 EOF
+            return {"p": p, "conn": parent_conn, "log_q": log_q, "ready": False, "busy": None,
+                    "free_before": free_before}
 
-        procs = [_spawn(w) for w in range(len(device_ids))]
+        for w in range(len(device_ids)):
+            slots[w] = _spawn(w)
 
-        # 日志中继线程:排空 log_q → reinject 回主进程(保真 layer/component/phase + 落库 + SSE)
+        # 日志中继线程:排空各 worker 日志队列 → reinject 回主进程(保真 layer/component/phase + 落库 + SSE)
         stop_log = threading.Event()
+
+        def _drain_q(q: Any) -> bool:
+            got_any = False
+            while True:
+                try:
+                    rec = q.get_nowait()
+                except (_queue.Empty, OSError, ValueError):
+                    return got_any
+                got_any = True
+                if rec is not None:
+                    with contextlib.suppress(Exception):
+                        logger.reinject(rec)
+
+        def _drain_once() -> bool:
+            with log_lock:
+                qs, dead_qs = list(log_qs), list(retired_qs)
+            got_any = any([_drain_q(q) for q in qs])
+            for q in dead_qs:                   # 死 worker 的队列:排空残留后关闭,防长批反复重启泄漏 fd/信号量
+                _drain_q(q)
+                with contextlib.suppress(Exception):
+                    q.close()
+                with log_lock:
+                    retired_qs.remove(q)
+                    log_qs.remove(q)
+            return got_any
 
         def _drain_logs() -> None:
             while not stop_log.is_set():
-                try:
-                    rec = log_q.get(timeout=0.2)
-                except _queue.Empty:
-                    continue
-                if rec is not None:
-                    with contextlib.suppress(Exception):
-                        logger.reinject(rec)
-            while True:                       # 收尾再排空一次,别落下已入队的行
-                try:
-                    rec = log_q.get_nowait()
-                except _queue.Empty:
-                    break
-                if rec is not None:
-                    with contextlib.suppress(Exception):
-                        logger.reinject(rec)
+                if not _drain_once():
+                    time.sleep(0.1)
+            _drain_once()                     # 收尾再排空一次,别落下已入队的行
 
         log_thread = threading.Thread(target=_drain_logs, daemon=True)
         log_thread.start()
 
         results: list[Any] = [None] * n
+        got = [False] * n                       # idx 已收口(有结果/放弃)
+        pending = collections.deque(range(n))   # 待派发(重排项插队首,先补丢失的)
         first_error: Optional[tuple] = None
+        stopping = False                        # 取消/出错:不再派新活,等在途项收尾
         collected = 0
-        inflight: dict[int, int] = {}          # wid → 已出队未返回的 idx(该 worker 在途)
-        retries: dict[int, int] = {}           # idx → 已重排次数(按 item,区分瞬时死 vs 毒丸项)
-        respawn_total = 0
-        _MAX_ITEM_RETRY = 3                     # 单项重排上限:毒丸项(必杀 worker)超此即放弃,不拖垮全批
-        _RESPAWN_CAP = n + 2 * len(device_ids)  # 全批重启兜底(宽松):仅防坏卡病态churn,瞬时随机死不受限
+        # **故障恢复策略**:worker 一死,只查两项——该卡硬件还在(nvidia-smi 能查到)、剩余显存够再载一份
+        # (需求 = 该卡首次载入实测占用 与 声明 VRAM_GB 取大)。
+        # · 两项达标 → 在途项推回队首 + 重启该卡;
+        # · 硬件查不到 → 该卡下线,在途项推回给余卡;全部卡下线 → 显式失败;
+        # · 硬件在但显存不够(多为别的任务临时占着)→ 该卡进"等显存":只要队列里还有待派项就每
+        #   _VRAM_POLL_S 秒轮询一次,够了立即重启接活;不下线、不失败,队列空了自然停止轮询。
+        # CPU worker(device=None)不查,直接重启。
+        footprint_mb: dict[int, int] = {}       # 卡 → 首次载入实测占用(载前空闲 − 就绪后空闲)
+        waiting: dict[int, float] = {}          # 等显存的卡 → 上次打"仍在等"日志的时刻
+        _VRAM_POLL_S = 5.0
+        _WAIT_LOG_S = 60.0
+
+        def _card_state(w: int) -> tuple[str, str]:
+            """→ ("ok"|"gone"|"low", 说明)。"""
+            dev = device_ids[w]
+            if dev is None:
+                return "ok", "cpu"
+            free = _gpu_free_mb()
+            if free is None or dev not in free:
+                return "gone", "nvidia-smi 查不到该卡(硬件/驱动异常)"
+            need = max(int(cls.VRAM_GB * 1024), footprint_mb.get(w, 0))
+            if free[dev] < need:
+                return "low", f"剩余显存 {free[dev]}MiB < 需求 {need}MiB"
+            return "ok", f"剩余显存 {free[dev]}MiB ≥ 需求 {need}MiB"
+
+        def _dispatch(st: dict) -> None:        # 给已就绪且空闲的 worker 派下一项
+            if stopping or not st["ready"] or st["busy"] is not None or not pending:
+                return
+            idx = pending.popleft()
+            try:
+                st["conn"].send((idx, items[idx]))
+                st["busy"] = idx
+            except (OSError, EOFError, BrokenPipeError):
+                pending.appendleft(idx)         # 该 worker 已死:退回待派,死亡由退出句柄处理
+
+        def _on_msg(w: int, st: dict, msg: tuple) -> None:
+            nonlocal first_error, stopping, collected
+            idx, ok, payload = msg
+            if idx == "ready":
+                st["ready"] = True
+                dev = device_ids[w]
+                if dev is not None and w not in footprint_mb and st["free_before"] is not None:
+                    after = (_gpu_free_mb() or {}).get(dev)
+                    if after is not None:
+                        footprint_mb[w] = max(0, st["free_before"] - after)
+                return
+            if idx == "load_error":             # worker 加载/进入失败(Python 层异常,非崩溃)
+                first_error = first_error or payload
+                stopping = True
+                return
+            st["busy"] = None
+            if got[idx]:
+                return
+            got[idx] = True
+            collected += 1
+            if ok:
+                results[idx] = payload
+            else:
+                first_error = first_error or payload
+                stopping = True
+            # 内置聚合 live 进度(SSE 实时,不落 hub_logs):所有 map_concurrent 批量自动带进度条,
+            # 调用方无需各接一遍。key 按类名稳定 → 前端原地更新同一行。on_progress 回调另留给
+            # 需驱动任务级进度的调用方(如 S05→ctx.update)。
+            logger.progress(f"批量并发 {collected}/{n}", layer="ENGINES",
+                            component=cls.__name__, key=f"mapconc:{cls.__name__}",
+                            frac=collected / n)
+            if on_progress is not None:
+                with contextlib.suppress(Exception):
+                    on_progress(collected, n)
+
+        def _on_death(w: int, st: dict) -> None:
+            ec = st["p"].exitcode
+            lost = st["busy"]
+            with contextlib.suppress(Exception):
+                st["conn"].close()
+            with log_lock:
+                retired_qs.append(st["log_q"])  # 交中继线程排空残留日志后关闭
+            slots[w] = None
+            where = f"worker#{w}(cuda:{device_ids[w]})"
+            if lost is not None and not got[lost] and not stopping:
+                pending.appendleft(lost)           # 在途项推回队首(无论本卡是否重启,余卡也能接)
+                what = f"在途 item#{lost} 已推回队列"
+            else:
+                what = "无在途项(空闲/载入中)"
+            if stopping or collected >= n:
+                return                             # 取消/出错/收齐 → 不再重启
+            state, why = _card_state(w)
+            if state == "ok":
+                slots[w] = _spawn(w)               # 硬件在 + 显存够 → 重启该卡
+                logger.warning("map_concurrent(%s): %s猝死 exitcode=%s,%s;%s → 重启该卡",
+                               cls.__name__, where, ec, what, why, layer="ENGINES", component=cls.__name__)
+            elif state == "low":
+                waiting[w] = time.monotonic()      # 显存暂不够 → 等显存,主循环轮询
+                logger.warning("map_concurrent(%s): %s猝死 exitcode=%s,%s;%s → 等显存(每%.0fs轮询)",
+                               cls.__name__, where, ec, what, why, _VRAM_POLL_S,
+                               layer="ENGINES", component=cls.__name__)
+            else:
+                logger.error("map_concurrent(%s): %s猝死 exitcode=%s,%s;%s → 该卡下线",
+                             cls.__name__, where, ec, what, why, layer="ENGINES", component=cls.__name__)
+
+        def _poll_waiting() -> None:
+            """等显存的卡:队列有待派项才查;够了重启,卡没了下线,仍不够则每 _WAIT_LOG_S 打一行。"""
+            if not pending or stopping:
+                return
+            for w in list(waiting):
+                state, why = _card_state(w)
+                where = f"worker#{w}(cuda:{device_ids[w]})"
+                if state == "ok":
+                    del waiting[w]
+                    slots[w] = _spawn(w)
+                    logger.warning("map_concurrent(%s): %s 显存已够(%s)→ 重启该卡接活",
+                                   cls.__name__, where, why, layer="ENGINES", component=cls.__name__)
+                elif state == "gone":
+                    del waiting[w]
+                    logger.error("map_concurrent(%s): %s 等显存期间%s → 该卡下线",
+                                 cls.__name__, where, why, layer="ENGINES", component=cls.__name__)
+                elif time.monotonic() - waiting[w] >= _WAIT_LOG_S:
+                    waiting[w] = time.monotonic()
+                    logger.warning("map_concurrent(%s): %s 仍在等显存:%s,待派 %d 项",
+                                   cls.__name__, where, why, len(pending),
+                                   layer="ENGINES", component=cls.__name__)
+
+        last_poll = 0.0
         try:
             while collected < n:
-                if cancelled() and not cancel_evt.is_set():
-                    cancel_evt.set()
-                try:
-                    idx, ok, payload = result_q.get(timeout=0.5)
-                except _queue.Empty:
-                    # result_q 空 0.5s = 已排空 → inflight 反映真实在途。某 worker 已死却仍攥着在途
-                    # idx = 它猝死带走了那条 → 按 item 重试上限重排(瞬时死几乎必恢复;毒丸项超限放弃),
-                    # 并重启该卡恢复吞吐(重启总数有宽松兜底,防坏卡病态 churn)。一轮处理所有同时死的。
-                    for w, p in enumerate(procs):
-                        if p is None or p.is_alive() or w not in inflight:
-                            continue
-                        lost, ec = inflight.pop(w), p.exitcode
-                        can_respawn = respawn_total < _RESPAWN_CAP and not cancel_evt.is_set()
-                        if retries.get(lost, 0) < _MAX_ITEM_RETRY and can_respawn:
-                            retries[lost] = retries.get(lost, 0) + 1
-                            task_q.put((lost, items[lost]))       # 丢失项重排回共享队列
-                            logger.warning(
-                                "map_concurrent(%s): worker#%d(cuda:%s)猝死 exitcode=%s → 重排 item#%d"
-                                "(第%d次)+ 重启该卡", cls.__name__, w, device_ids[w], ec, lost,
-                                retries[lost], layer="ENGINES", component=cls.__name__)
-                        else:
-                            results[lost] = None                  # 重试超上限/达重启兜底 → 放弃(计入防死等)
-                            collected += 1
-                            logger.warning(
-                                "map_concurrent(%s): worker#%d(cuda:%s)猝死 exitcode=%s → item#%d 重试%d次"
-                                "仍失败,放弃(无结果)", cls.__name__, w, device_ids[w], ec, lost,
-                                retries.get(lost, 0), layer="ENGINES", component=cls.__name__)
-                        if can_respawn:
-                            respawn_total += 1
-                            procs[w] = _spawn(w)                   # 重启该卡 worker,恢复吞吐
-                        else:
-                            procs[w] = None                        # 达重启兜底 → 不再重启该卡
-                    if not any(p is not None and p.is_alive() for p in procs) and not inflight:
-                        break   # 无活进程且无在途 → 不会再有结果,防死等
-                    continue
-                if ok == "start":                      # 出队 ack:worker(payload)领了 idx
-                    inflight[payload] = idx
-                    continue
-                if idx == -1:                          # worker 加载/进入失败
-                    first_error = first_error or payload
-                    cancel_evt.set()
-                    continue
-                for _w, _fidx in list(inflight.items()):   # 结果回来 → 清该 idx 的在途记录
-                    if _fidx == idx:
-                        inflight.pop(_w, None)
+                if cancelled() and not stopping:
+                    stopping = True
+                live = [(w, st) for w, st in enumerate(slots) if st is not None]
+                if stopping and all(st["busy"] is None for _, st in live):
+                    break                              # 取消/出错且无在途 → 收工
+                if waiting and time.monotonic() - last_poll >= _VRAM_POLL_S:
+                    last_poll = time.monotonic()
+                    _poll_waiting()
+                    live = [(w, st) for w, st in enumerate(slots) if st is not None]
+                if not live:
+                    if not waiting:                    # 未收齐、无活卡、也无卡在等显存 → 显式失败
+                        first_error = first_error or (
+                            f"全部卡已下线(硬件/驱动查不到),剩 {n - collected}/{n} 项未完成", "")
                         break
-                collected += 1
-                if ok:
-                    results[idx] = payload
-                else:
-                    first_error = first_error or payload
-                    cancel_evt.set()
-                # 内置聚合 live 进度(SSE 实时,不落 hub_logs):所有 map_concurrent 批量自动带进度条,
-                # 调用方无需各接一遍。key 按类名稳定 → 前端原地更新同一行。on_progress 回调另留给
-                # 需驱动任务级进度的调用方(如 S05→ctx.update)。
-                logger.progress(f"批量并发 {collected}/{n}", layer="ENGINES",
-                                component=cls.__name__, key=f"mapconc:{cls.__name__}",
-                                frac=collected / n)
-                if on_progress is not None:
-                    with contextlib.suppress(Exception):
-                        on_progress(collected, n)
+                    time.sleep(0.5)                    # 全部卡都在等显存:不失败,继续轮询
+                    continue
+                ready = set(_mp_wait([st["conn"] for _, st in live]
+                                     + [st["p"].sentinel for _, st in live], timeout=0.5))
+                for w, st in live:
+                    dead = st["p"].sentinel in ready
+                    if st["conn"] in ready or dead:
+                        # 先收完管道里已到的消息(进程死前可能已回传结果),再判死亡
+                        try:
+                            while st["conn"].poll():
+                                _on_msg(w, st, st["conn"].recv())
+                        except (EOFError, OSError):
+                            dead = True
+                    if dead or not st["p"].is_alive():
+                        st["p"].join(timeout=5)
+                        _on_death(w, st)
+                    else:
+                        _dispatch(st)
+                for st in slots:                       # 新重启的 worker 就绪前 _dispatch 自然跳过
+                    if st is not None:
+                        _dispatch(st)
         finally:
             logger.progress("", layer="ENGINES", component=cls.__name__,
                             key=f"mapconc:{cls.__name__}", done=True)   # 收口清除该 live 行
-            for p in procs:
-                p.join(timeout=30)
-            for p in procs:
-                if p.is_alive():
-                    p.terminate()
+            live_st = [st for st in slots if st is not None]
+            for st in live_st:                         # 收工哨兵
+                with contextlib.suppress(Exception):
+                    st["conn"].send(None)
+            for st in live_st:
+                st["p"].join(timeout=30)
+            for st in live_st:
+                if st["p"].is_alive():
+                    st["p"].terminate()
+                with contextlib.suppress(Exception):
+                    st["conn"].close()
             stop_log.set()
             log_thread.join(timeout=5)
-            # mp.Queue 有后台 feeder 线程:若 worker 死于加载/异常、未排空 task_q,
-            # 残留缓冲会让本进程退出时卡在 feeder join 上(实录:worker load 失败即挂)。
+            # mp.Queue 有后台 feeder 线程:残留缓冲会让本进程退出时卡在 feeder join 上。
             # cancel_join_thread 令 feeder 不阻塞退出;成功路径队列已排空,此调用无害。
-            for _q in (task_q, result_q, log_q):
+            for _q in log_qs:
                 with contextlib.suppress(Exception):
                     _q.cancel_join_thread()
                 with contextlib.suppress(Exception):
@@ -1277,12 +1399,33 @@ class _MpQueueLogHandler(logging.Handler):
             pass
 
 
-def _mp_worker(cls: type, device_id: Optional[int], init_kwargs: dict,
-               work_blob: bytes, task_q: Any, result_q: Any,
-               log_q: Any, cancel_evt: Any, load_lock: Any, wid: int,
-               site_dir: str = "") -> None:
-    """spawn 子进程入口:独占一张卡,抢占式取 item、跑 ``work(engine, item)``,结果回传。
+def _gpu_free_mb() -> Optional[dict[int, int]]:
+    """nvidia-smi 查各卡真实空闲显存(MiB):{卡号: 空闲}。查询失败(无驱动/驱动挂/超时)返回 None。
+    不经 torch → 不在调用进程里建 CUDA 上下文。卡号按 nvidia-smi 顺序(与 _get_best_device 同一假设)。"""
+    try:
+        import subprocess
+        r = subprocess.run(["nvidia-smi", "--query-gpu=index,memory.free",
+                            "--format=csv,noheader,nounits"],
+                           capture_output=True, text=True, timeout=5)
+        if r.returncode != 0:
+            return None
+        out: dict[int, int] = {}
+        for line in r.stdout.strip().splitlines():
+            idx, mb = (x.strip() for x in line.split(","))
+            out[int(idx)] = int(mb)
+        return out
+    except Exception:  # noqa: BLE001
+        return None
 
+
+def _mp_worker(cls: type, device_id: Optional[int], init_kwargs: dict,
+               work_blob: bytes, conn: Any, log_q: Any, load_lock: Any,
+               site_dir: str = "") -> None:
+    """spawn 子进程入口:独占一张卡,**逐项收父进程派的活**、跑 ``work(engine, item)``,同步回传。
+
+    协议(独立 Pipe,无跨 worker 共享锁):载完发 ``("ready",…)``;收 ``(idx, item)`` → 回
+    ``(idx, ok, payload)``;收 ``None`` = 收工。``Connection.send`` 同步写入管道,**结果落管道后
+    才收下一项** → 下一项崩溃不会连带丢上一项结果。加载失败回 ``("load_error", False, (repr, tb))``。
     进程隔离 = 各有自己的 CUDA 上下文 + Triton/Python 全局态,免疫线程级竞态。
     ``work`` 经 cloudpickle 传入(支持闭包);加载在 ``load_lock`` 下跨进程串行(载完即放锁,
     推理并行);日志摘掉本进程控制台、改经 mp 队列中继回主进程(避免双份 + 保真落库/SSE)。
@@ -1290,9 +1433,6 @@ def _mp_worker(cls: type, device_id: Optional[int], init_kwargs: dict,
     ``site_dir`` 非空 = 该引擎声明了专属依赖环境,须在反序列化前换 site-packages
     (与 _mp_rpc_worker 同理,见 _rebind_site_packages)。
     """
-    if site_dir:
-        _rebind_site_packages(site_dir)
-    import queue as _queue
     if site_dir:                    # 跨环境:必须在 import cloudpickle / 反序列化实例**之前**换路径,
         _rebind_site_packages(site_dir)   # 否则引擎模块的重依赖会从父环境解析(见该函数文档)
     import traceback
@@ -1321,21 +1461,32 @@ def _mp_worker(cls: type, device_id: Optional[int], init_kwargs: dict,
                 engine = cls(device_id=device_id, **init_kwargs)   # type: ignore[call-arg]
                 engine._in_worker = True   # 已在子进程内:__enter__/infer 走进程内路径,不嵌套 spawn
                 engine.__enter__()
+            conn.send(("ready", True, None))
             try:
-                while not cancel_evt.is_set():
+                while True:
                     try:
-                        idx, item = task_q.get_nowait()
-                    except _queue.Empty:
+                        msg = conn.recv()
+                    except EOFError:                # 父进程已关管道 → 收工
                         break
-                    result_q.put((idx, "start", wid))   # 出队 ack:主进程据此记录本 worker 领了 idx(在途)
+                    if msg is None:                 # 收工哨兵
+                        break
+                    idx, item = msg
                     try:
-                        result_q.put((idx, True, wf(engine, item)))
+                        out = (idx, True, wf(engine, item))
                     except Exception as exc:  # noqa: BLE001
-                        result_q.put((idx, False, (repr(exc), traceback.format_exc())))
+                        out = (idx, False, (repr(exc), traceback.format_exc()))
+                    try:
+                        conn.send(out)
+                    except (OSError, EOFError):     # 父端已关:收工
+                        break
+                    except Exception as exc:  # noqa: BLE001 —— 结果不可 pickle:显式回错,不静默丢
+                        conn.send((idx, False, (f"work 返回值无法跨进程传回: {exc!r}",
+                                                traceback.format_exc())))
             finally:
                 engine.release()
     except Exception as exc:  # noqa: BLE001 —— 加载/进入失败:报全局错误标记
-        result_q.put((-1, False, (repr(exc), traceback.format_exc())))
+        with contextlib.suppress(Exception):
+            conn.send(("load_error", False, (repr(exc), traceback.format_exc())))
 
 
 def _mp_rpc_worker(self_blob: bytes, req_q: Any, res_q: Any,
