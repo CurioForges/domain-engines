@@ -1,0 +1,20 @@
+# 专属依赖环境 nemotron —— 供 ENV="nemotron" 的引擎(Nemotron3DiarizationEngine)在独立子进程里使用。
+#
+# **为何独立**:NVIDIA Nemotron-3-Diarization 的 transformers 原生实现(models/nemotron3_diarization)自
+# transformers 5.18.0 起才有;本域语音链钉死 transformers==4.52.4,两者不可共存。NeMo 路线也不通:PyPI 最新
+# nemo-toolkit 3.0.0(即主环境所装)的 TransformerEncoder 不支持该模型的 RoPE。
+# 不并入现有 qwen21 / h3(transformers 5.17):qwen21 钉 diffusers git 开发版,升 transformers 需重验 Qwen-Image。
+#
+# **磁盘代价接近零**:torch 与主环境同版本,uv 以硬链接复用缓存。
+# 消费方式同 requirements-qwen21.txt:由 build_envs.py 单独 uv pip install,不进变体 pyproject 聚合。
+
+# ── 引导三件套 ────────────────────────────────────────────────
+cloudpickle>=3.1
+atelier-core>=0.2.6
+torch==2.5.1              # 与主环境同版本 → uv 硬链接复用,不额外占盘
+
+# ── Nemotron-3-Diarization(transformers 原生实现)────────────────
+transformers>=5.18,<6
+numpy<2                   # 与 torch 2.5.1 栈一致
+librosa>=0.10             # 读任意采样率/声道并转 16k 单声道
+soundfile>=0.12
