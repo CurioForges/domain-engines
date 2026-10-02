@@ -8,17 +8,76 @@
 来确定哪条轨道对应哪个说话人（见 S02 的 _assign_speakers）。
 
 首次运行时模型权重自动从 HuggingFace 下载（约 400MB）。
+
+**解码(替换官方 ``SpeechModel.decode``,实例级,读写/归一化仍走官方)**:官方对 >2s 输入按 2s 块、1.5s 步长分块,
+块间按通道序号直接拼——PIT 模型每块输出顺序各自任意,拼接点处两路会对调(真实重叠窗 23 个中 8 处;构造真值
+5~20s 每 6 样本 2~7 次)。改为:
+  - ≤ ``_ONE_PASS_SEC`` 整段一次推理(官方解码函数、只放大 ``one_time_decode_length``)。官方训练截 2s,
+    但构造真值实测一次推理 2~20s 无对调、质量不降(SI-SNRi 均值 16~20 dB);取 5s 覆盖重叠分离窗。
+  - 更长:官方分块不变,每块拼接前用与上一块共有的 0.5s 比"直配 / 交叉"哪种更吻合(带符号内积和取大),
+    交叉则本块两路对调再拼。实测对调减 2/3~3/4、不归零(重叠里一路无声时分不出),质量仍低于一次推理。
 """
 
 from __future__ import annotations
 
+import types
 from pathlib import Path
 from typing import Optional
 
+import numpy as np
 import torch
 
 from atelier_core.core import logger
 from ..base import BaseModel, load_local_first, models_dir
+
+
+_ONE_PASS_SEC = 5.0     # 整段一次推理上限(秒);实测 ≤20s 可用,取 5s 覆盖重叠分离窗(检测区两侧各 1s)
+
+
+def _decode_one(model, device, inputs: np.ndarray, args) -> list[np.ndarray]:
+    """单条输入 [1, T] → 两路。≤ 一次推理上限走官方函数;更长走官方分块 + 块间通道对齐。"""
+    from clearvoice.utils.decode import decode_one_audio_mossformer2_ss_16k  # type: ignore
+
+    if inputs.shape[1] <= args.sampling_rate * args.one_time_decode_length:
+        return decode_one_audio_mossformer2_ss_16k(model, device, inputs, args)
+    win = int(args.sampling_rate * args.decode_window)
+    stride = int(win * 0.75)
+    give = (win - stride) // 2                                   # 每块两端弃掉的长度(同官方)
+    t = inputs.shape[1]
+    rms_in = float(np.sqrt(np.mean(inputs.astype("float64") ** 2)))
+    if t < win + stride:                                         # 补零规则同官方
+        inputs = np.concatenate([inputs, np.zeros((1, win + stride - t))], axis=1)
+    elif (t - win) % stride != 0:
+        inputs = np.concatenate([inputs, np.zeros((1, t - (t - win) // stride * stride))], axis=1)
+    x = torch.from_numpy(np.float32(inputs)).to(device)
+    T = x.shape[1]
+    out = np.zeros((args.num_spks, T))
+    prev, cur, n_fix = None, 0, 0
+    while cur + win <= T:
+        o = np.stack([z[0].detach().cpu().numpy() for z in model(x[:, cur:cur + win])]).astype("float64")
+        if prev is not None:                                     # 与上一块共有的 win-stride 段比配对
+            pa, pb = prev[:, stride:], o[:, :win - stride]
+            if np.dot(pa[0], pb[1]) + np.dot(pa[1], pb[0]) > np.dot(pa[0], pb[0]) + np.dot(pa[1], pb[1]):
+                o = o[::-1].copy()
+                n_fix += 1
+        if cur == 0:
+            out[:, :win - give] = o[:, :-give]
+        else:
+            out[:, cur + give:cur + win - give] = o[:, give:-give]
+        prev, cur = o, cur + stride
+    if n_fix:
+        logger.info("SS 分块解码 %.1fs:块间通道对调纠正 %d 处", t / args.sampling_rate, n_fix,
+                    layer="ENGINES", component="SpeechSeparationEngine")
+    return [out[i] / (np.sqrt(np.mean(out[i] ** 2)) + 1e-12) * rms_in for i in range(args.num_spks)]
+
+
+def _decode(sm) -> list[np.ndarray]:
+    """替换 ClearVoice ``SpeechModel.decode``(多说话人分支,结构同官方):逐条解码、截回原长、按说话人归并。"""
+    outs = []
+    for a in sm.data["audio"]:
+        o = _decode_one(sm.model, sm.device, a, sm.args)
+        outs.append([z[:sm.data["audio_len"]] for z in o])
+    return [np.array([o[spk] for o in outs]) for spk in range(sm.args.num_spks)]
 
 
 class SpeechSeparationEngine(BaseModel):
@@ -78,6 +137,9 @@ class SpeechSeparationEngine(BaseModel):
                     m.args.use_cuda = 1
                 if getattr(m, "model", None) is not None:   # 已急加载则一并搬卡(懒加载则 None,后续按 m.device 上卡)
                     m.model.to(dev)
+        for m in getattr(self.model, "models", []):         # 解码换成"一次推理上限 5s + 块间通道对齐"(见模块文档)
+            m.args.one_time_decode_length = _ONE_PASS_SEC
+            m.decode = types.MethodType(_decode, m)
         self._model_source     = f"clearvoice/{self._MODEL_NAME}"
         self._model_cache_path = str((models_dir() / "hf_cache").resolve())
 
