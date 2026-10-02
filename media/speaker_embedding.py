@@ -12,6 +12,8 @@ import torch
 
 from ..base import BaseModel, load_local_first
 
+EMB_MIN = 0.4            # 抽声纹最短(秒):更短的片段声纹不可靠,调用方据此不抽
+
 
 class SpeakerEmbeddingEngine(BaseModel):
     """Pyannote wespeaker 声纹嵌入引擎（说话人确认/纠错用）。
