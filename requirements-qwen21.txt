@@ -10,9 +10,8 @@
 #
 # 消费方式:不进变体 pyproject 的动态聚合(那是主环境的事),由 build_envs.py 单独 uv pip install。
 
-# ── 引导三件套:子进程要在这里反序列化引擎实例并写日志,缺一不可 ──────────────
-cloudpickle>=3.1
-atelier-core>=0.2.3
+# ── torch / torchvision ──────────────────────────────────────
+# 引导包 atelier-core / cloudpickle 不写在这里:由 build_envs.py 统一注入,钉成与主环境相同的版本。
 torch==2.5.1              # 与主环境同版本 → uv 硬链接复用,不额外占盘
 torchvision==0.20.1
 

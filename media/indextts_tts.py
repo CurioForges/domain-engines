@@ -7,9 +7,6 @@ import threading
 from pathlib import Path
 from typing import Optional
 
-import numpy as np
-import soundfile as sf
-import torch
 from atelier_core.core import logger
 
 from ..base import BaseModel, load_local_first
@@ -53,6 +50,11 @@ class IndexTTSEngine(BaseModel):
     模型目录由 config.toml [models].models_dir + _MODEL_DIR 决定。
     """
     HEAVY_INFERENCE = True   # 载权重上 GPU:仅管线上下文可用(base 闸 + 纪律测试对拍)
+    # 专属依赖环境:子进程跑在 .venvs/indextts(上游 uv.lock 原样,见 requirements-indextts.txt),与主环境语音链解耦。
+    # ⚠ 本模块顶层**不得 import 任何重依赖**(numpy/soundfile/torch 都算):spawn 子进程反序列化引擎类时会先 import
+    # 本模块,这一步早于换 site-packages,顶层 import 的包会从**主环境**加载并钉死(实测:主环境 torch 2.5.1 抢先载入,
+    # 子环境 torchaudio 2.8 报 undefined symbol)。重依赖一律在方法内 import。
+    ENV = "indextts"
 
     # 逐段回收保持基类默认(True):生产双卡并发跑上百任务验证过 True 稳定。曾误判
     # "并发 empty_cache 竞态"而关掉——真凶是 map_concurrent 跨线程传引擎致 current-device
@@ -136,6 +138,8 @@ class IndexTTSEngine(BaseModel):
         超阈才裁到"最后有声帧 +_TAIL_PAD"(护自然尾音),并对裁点做 _TAIL_FADE 淡出(切点本就在深
         静音区、近零振幅,加淡出双保险防硬切爆音)。失败静默跳过(裁切是优化,不该拖垮合成)。"""
         try:
+            import numpy as np  # noqa: PLC0415 — ENV 引擎:重依赖方法内 import(见 ENV 注释)
+            import soundfile as sf  # noqa: PLC0415
             y, sr = sf.read(str(path), dtype="float32")
             mono = y.mean(axis=1) if getattr(y, "ndim", 1) > 1 else y
             if mono.size < sr:                          # <1s 音频不处理
@@ -271,6 +275,8 @@ class IndexTTSEngine(BaseModel):
         seed: int | None = None,
         **_kwargs,
     ) -> dict:
+        import soundfile as sf  # noqa: PLC0415 — ENV 引擎:重依赖方法内 import(见 ENV 注释)
+        import torch  # noqa: PLC0415
         if not isinstance(text, str) or not text.strip():
             raise ValueError("Text input cannot be empty")
         text = self._expand_acronyms(text)   # CIG→"C I G" 逐字母读(否则 IndexTTS 小写化成 "cig" 读音节)
@@ -363,6 +369,7 @@ class IndexTTSEngine(BaseModel):
 
         失败不抛:变速是兜底增强,坏了应保留原产出而不是让整句合成失败(原时长照常返回)。
         """
+        import soundfile as sf  # noqa: PLC0415 — ENV 引擎:重依赖方法内 import(见 ENV 注释)
         from .ffmpeg_tools import FfmpegTools
 
         tmp = path.with_suffix(".fit.wav")
@@ -384,6 +391,7 @@ class IndexTTSEngine(BaseModel):
         抽成方法是为了让语速自检能**用同一条路径**重合成——否则修正产出会绕过跑飞护栏,
         变成"治好了慢、放进来一个跑飞"(单一逻辑)。
         """
+        import soundfile as sf  # noqa: PLC0415 — ENV 引擎:重依赖方法内 import(见 ENV 注释)
         cap = max(self._TTS_RUNAWAY_MIN, self._expected_dur(synth["text"]) * self._TTS_RUNAWAY_MULT)
         tmp = out_path.with_suffix(".try.wav")
         best: float | None = None
@@ -427,5 +435,6 @@ class IndexTTSEngine(BaseModel):
         # __del__→release→此处不能因 AttributeError 再抛(否则 __del__ 噪音刷屏)。
         if getattr(self, "model", None) is not None:
             del self.model
+        import torch  # noqa: PLC0415 — ENV 引擎:重依赖方法内 import(见 ENV 注释)
         if torch.cuda.is_available():
             torch.cuda.empty_cache()

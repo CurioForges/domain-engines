@@ -8,9 +8,8 @@
 # **磁盘代价接近零**:torch 与主环境同版本,uv 以硬链接复用缓存。
 # 消费方式同 requirements-qwen21.txt:由 build_envs.py 单独 uv pip install,不进变体 pyproject 聚合。
 
-# ── 引导三件套 ────────────────────────────────────────────────
-cloudpickle>=3.1
-atelier-core>=0.2.6
+# ── torch ─────────────────────────────────────────────────────
+# 引导包 atelier-core / cloudpickle 不写在这里:由 build_envs.py 统一注入,钉成与主环境相同的版本。
 torch==2.5.1              # 与主环境同版本 → uv 硬链接复用,不额外占盘
 
 # ── Nemotron-3-Diarization(transformers 原生实现)────────────────
