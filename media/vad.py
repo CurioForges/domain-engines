@@ -6,6 +6,8 @@
 - ``SileroVadEngine.frame_probs(wav)``:整轨逐帧人声概率 ``(probs, frame_sec)``;
 - ``speech_ratio``:纯计算(区间与人声区间的重叠占比),不载模型,保持模块函数。
 
+失败与"没有人声"严格分开:推理失败直接抛错;正常跑完一段都没检出 = 没有人声,``speech_ratio`` 得 0。
+
 用法:一个步骤内的多次调用放进同一个 ``with``(子进程只起一次),用完即释放::
 
     with SileroVadEngine() as vad:
@@ -60,7 +62,7 @@ class SileroVadEngine(BaseModel):
     def _timestamps(self, audio_path: str, sampling_rate: int) -> list[tuple[float, float]]:
         # 进度走 SSE 实时(logger.progress:不落 hub_logs、不进控制台;key 前端原地刷同一行、
         # done=True 清行)。VAD 被多个步骤反复调用,完成行若落库=黑匣子噪音;结果由返回值驱动,
-        # 无需持久。仅**失败**留 warning 进黑匣子(失败要留档)。
+        # 无需持久。**失败直接抛**:空列表只表示"跑完了、没有人声",不能拿它兜失败(否则调用方会把失败当没人声或反之)。
         try:
             from silero_vad import read_audio, get_speech_timestamps as _get_ts  # type: ignore[import]
             logger.progress("VAD 分析中: %s" % Path(audio_path).name,
@@ -80,8 +82,7 @@ class SileroVadEngine(BaseModel):
             return intervals
         except Exception as exc:
             logger.progress("", layer="ENGINES", component="VAD", key="vad", done=True)   # 清 live 行
-            logger.warning("silero-vad 推理失败,跳过 VAD 过滤 err=%s", exc, layer="ENGINES")
-            return []
+            raise RuntimeError(f"silero-vad 推理失败:{audio_path}") from exc
 
     def _frame_probs(self, wav: Any, sampling_rate: int) -> tuple[Any, float]:
         import numpy as np  # noqa: PLC0415
@@ -100,11 +101,11 @@ class SileroVadEngine(BaseModel):
 def speech_ratio(start: float, end: float, intervals: list[tuple[float, float]]) -> float:
     """计算 [start, end] 区间内人声占比（0.0–1.0）。
 
-    intervals 为空时返回 1.0（保守：不过滤），而非 0.0（过激：全部丢弃）。
+    ``intervals`` = VAD 检出的人声区间;为空 = 整段没有人声 → 0.0(VAD 失败由 ``timestamps`` 抛错,不会走到这里)。
     """
     dur = end - start
     if dur <= 0 or not intervals:
-        return 1.0
+        return 0.0
     overlap = sum(
         max(0.0, min(end, ve) - max(start, vs))
         for vs, ve in intervals
