@@ -2,8 +2,8 @@
 
 音频 → 每帧(0.01s)各说话人在说的概率 ``[帧数, 8]`` + 官方后处理(``extract_speaker_dict``,阈值 0.5)的说话段。
 说话人通道按出场顺序排;换人由模型逐帧给出,不经"局部分割 + 全局聚类"。模型卡:最多 8 人,英语 / 普通话等多语,
-训练含播客、电话、会议(约 1 万小时真实 + 8.3 万小时合成)。换人检测选型对比(vs pyannote diar 3.1、
-Streaming Sortformer v2.1)见 atelier-studio/tmp/spk_activity/。
+训练含播客、电话、会议(约 1 万小时真实 + 8.3 万小时合成)。换人检测选型(vs pyannote diar 3.1、Streaming Sortformer v2.1:
+构造真值无停顿接话召回 21/21,diar 3.1 只有 13/21)见 video 管线 docs/speaker_modules.md。
 
 依赖 transformers>=5.18,与主环境不可共存 → ``ENV = "nemotron"``(见 requirements-nemotron.txt);重依赖一律在
 方法内 import(主环境也要能 import 本模块以发现 ENV 声明)。
