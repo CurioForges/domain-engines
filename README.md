@@ -30,5 +30,10 @@
 - **先联网、失败再退离线**——hub 断网时每个文件先退避重试 5 次(单引擎白耗 30~110s);transformers 4.52.4 `utils/hub.py` 的断网回落分支 except 的是内置 `ConnectionError`,接不住 hub 抛的 `requests.exceptions.ConnectionError`,分词器类载入断网直接失败;gated 仓在线遇授权错误(非连接错误)也不回落缓存。
 - **用"某个文件存在"预判代替载入**——文件在不等于完整/可用;以本地载入是否成功为准。
 
+## 静音 / 停顿检测(`media/pause_detect.py`,全项目唯一实现)
+任意音频 → 两路停顿区间(**音节路**给说话 / **乐句路**给音乐及其他声音),区间中点 = 切点;调用方不传参数,算法只有常数、没有阈值。
+入口闸门挡物理上无声(数字静音 / 恒定底噪);"在整体里听不见"的分轨残留由手里有原混音的调用方判断。
+算法、常数、验证、被否方案与迁移清单见 [docs/pause_detect.md](docs/pause_detect.md)。其它静音判定逐个迁移到此后删除。
+
 ## 依赖(重!变体 pyproject 需纳入)
 GPU 推理栈:`torch` / `faster-whisper` / `ctranslate2` / `demucs` / `ollama` / `paddleocr` 等(按 CUDA 版本锁死)。挂载(header/schema)本身需 `ollama` 等;引擎实例化才载 torch/权重。具体清单见旧 Architecture pyproject 的重型依赖段。
