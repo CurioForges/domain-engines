@@ -96,20 +96,16 @@ class IndexTTSEngine(BaseModel):
     # 低于 4 主观上已明显拖沓。**注意与 _TTS_CHARS_PER_SEC(4.0)无关**——那是按文本量估
     # 期望时长的粗口径(含停顿),这里是音频实测的纯发音速率,两者同值属巧合。
     _TTS_MIN_RATE = 4.0           # 目标发音速率(音节/秒),低于此触发重合成
-    _TTS_RATE_MAX_FIX = 2         # 语速修正最多重合成次数(每次按实测比例收紧 df)
+    _TTS_RATE_MAX_FIX = 2         # 语速修正最多重合成次数(第一次丢情绪参考,之后按实测比例收紧 df;均不带情绪参考)
     # duration_factor 有 0.5 的硬下限(引擎侧),实测最慢的短句压到底仍只有 2.7–3.7 音节/秒、
     # 够不到目标 → 残差交给 ffmpeg 直接调总长(rubberband 保音高,与 S08 对齐用的同一条路径)。
     # **这是兜底不是主力**:生成层面压缩(df)音质优于事后变速,能用 df 解决的绝不走这里。
     # 下限 0.6:df 已承担大部分压缩,残差实测只需 0.67–0.92;压过 0.6(>1.67×)听感开始发飘,
     # 撞到即告警并只压到 0.6,不再追求达标(显式失败,不静默做出难听的东西)。
     _TTS_TEMPO_FLOOR = 0.6        # 事后变速的最短压缩比(相对原时长)
-    # 尾静音裁切(IndexTTS 偶发在结尾吐大段死静音,实录一句 7s 语音后拖 13s 静音,骗过跑飞护栏)。
-    # **极保守,专治异常大段静音**:尾静音 ≤_TAIL_TRIM_ABOVE 一律不动(正常输出尾 <0.3s,杜绝过切);
-    # 超阈才裁到"最后有声 +_TAIL_PAD",且切点落深静音区 + _TAIL_FADE 淡出(防硬切爆音)。
-    _TAIL_TRIM_ABOVE = 1.0        # 尾静音超此秒才裁(正常输出不碰)
-    _TAIL_PAD = 0.3               # 裁后保留尾垫(护自然尾音衰减)
-    _TAIL_FADE = 0.02             # 裁点淡出(秒),防硬切爆音
-    _TAIL_REL_DB = -40.0          # 有声判定:峰值 + 此 dB(相对,自适应响度);死静音远低于此
+    # 首尾静音裁切:IndexTTS 常在句首留 ~0.3s 静音、偶发在结尾吐大段死静音(实录一句 7s 语音后拖 13s,骗过跑飞护栏)。
+    # 只裁首尾**停顿**(engines ``pause_detect`` 音节路:无声核心 ≥ 本人音节周期),见 ``_trim_edge_silence``。
+    _EDGE_FADE = 0.02             # 裁点淡入 / 淡出(秒),防硬切爆音
     # 大写缩写逐字母拆读:IndexTTS 全小写化,"CIG"→"cig" 会读成音节;拆成 "C I G"(空格字母)才逐字母读。
     # 默认拆所有 ≥2 连续大写(逐字母缩写占多数:CIG/NBA/USB/API/GPU…);_ACRONYM_KEEP 里**当单词读的缩写**
     # (NASA/COVID…)不拆——避免过切降质(当初整体删除即因无差别拆把这类也拆了;现改默认拆 + 白名单)。
@@ -132,41 +128,41 @@ class IndexTTSEngine(BaseModel):
             text)
 
     @classmethod
-    def _trim_tail_silence(cls, path: Path) -> None:
-        """裁掉 IndexTTS **偶发的大段结尾死静音**(见类常量说明)。**极保守,只治异常**:
-        尾静音 ≤_TAIL_TRIM_ABOVE 秒一律不动(正常输出尾静音 <0.3s → 完全不碰,杜绝过切);
-        超阈才裁到"最后有声帧 +_TAIL_PAD"(护自然尾音),并对裁点做 _TAIL_FADE 淡出(切点本就在深
-        静音区、近零振幅,加淡出双保险防硬切爆音)。失败静默跳过(裁切是优化,不该拖垮合成)。"""
+    def _trim_edge_silence(cls, path: Path) -> None:
+        """裁掉合成音频首尾的**停顿**(``pause_detect`` 音节路里触文件头 / 尾的那两段:无声核心 ≥ 本人音节周期,无阈值)。
+        - 只认停顿、不认全部无声核心:最底层的界在整句响度上约 -17dB,首尾短于一个音节的核心常是弱起音 / 尾音衰减;
+        - 首:裁到停顿止点——起音陡,止点前已是静音(10-06 生产配音实测裁点前 80ms 在 -35~-74dB);
+        - 尾:停顿起点后**留一个本人音节周期**(节奏之内的部分归这个音节)再裁——衰减缓,停顿起点处还在 -8~-12dB、
+          再过 40–80ms 才落到 -40dB;留一个周期后裁掉部分最响帧中位 -69dB(起点直接裁是 -21.5dB,10-06 实测 208 句);
+        - 音节核不足两个(无从判断节奏,如单字短句)→ 不裁;整段无声不动(那是合成失败,留给调用方看)。
+        失败跳过(裁切是优化,不该拖垮合成)。"""
         try:
             import numpy as np  # noqa: PLC0415 — ENV 引擎:重依赖方法内 import(见 ENV 注释)
             import soundfile as sf  # noqa: PLC0415
+            from .pause_detect import detect_pauses  # noqa: PLC0415
             y, sr = sf.read(str(path), dtype="float32")
-            mono = y.mean(axis=1) if getattr(y, "ndim", 1) > 1 else y
-            if mono.size < sr:                          # <1s 音频不处理
+            dur = len(y) / sr
+            p = detect_pauses(y, sr)
+            if p.silent or p.syllable_period is None or not p.syllable:
                 return
-            win = max(1, int(0.02 * sr)); nf = mono.size // win
-            if nf < 2:
+            a = p.syllable[0][1] if p.syllable[0][0] == 0.0 else 0.0
+            b = p.syllable[-1][0] + p.syllable_period if p.syllable[-1][1] == dur else dur
+            if b <= a or (a == 0.0 and b == dur):
                 return
-            rms = np.sqrt((mono[:nf * win].reshape(nf, win) ** 2).mean(axis=1) + 1e-12)
-            db = 20.0 * np.log10(rms + 1e-9)
-            voiced = np.where(db >= db.max() + cls._TAIL_REL_DB)[0]
-            if voiced.size == 0:
-                return
-            last_end = (int(voiced[-1]) + 1) * win       # 最后有声样本(帧末)
-            tail_sil = (mono.size - last_end) / sr
-            if tail_sil <= cls._TAIL_TRIM_ABOVE:         # 尾静音不异常 → 不动(防过切)
-                return
-            keep = min(mono.size, last_end + int(cls._TAIL_PAD * sr))
-            out = y[:keep].copy()
-            fade = min(int(cls._TAIL_FADE * sr), keep)   # 裁点淡出,防硬切爆音
+            out = y[int(round(a * sr)):int(round(b * sr))].copy()
+            fade = min(int(cls._EDGE_FADE * sr), len(out) // 2)
             if fade > 1:
-                ramp = np.linspace(1.0, 0.0, fade, dtype="float32")
-                out[-fade:] = (out[-fade:] * (ramp[:, None] if out.ndim > 1 else ramp))
+                ramp = np.linspace(0.0, 1.0, fade, dtype="float32")
+                ramp = ramp[:, None] if out.ndim > 1 else ramp
+                if a > 0.0:
+                    out[:fade] *= ramp
+                if b < dur:
+                    out[-fade:] *= ramp[::-1]
             sf.write(str(path), out, sr)
-            logger.info("IndexTTS 裁尾静音:%.1fs → %.1fs(尾静音 %.1fs 属异常)",
-                        mono.size / sr, keep / sr, tail_sil, layer="ENGINES")
+            logger.info("IndexTTS 裁首尾静音:%.2fs → %.2fs(首 %.2fs / 尾 %.2fs)",
+                        dur, b - a, a, dur - b, layer="ENGINES")
         except Exception as exc:  # noqa: BLE001 — 裁切失败不影响合成产物
-            logger.warning("IndexTTS 裁尾静音失败(跳过)err=%s", exc, layer="ENGINES")
+            logger.warning("IndexTTS 裁首尾静音失败(跳过)err=%s", exc, layer="ENGINES")
 
     @staticmethod
     @contextlib.contextmanager
@@ -321,32 +317,39 @@ class IndexTTSEngine(BaseModel):
 
         # ── 输出自检 ②:语速太慢 ────────────────────────────────────────
         # 跑飞护栏只管"吐得太长",管不到"字都对、就是念得拖沓"。用音节核检测量**发音速率**
-        # (扣除停顿,见 media/speech_rate.py),低于目标就按比例收紧 duration_factor 重合成。
+        # (扣除停顿,见 media/speech_rate.py),低于目标就重合成。
         # 为何是发音速率而非总语速:停顿多不该靠压语速去治(那会把话说快、停顿还在),
         # 二者需要不同处置,这里只管"念得慢"这一种。
+        # 重合成**一律丢掉情绪参考**(用户 10-06 定):情绪参考是原声整单元截的,原声拖沓 / 带停顿时配音跟着慢
+        # (c5829ad0 首句实测:情绪强度降到 0.4,初次合成反而更慢、df 收紧也压不动,只能靠事后变速)。
+        # 第一次只丢情绪参考、df 不变(回到声线本身的语速);仍慢再按实测比例收紧 df。
         rate = self._measure_rate(output_path)
-        for _ in range(self._TTS_RATE_MAX_FIX):
+        plain = {**synth, "emo": None}
+        for k in range(self._TTS_RATE_MAX_FIX):
             if rate <= 0 or rate >= self._TTS_MIN_RATE:
                 break
+            drop_emo = k == 0 and synth["emo"] is not None
             # df 缩放 mel 目标长度 → 时长近似按 df 等比缩放,故速率近似按 1/df 变化。
             # 要把 rate 拉到 MIN_RATE,需要的新 df = 当前 df × (rate / 目标)。
-            new_df = max(0.5, df * (rate / self._TTS_MIN_RATE))
-            if new_df >= df - 1e-3:          # 已在下限 0.5,压不动了 —— 硬约束,不是失败
+            new_df = df if drop_emo else max(0.5, df * (rate / self._TTS_MIN_RATE))
+            if not drop_emo and new_df >= df - 1e-3:   # 已在下限 0.5,压不动了 —— 硬约束,不是失败
                 logger.info("IndexTTS 语速 %.2f 音节/秒 低于目标 %.1f,但 duration_factor 已达下限 "
                             "0.5,无法再压(文本 %d 字)", rate, self._TTS_MIN_RATE, len(text),
                             layer="ENGINES")
                 break
             cand = output_path.with_suffix(".rate.wav")
-            cand_dur = self._synth_guarded(synth, new_df, cand)
+            cand_dur = self._synth_guarded(plain, new_df, cand)
             cand_rate = self._measure_rate(cand)
-            logger.info("IndexTTS 语速修正:%.2f → %.2f 音节/秒(目标 %.1f)df %.3f→%.3f 文本 %d 字",
-                        rate, cand_rate, self._TTS_MIN_RATE, df, new_df, len(text), layer="ENGINES")
+            logger.info("IndexTTS 语速修正(%s):%.2f → %.2f 音节/秒(目标 %.1f)df %.3f→%.3f 文本 %d 字",
+                        "丢情绪参考" if drop_emo else "丢情绪参考 + 收紧 df", rate, cand_rate,
+                        self._TTS_MIN_RATE, df, new_df, len(text), layer="ENGINES")
             if cand_rate > rate:             # 只在**确实变快**时采纳,否则保留原take(重合成有随机性)
                 cand.replace(output_path)
                 best_dur, rate, df = cand_dur, cand_rate, new_df
             else:
                 cand.unlink(missing_ok=True)
-                break
+                if not drop_emo:             # df 收紧仍不变快 → 停;丢情绪参考没变快 → 还要试收紧 df
+                    break
 
         # ── 输出自检 ③:df 压不动的残差,用 ffmpeg 直接调总长 ──────────────
         # 走到这里 = 重合成已尽力(df 触底或不再变快)仍偏慢。整条等比压缩:发音时长与总时长
@@ -360,7 +363,7 @@ class IndexTTSEngine(BaseModel):
                 ratio = self._TTS_TEMPO_FLOOR
             best_dur = self._fit_duration(output_path, best_dur * ratio, rate)
 
-        # 音频后处理仅保留**异常尾静音裁切**(见 _trim_tail_silence,极保守只治偶发大段死静音);
+        # 音频后处理只有**首尾静音裁切**(见 _trim_edge_silence,只裁首尾停顿);
         # 其余后处理(裁语速/呼吸声等)仍不做——引擎出接近裸的合成音频。
         return {"path": str(output_path), "duration": float(best_dur or 0.0)}
 
@@ -406,7 +409,7 @@ class IndexTTSEngine(BaseModel):
                     emo_alpha=synth["alpha"] if synth["emo"] else 0.8,
                     duration_factor=df,
                 )
-            self._trim_tail_silence(tmp)   # 先裁异常尾静音 → dur 反映**有效语音**长度,跑飞护栏不再被尾静音骗
+            self._trim_edge_silence(tmp)   # 先裁首尾静音 → dur 反映**有效语音**长度,跑飞护栏 / 语速自检不被静音骗
             dur = len(sf.read(str(tmp))[0]) / sf.info(str(tmp)).samplerate
             if dur <= cap or best is None or dur < best:   # 合格 / 目前最短 → 存为产出
                 tmp.replace(out_path)

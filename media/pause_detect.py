@@ -121,7 +121,9 @@ def detect_pauses(y: np.ndarray, sr: int) -> Pauses:
         j = i
         while j < core.size and core[j]:
             j += 1
-        a, b = max(0.0, float(t[i]) - hop / 2), min(dur, float(t[j - 1]) + hop / 2)
+        # 帧按步长平铺(中心 ± 半步);首 / 末帧之外的边缘样本只被首 / 末帧的窗分析过 → 归首 / 末帧,核心触边即延到文件边
+        a = 0.0 if i == 0 else max(0.0, float(t[i]) - hop / 2)
+        b = dur if j == core.size else min(dur, float(t[j - 1]) + hop / 2)
         cores.append((a, b))
         if period is None or b - a >= period:                           # 5 音节路
             syllable.append((a, b))
