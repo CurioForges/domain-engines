@@ -23,7 +23,7 @@
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional, Union
 
@@ -44,6 +44,7 @@ class Pauses:
     """两路停顿区间(秒,原轴,升序、互不重叠)。区间中点 = 切点(``cuts``)。"""
     syllable: list[Span]                 # 音节路:说话用
     phrase: list[Span]                   # 乐句路:音乐及其他声音用
+    cores: list[Span] = field(default_factory=list)   # 全部无声核心(两路都是它的子集;算"去掉静音后的发音时长"用)
     silent: bool = False                 # 入口闸门判定整段物理上无声(两路都是整段一个区间)
     syllable_period: Optional[float] = None   # 本人音节周期(秒;音节核不足两个为 None)
     event_period: Optional[float] = None      # 声音事件周期(秒;事件不足两个为 None)
@@ -99,7 +100,7 @@ def detect_pauses(y: np.ndarray, sr: int) -> Pauses:
         y = y.mean(axis=1)
     dur = len(y) / sr
     if is_silent(y, sr):                                                # 0 入口闸门
-        return Pauses([(0.0, dur)], [(0.0, dur)], silent=True)
+        return Pauses([(0.0, dur)], [(0.0, dur)], [(0.0, dur)], silent=True)
     db, t = _intensity_db(y, sr)                                        # 1 强度包络
     hop = float(t[1] - t[0]) if t.size > 1 else 0.8 / MIN_PITCH
     loud = 10.0 ** (LOUDNESS_EXP * (db - float(np.quantile(db, 0.99))) / 10.0)   # 2 响度刻度
@@ -111,6 +112,7 @@ def detect_pauses(y: np.ndarray, sr: int) -> Pauses:
     ev_period = float(np.median(np.diff(ev))) if ev.size >= 2 else None
     syllable: list[Span] = []
     phrase: list[Span] = []
+    cores: list[Span] = []
     core, i = loud < floor, 0
     while i < core.size:                                                # 4 无声核心:三层最底层的每一段连续帧
         if not core[i]:
@@ -120,12 +122,13 @@ def detect_pauses(y: np.ndarray, sr: int) -> Pauses:
         while j < core.size and core[j]:
             j += 1
         a, b = max(0.0, float(t[i]) - hop / 2), min(dur, float(t[j - 1]) + hop / 2)
+        cores.append((a, b))
         if period is None or b - a >= period:                           # 5 音节路
             syllable.append((a, b))
         if ev_period is None or b - a >= ev_period:                     # 6 乐句路
             phrase.append((a, b))
         i = j
-    return Pauses(syllable, phrase, False, period, ev_period, int(nuc.size), int(ev.size))
+    return Pauses(syllable, phrase, cores, False, period, ev_period, int(nuc.size), int(ev.size))
 
 
 def detect_pauses_file(path: Union[str, Path]) -> Pauses:

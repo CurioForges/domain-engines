@@ -20,6 +20,7 @@ p = detect_pauses(y, sr)                  # 或 detect_pauses_file(path)
 p.syllable / p.phrase                     # 两路停顿区间
 p.cuts(p.syllable)                        # 切点 = 区间中点
 p.silent                                  # 入口闸门判定整段物理上无声(两路都是整段一个区间)
+p.cores                                   # 全部无声核心(两路都是它的子集;算"去掉静音后的发音时长"用)
 p.syllable_period / p.event_period        # 本人音节周期 / 声音事件周期(秒;不足两个为 None)
 is_silent(y, sr)                          # 单独用入口闸门
 ```
@@ -113,13 +114,14 @@ is_silent(y, sr)                          # 单独用入口闸门
 
 ## 迁移(逐个替换后删除旧实现)
 
-| 现有判定 | 位置 | 用途 |
-|---|---|---|
-| `detect_silence_array` / `detect_silence` | video `units/silence.py` | S01 各轨静音、S02 单人轨静音点、S03 有声门与句边界、S04b 停顿切分 |
-| `voiced_regions` / `voiced_ratio` | video `units/voice_segment.py` | S02 分段判定、气声聚合 |
-| `_voiced_spans` | `media/whisper_asr.py` | Whisper 提前收尾护栏 |
-| `_trim_tail_silence` | `media/indextts_tts.py` | 裁 TTS 异常尾静音 |
-| 人声占比(峰值 15%) | `media/audio_quality.py` | 音质门 `gate_voice` |
-| ffmpeg `silenceremove` | `media/ffmpeg_tools.py`(`extract_audio_segment(trim_silence)`) | S05 裁 TTS 前导静音 |
-| ffmpeg `silencedetect` | `media/ffmpeg_tools.py`(`FfmpegTools.detect_silence`) | **无调用方**,直接删 |
-| `_sounding_mask` | `media/speech_rate.py` | 论文语速算法内部的停顿,属论文复刻,保留 |
+| 现有判定 | 位置 | 用途 | 状态 |
+|---|---|---|---|
+| `detect_silence_array` / `detect_silence` | video `units/silence.py` | S01 各轨静音、S02 单人轨静音点、S03 有声门与句边界 | 待迁 |
+| 〃 | video `units/voice_ref_select.py` | S04b 停顿切分(音节路)、段发音时长(`cores`) | **已迁** |
+| `voiced_regions` / `voiced_ratio` | video `units/voice_segment.py` | S02 分段判定、气声聚合 | 待迁 |
+| `_voiced_spans` | `media/whisper_asr.py` | Whisper 提前收尾护栏 | 待迁 |
+| `_trim_tail_silence` | `media/indextts_tts.py` | 裁 TTS 异常尾静音 | 待迁 |
+| 人声占比(峰值 15%) | `media/audio_quality.py` | 音质门 `gate_voice` | 待迁 |
+| ffmpeg `silenceremove` | `media/ffmpeg_tools.py`(`extract_audio_segment(trim_silence)`) | S05 裁 TTS 前导静音 | 待迁 |
+| ffmpeg `silencedetect` | `media/ffmpeg_tools.py`(`FfmpegTools.detect_silence`) | **无调用方**,直接删 | 待迁 |
+| `_sounding_mask` | `media/speech_rate.py` | 论文语速算法内部的停顿,属论文复刻,保留 | 保留 |
