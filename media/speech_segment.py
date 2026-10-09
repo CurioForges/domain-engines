@@ -57,7 +57,7 @@ def _build_classifier(torch, d_model: int, n_transformer_layers: int):
 def _prepare_wav2vec(torch, Wav2Vec2Model, model_name: str, keep_layers: int, cache_dir: str):
     """载 XLS-R,只留前 keep_layers 层(其余换 Identity),末层 norm 也换 Identity。SHAS 原法。"""
     m = load_local_first(   # 本地优先:缓存齐则离线直载;缺/残才联网补(公开 XLS-R)
-        lambda: Wav2Vec2Model.from_pretrained(model_name, cache_dir=cache_dir), desc="XLS-R 骨干")
+        lambda: Wav2Vec2Model.from_pretrained(model_name, cache_dir=cache_dir, use_safetensors=True), desc="XLS-R 骨干")
     m.encoder.layers = torch.nn.ModuleList(
         [ly for i, ly in enumerate(m.encoder.layers) if i < keep_layers])
     m.encoder.layer_norm = torch.nn.Identity()

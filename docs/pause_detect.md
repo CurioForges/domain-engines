@@ -115,9 +115,9 @@ is_silent(y, sr)                          # 单独用入口闸门
 
 ## 迁移(逐个替换后删除旧实现)
 
-| 现有判定 | 位置 | 用途 | 状态 |
-|---|---|---|---|
-| `detect_silence_array` / `detect_silence` | video `units/silence.py` | S01 各轨静音、S02 单人轨静音点、S03 有声门与句边界 | 待迁 |
+| `detect_silence_array` / `detect_silence` | video `steps/s01_separation.py` | S01 各轨静音(人声走音节路、伴奏走乐句路) | **已迁** |
+| `detect_silence_array` / `detect_silence` | video `steps/s02_speaker_tracks.py` | S02 单人轨静音点(音节路) | **已迁** |
+| `detect_silence_array` / `detect_silence` | video `steps/s03_asr.py` | S03 有声门(乐句路)与句边界(音节路) | **已迁** |
 | 〃 | video `units/voice_ref_select.py` | S04b 停顿切分(音节路)、段发音时长(`cores`) | **已迁** |
 | `voiced_regions` / `voiced_ratio` | video `units/voice_segment.py` | S02 分段判定、气声聚合 | 待迁 |
 | `_voiced_spans` | `media/whisper_asr.py` | Whisper 提前收尾护栏:有声 = 全长 − 音节路停顿(扣全部 `cores` 会把一句 2.5s 的话只算 1.1s 有声、漏判) | **已迁** |
