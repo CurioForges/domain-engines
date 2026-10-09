@@ -3,7 +3,8 @@
 **只做一件事**:给一个音频片段(一段,已由上游定好边界)出**官方四标签概率**——
 ``{speech, singing, choir, rapping, music}``,概率经官方接口 ``self.model(wav, wav_lens)`` 取得。
 **引擎不判唱说**:比大小/阈值/边界都在管线算法层(``pipelines/video/units/voice_segment.py``:
-整轨能量切 → MFCC 变点 → 逐段送本引擎 → 四标签 argmax)。引擎只出模型概率(铁律:阈值住算法层)。
+整轨能量切 → MFCC 变点 → 逐段送本引擎 → 按"特化人声 ⊆ 说话"抑制大类说话后再四标签比大小)。
+引擎只出模型概率(铁律:阈值住算法层);``choir`` 与四标签同源输出,**当前判定不消费它**。
 
 ⚠ **别拆池化层逐帧取概率**:官方微调头对 patch 维求 logits 均值后才 sigmoid,只有池化后的值受过训练
 监督;逐 patch 的 sigmoid 是未校准的内部量。且实测**节奏类标签依赖窗内上下文**——同一段说唱,官方整段
@@ -93,7 +94,7 @@ class SingingDetectEngine(BaseModel[dict]):
     # ── 推理 ──────────────────────────────────────────────────────────────────
     def _infer_impl(self, input_data: Union[str, Path, "np.ndarray"]) -> dict:
         """一段音频(wav 路径 / 16kHz mono float32 数组)→ ``{speech, singing, choir, rapping, music}``
-        官方标签概率。**不判唱说**:比大小与边界在管线算法层(见模块文档)。"""
+        官方标签概率。**不判唱说**:抑制、比大小与边界都在管线算法层(见模块文档)。"""
         import librosa
 
         if isinstance(input_data, np.ndarray):
