@@ -28,11 +28,9 @@ _PHANTOM_COMPRESSION = 3.0     # segment compression_ratio > 此 = 退化重复(
 # **出口覆盖护栏(漏转补转)**:openai-whisper 在一个 30s 窗口里一旦吐出结束符,窗口余下部分整段跳过、
 # 不报错(实录 job ec0732a0 一个 23s clip 只转首句,后 20.5s 有声无词;把尾段单独喂即全出)。故转完
 # 自检:有声却无词覆盖 ≥_MISS_MIN 秒的区间 → 官方 ``clip_timestamps`` 只重转这些区间,最多 _COVER_ROUNDS 轮。
-# 有声判定为**非官方自定口径**(与 S03 句边界口径一致:0.1s 帧 RMS,低于该音频 p95 帧响度 −30dB 即静音)。
+# 有声 = 全长 − engines ``pause_detect`` 音节路的停顿(短于一个音节的音节间无声算在说话里;全项目唯一静音判定)。
 _MISS_MIN = 2.0                # 连续有声无词 ≥ 此秒 = 漏转(与 S03 漏转告警同口径)
 _COVER_ROUNDS = 3              # 补转轮数上限(补不出新词即停;有上限不会无限重试)
-_VOICE_FRAME = 0.1             # 有声判定帧长(秒)
-_VOICE_REL_DB = -30.0          # 相对 p95 帧响度的静音阈
 _WORD_PAD = 0.3                # 词覆盖外扩(秒):词级戳边界误差 + 词间自然停顿不算漏转
 
 
@@ -206,28 +204,20 @@ class WhisperEngine(BaseModel):
 
     @staticmethod
     def _voiced_spans(audio) -> list[tuple[float, float]]:
-        """有声区间(秒):0.1s 帧 RMS dB ≥ p95 帧响度 + _VOICE_REL_DB(非官方自定口径,见模块注)。"""
-        import numpy as np
+        """有声区间(秒)= 全长 − engines ``pause_detect`` 音节路的停顿(整段无声 → 空)。护栏问的是"有没有一段在说话却没词",
+        音节间短于一个音节的无声属于说话本身;若扣全部无声核心,一句 2.5s 的话只剩 1.1s"有声"(10-06 实测)。"""
         from whisper.audio import SAMPLE_RATE
+        from .pause_detect import detect_pauses
 
-        n = int(_VOICE_FRAME * SAMPLE_RATE)
-        k = len(audio) // n
-        if k == 0:
-            return []
-        rms = np.sqrt(np.mean(np.square(audio[:k * n].reshape(k, n)), axis=1))
-        db = 20.0 * np.log10(rms + 1e-10)
-        on = db >= np.percentile(db, 95) + _VOICE_REL_DB
+        dur = len(audio) / SAMPLE_RATE
         spans: list[tuple[float, float]] = []
-        i = 0
-        while i < k:
-            if on[i]:
-                j = i
-                while j < k and on[j]:
-                    j += 1
-                spans.append((i * _VOICE_FRAME, j * _VOICE_FRAME))
-                i = j
-            else:
-                i += 1
+        cur = 0.0
+        for a, b in detect_pauses(audio, SAMPLE_RATE).syllable:
+            if a > cur:
+                spans.append((cur, a))
+            cur = max(cur, b)
+        if cur < dur:
+            spans.append((cur, dur))
         return spans
 
     @staticmethod

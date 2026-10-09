@@ -6,7 +6,7 @@
 评分构成——两类因子:
   · 质量分(加权和):时长甜区 + 响度稳定 + 电平充足;
   · 淘汰门(乘法):语音占比(无声→0)+ 无削波(削波→0)。
-纯声学、可单测、不引推理框架、不动 pyproject。
+纯声学、可单测、不引推理框架、不动 pyproject。语音帧判定走 ``pause_detect``(无声核心以外即语音)。
 """
 
 from __future__ import annotations
@@ -15,6 +15,8 @@ from pathlib import Path
 from typing import Union
 
 import numpy as np
+
+from .pause_detect import detect_pauses
 
 
 def _sweet(x: float, lo: float, hi: float) -> float:
@@ -94,8 +96,10 @@ def voice_ref_components(samples: np.ndarray, sr: int, *,
         return dict(zero)
     rms = np.sqrt((x[:nf * win].reshape(nf, win) ** 2).mean(axis=1) + 1e-12)
 
-    thr = max(1e-4, 0.15 * float(rms.max()))            # 语音帧门限(峰值 15%)
-    voiced = rms >= thr
+    centers = (np.arange(nf) + 0.5) * win / sr          # 语音帧 = 帧中心不在 pause_detect 无声核心里(全项目唯一静音判定)
+    voiced = np.ones(nf, dtype=bool)
+    for a, b in detect_pauses(x, sr).cores:
+        voiced[(centers >= a) & (centers < b)] = False
     voiced_ratio = float(voiced.mean())
     vr = rms[voiced]
 

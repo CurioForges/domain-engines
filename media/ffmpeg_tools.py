@@ -22,9 +22,6 @@ from .ffmpeg_tool import FfmpegTool
 
 class FfmpegTools:
 
-    _SILENCE_NOISE_DB: float = -25.0   # silencedetect 噪声门限
-    _SILENCE_MIN_DUR: float  = 1.5     # 最短静音时长（秒）
-
     # ── 音频提取 ──────────────────────────────────────────────────────────
 
     @staticmethod
@@ -71,31 +68,6 @@ class FfmpegTools:
         except ValueError:
             return -70.0
         return f if f > -70.0 else -70.0
-
-    @staticmethod
-    def detect_silence(path: Union[str, Path]) -> list[tuple[float, float]]:
-        """检测音频中的静音区间，返回 [(start, end), ...] 列表。
-
-        若最后一段静音延伸到文件末尾（无对应 silence_end），
-        自动用文件总时长补全区间。
-        """
-        total_dur = FfmpegTool.get_duration(path, strict=True)
-        result = FfmpegTool.run(
-            [
-                "-i", str(path),
-                "-af", (
-                    f"silencedetect=noise={FfmpegTools._SILENCE_NOISE_DB:.0f}dB"
-                    f":d={FfmpegTools._SILENCE_MIN_DUR}"
-                ),
-                "-f", "null", "-",
-            ],        )
-        merged = result["stdout"] + result["stderr"]
-        starts = [float(m) for m in re.findall(r"silence_start:\s*([\d.eE+\-]+)", merged)]
-        ends   = [float(m) for m in re.findall(r"silence_end:\s*([\d.eE+\-]+)",   merged)]
-        silences = list(zip(starts, ends))
-        if len(starts) > len(ends):
-            silences.append((starts[-1], total_dur))
-        return silences
 
     # ── 音频混合 ──────────────────────────────────────────────────────────
 
@@ -200,14 +172,11 @@ class FfmpegTools:
         output: Union[str, Path],
         span: tuple[float, float],
         *,
-        trim_silence: bool = False,
         denoise: bool = False,
     ) -> dict:
-        """从音频中截取 span=(start, end) 区间，可选静音裁剪和去噪（pcm_s16le 输出）。"""
+        """从音频中截取 span=(start, end) 区间，可选去噪（pcm_s16le 输出）。静音判定不在这里(engines ``pause_detect``)。"""
         start, end = span
         af_parts: list[str] = []
-        if trim_silence:
-            af_parts.append("silenceremove=start_periods=1:start_threshold=-60dB")
         if denoise:
             af_parts.append("anlmdn=s=7:p=0.002:r=0.002:m=15")
         cmd: list[str] = ["-i", str(source), "-ss", str(start), "-to", str(end)]

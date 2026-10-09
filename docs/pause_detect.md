@@ -20,6 +20,7 @@ p = detect_pauses(y, sr)                  # 或 detect_pauses_file(path)
 p.syllable / p.phrase                     # 两路停顿区间
 p.cuts(p.syllable)                        # 切点 = 区间中点
 p.silent                                  # 入口闸门判定整段物理上无声(两路都是整段一个区间)
+p.cores                                   # 全部无声核心(两路都是它的子集;算"去掉静音后的发音时长"、裁首尾静音用)
 p.syllable_period / p.event_period        # 本人音节周期 / 声音事件周期(秒;不足两个为 None)
 is_silent(y, sr)                          # 单独用入口闸门
 ```
@@ -36,6 +37,7 @@ is_silent(y, sr)                          # 单独用入口闸门
    以本段 99 分位为 1 → 与整体音量无关;数字静音 = 0。dB 刻度上帧分布单调无谷,响度刻度上出现分层(实测)。
 3. **分层**:响度做一维聚类(每帧归中心最近的一层,迭代到归属不变)。两层 → "低能量 / 说话"界;三层 → 最底层(无声层)界。
 4. **无声核心** = 三层最底层的**每一段**连续帧。两层界以下、不在最底层的只是衰减 / 起音 / 弱辅音,不是候选。
+   区间按帧步长平铺(帧中心 ± 半步);首 / 末帧之外的边缘样本只被首 / 末帧的窗分析过,归首 / 末帧——**触边的核心恰好从 0 起 / 到全长止**,调用方据此认首尾静音。
 5. **音节路**:无声核心时长 ≥ 本人音节周期 P(相邻音节核间隔中位数)。音节核 = `speech_rate.analyze` 论文口径:强度峰高于两层界、
    与前一存活峰之间下探 ≥ 2dB、峰处有基频 50–450Hz(声带振动,排除擦音 / 爆破音的强度峰)。短于一个音节 = 节奏之内的音节间隙。
 6. **乐句路**(排除法):无声核心时长 ≥ 声音事件周期。事件 = 高于无声层的**全部**强度峰(同样下探 2dB,**不做基频校验**——
@@ -113,13 +115,14 @@ is_silent(y, sr)                          # 单独用入口闸门
 
 ## 迁移(逐个替换后删除旧实现)
 
-| 现有判定 | 位置 | 用途 |
-|---|---|---|
-| `detect_silence_array` / `detect_silence` | video `units/silence.py` | S01 各轨静音、S02 单人轨静音点、S03 有声门与句边界、S04b 停顿切分 |
-| `voiced_regions` / `voiced_ratio` | video `units/voice_segment.py` | S02 分段判定、气声聚合 |
-| `_voiced_spans` | `media/whisper_asr.py` | Whisper 提前收尾护栏 |
-| `_trim_tail_silence` | `media/indextts_tts.py` | 裁 TTS 异常尾静音 |
-| 人声占比(峰值 15%) | `media/audio_quality.py` | 音质门 `gate_voice` |
-| ffmpeg `silenceremove` | `media/ffmpeg_tools.py`(`extract_audio_segment(trim_silence)`) | S05 裁 TTS 前导静音 |
-| ffmpeg `silencedetect` | `media/ffmpeg_tools.py`(`FfmpegTools.detect_silence`) | **无调用方**,直接删 |
-| `_sounding_mask` | `media/speech_rate.py` | 论文语速算法内部的停顿,属论文复刻,保留 |
+| 现有判定 | 位置 | 用途 | 状态 |
+|---|---|---|---|
+| `detect_silence_array` / `detect_silence` | video `units/silence.py` | S01 各轨静音、S02 单人轨静音点、S03 有声门与句边界 | 待迁 |
+| 〃 | video `units/voice_ref_select.py` | S04b 停顿切分(音节路)、段发音时长(`cores`) | **已迁** |
+| `voiced_regions` / `voiced_ratio` | video `units/voice_segment.py` | S02 分段判定、气声聚合 | 待迁 |
+| `_voiced_spans` | `media/whisper_asr.py` | Whisper 提前收尾护栏:有声 = 全长 − 音节路停顿(扣全部 `cores` 会把一句 2.5s 的话只算 1.1s 有声、漏判) | **已迁** |
+| `_trim_tail_silence` | `media/indextts_tts.py` | 裁 TTS 首尾停顿(改名 `_trim_edge_silence`,并入下行的前导裁切):首裁到首停顿止点;尾停顿起点后留一个本人音节周期再裁(衰减缓,停顿起点处还在 -8~-12dB);音节周期测不出不裁 | **已迁** |
+| 人声占比(峰值 15%) | `media/audio_quality.py` | 音质门 `gate_voice` 等:语音帧 = 不在 `cores` 里 | **已迁** |
+| ffmpeg `silenceremove` | `media/ffmpeg_tools.py`(`extract_audio_segment(trim_silence)`) | S05 裁 TTS 前导静音 → 引擎 `_trim_edge_silence` | **已删** |
+| ffmpeg `silencedetect` | `media/ffmpeg_tools.py`(`FfmpegTools.detect_silence`) | 无调用方 | **已删** |
+| `_sounding_mask` | `media/speech_rate.py` | 论文语速算法内部的停顿,属论文复刻,保留 | 保留 |
