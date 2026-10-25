@@ -269,9 +269,7 @@ class EngineDomain:
         ))['data']
 
     async def consumer_ready(self, msg):
-        """pipelines 重启或恢复后请求本引擎实例的完整能力快照。"""
-        if msg.source_domain != 'pipelines':
-            raise PermissionError('能力快照只允许 pipelines 请求')
+        """请求本引擎实例向能力消费者重新发送完整快照。"""
         consumer_epoch = msg.data.get('consumer_epoch')
         if not isinstance(consumer_epoch, str) or not consumer_epoch.isdigit():
             raise ValueError('consumer_epoch 必须是 Runtime instance_id 字符串')
@@ -311,10 +309,8 @@ class EngineDomain:
         return {'invocations': await self.records(filter={'job_id': msg.data['job_id']})}
 
     def cancel(self, msg):
-        """Cancel this sender's queued or running engine invocation."""
+        """Cancel the queued or running invocation identified by call_id."""
         entry = self.active.get(msg.data['call_id'])
-        if entry and entry['source'] != msg.source_domain:
-            raise PermissionError('只有调用来源域可以取消该调用')
         if entry:
             entry['cancel'].set()
         return {'cancel_requested': bool(entry)}
