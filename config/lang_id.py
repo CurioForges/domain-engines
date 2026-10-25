@@ -24,8 +24,8 @@ _ENGINE_LANG_TABLE: dict[tuple[type, LangId], str] | None = None
 
 
 def _build_engine_lang_table() -> dict[tuple[type, LangId], str]:
-    from .llm.translation import TranslationEngine
-    from .media.whisper_asr import WhisperEngine
+    from domains.engines.llm.translation import TranslationEngine
+    from domains.engines.media.whisper_asr import WhisperEngine
 
     rows: list[tuple[type, dict[LangId, str]]] = [
         (

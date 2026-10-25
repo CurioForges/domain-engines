@@ -35,7 +35,46 @@ _WORD_PAD = 0.3                # 词覆盖外扩(秒):词级戳边界误差 + �
 
 
 class WhisperEngine(BaseModel):
-    """openai-whisper 全文件单次推理 ASR 引擎。"""
+    """openai-whisper 全文件单次推理 ASR 引擎。
+    
+    接口地址：engines.WhisperEngine
+    
+    输入（data 为 JSON 对象）：
+      init：构造参数对象，可省略。
+      kwargs：推理参数对象，按下方参数填写。
+      args：位置参数数组，可省略；与 kwargs 对应同一套推理参数，不重复填写。
+    
+    构造参数（data.init）：
+      device_id：Optional[int]；可省略，默认 None。
+    
+    推理参数（data.kwargs）：
+      input_data：Union[str, Path]；必填。
+      language：Optional[str]；可省略，默认 None。
+      key_phrases：Optional[list[str]]；可省略，默认 None。
+      detect_only：bool；可省略，默认 False。
+    
+    参数与结果说明：
+    全文件单次 ASR 推理，含 tempo 拉伸与时间戳还原。
+    
+    key_phrases=元数据抽出的主体专名(见 asr_context),给则作 initial_prompt 偏置
+    识别器拼对生造/冷门专名(Whisper 原生上下文偏置手段)。
+    detect_only=True:只判语种不转写(官方 README 低层用法:前 30s → log-Mel → ``model.detect_language``)。
+    
+    Returns:
+        {"text": str, "segments": list[dict]};detect_only 时
+        {"language": str, "language_probs": dict[str, float](前 10 名)}
+    
+    返回值：
+      dict
+      普通值直接返回；图像、数组和张量返回引擎域文件引用，可传给后续引擎还原。
+    
+    执行约定：
+      本域内串行完成加载、推理和资源释放；失败返回 execution_failed。
+      call_id 可选，用于业务调用去重与取消；不传时采用内核 message_id。
+      job_id、attempt、step 为可选审计字段。模型依赖与权重在实际调用时检查。
+    """
+
+    ENV = 'hf4-media'
     HEAVY_INFERENCE = True   # 载权重上 GPU:仅管线上下文可用(base 闸 + 纪律测试对拍)
 
     # 注:word_timestamps 用 forward hook 捕获 QK 做对齐(whisper/timing.py),**同进程多线程

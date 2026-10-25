@@ -8,8 +8,7 @@ PP-OCRv6 是统一多语种识别模型（简中/繁中/英文/日文/拼音等�
 中英混排一次读出。模型由 PaddleX 自动下载到 checkpoints/paddlex/official_models
 （见 BaseModel._ensure_model_cache_env 设的 PADDLE_PDX_CACHE_HOME）。
 
-本机 oneDNN(mkldnn) 在新 PIR 执行器上有 `ConvertPirAttribute2RuntimeAttribute` 未实现 bug
-（onednn_instruction.cc），故 **强制 enable_mkldnn=False** 关掉 oneDNN 绕过（CPU 推理，略慢，输出一致）。
+独立 Paddle 环境默认启用 oneDNN；enable_mkldnn 可显式控制，失败不静默禁用加速。
 """
 from __future__ import annotations
 
@@ -22,17 +21,66 @@ from atelier_core.core import logger
 
 class PaddleOCREngine(BaseModel):
     """PaddleOCR 3.x 文字检测 + 识别引擎(PP-OCRv6 统一多语种)。
-
+    
     用法：
         with PaddleOCREngine() as engine:
             result = engine.infer(Path("cover.jpg"))
             for r in result["regions"]:
                 print(r["text"], r["bbox"], r["confidence"])
-
+    
     返回的 bbox 为轴对齐矩形 {"x1", "y1", "x2", "y2"}（像素坐标）。
     points 为原始四边形四个角点，适合旋转文字场景。
     regions 按面积从大到小排序，方便直接取 [0] 拿最大文字块。
+    
+    接口地址：engines.PaddleOCREngine
+    
+    输入（data 为 JSON 对象）：
+      init：构造参数对象，可省略。
+      kwargs：推理参数对象，按下方参数填写。
+      args：位置参数数组，可省略；与 kwargs 对应同一套推理参数，不重复填写。
+    
+    构造参数（data.init）：
+      use_gpu：bool；可省略，默认 False。
+      enable_mkldnn：bool；可省略，默认 True，CPU oneDNN 加速。
+    
+    构造说明：
+    Args:
+        use_gpu: 是否用 GPU 推理（CPU 通常已足够快；oneDNN 仅 CPU 路径，GPU 不受 bug 影响）。
+    
+    推理参数（data.kwargs）：
+      image：Union[str, Path]；必填。
+    
+    参数与结果说明：
+    检测图片中所有文字区域。
+    
+    Args:
+        image: 图片路径。
+    
+    Returns:
+        {
+            "regions": [
+                {
+                    "text":       识别出的文字字符串,
+                    "confidence": 置信度 0-1,
+                    "bbox":       {"x1", "y1", "x2", "y2"} 轴对齐矩形,
+                    "points":     [[x,y]×4] 原始四边形角点,
+                    "area":       像素面积（用于排序）,
+                },
+                ...  # 按面积从大到小排序
+            ]
+        }
+    
+    返回值：
+      dict
+      普通值直接返回；图像、数组和张量返回引擎域文件引用，可传给后续引擎还原。
+    
+    执行约定：
+      本域内串行完成加载、推理和资源释放；失败返回 execution_failed。
+      call_id 可选，用于业务调用去重与取消；不传时采用内核 message_id。
+      job_id、attempt、step 为可选审计字段。模型依赖与权重在实际调用时检查。
     """
+
+    ENV = 'paddle-ocr'
     HEAVY_INFERENCE = True   # 载权重上 GPU:仅管线上下文可用(base 闸 + 纪律测试对拍)
 
     _MODEL_NAME = "paddleocr-v6"
@@ -40,7 +88,7 @@ class PaddleOCREngine(BaseModel):
     _LOAD_PROGRESS_REFRESH_SEC: float = 0.0
     _INFER_PROGRESS_REFRESH_SEC: float = 0.0
 
-    def __init__(self, use_gpu: bool = False) -> None:
+    def __init__(self, use_gpu: bool = False, enable_mkldnn: bool = True) -> None:
         """
         Args:
             use_gpu: 是否用 GPU 推理（CPU 通常已足够快；oneDNN 仅 CPU 路径，GPU 不受 bug 影响）。
@@ -48,6 +96,7 @@ class PaddleOCREngine(BaseModel):
         super().__init__()
         self.model_name = self._MODEL_NAME
         self._use_gpu = use_gpu
+        self._enable_mkldnn = enable_mkldnn
         self.device = "gpu" if use_gpu else "cpu"
 
     def _load_impl(self, device_id: Optional[str] = None) -> None:
@@ -62,7 +111,7 @@ class PaddleOCREngine(BaseModel):
         self.model = load_local_first(
             lambda: PaddleOCR(
                 device=self.device,
-                enable_mkldnn=False,            # 关 oneDNN，绕过本机 PIR onednn_instruction 未实现 bug
+                enable_mkldnn=self._enable_mkldnn,
                 use_doc_orientation_classify=False,  # 封面无需整图方向矫正
                 use_doc_unwarping=False,             # 封面无需去扭曲
                 use_textline_orientation=True,       # 仍支持旋转文字行

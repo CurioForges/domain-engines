@@ -10,15 +10,42 @@ import os
 from pathlib import Path
 from typing import Optional, Union
 
-import torch
 
 from atelier_core.core import logger
 from ..base import BaseModel, load_local_first, models_dir
 
 
 class OverlapDetectEngine(BaseModel):
-    """重叠语音检测:音频文件 → 多人同时说话时段。"""
+    """重叠语音检测:音频文件 → 多人同时说话时段。
+    
+    接口地址：engines.OverlapDetectEngine
+    
+    输入（data 为 JSON 对象）：
+      init：构造参数对象，可省略。
+      kwargs：推理参数对象，按下方参数填写。
+      args：位置参数数组，可省略；与 kwargs 对应同一套推理参数，不重复填写。
+    
+    构造参数（data.init）：
+      device_id：Optional[int]；可省略，默认 None。
+    
+    推理参数（data.kwargs）：
+      input_data：Union[str, Path]；必填。
+      可接收额外关键字参数，具体行为见本引擎说明。
+    
+    参数与结果说明：
+    音频文件(任意采样率/声道,内部转 16k 单声道)→ ``{"overlaps": [(start, end)], "duration": 秒}``。
+    
+    返回值：
+      dict
+      普通值直接返回；图像、数组和张量返回引擎域文件引用，可传给后续引擎还原。
+    
+    执行约定：
+      本域内串行完成加载、推理和资源释放；失败返回 execution_failed。
+      call_id 可选，用于业务调用去重与取消；不传时采用内核 message_id。
+      job_id、attempt、step 为可选审计字段。模型依赖与权重在实际调用时检查。
+    """
     HEAVY_INFERENCE = True   # 载权重上 GPU:仅管线上下文可用(base 闸 + 纪律测试对拍)
+    ENV = 'speech'
 
     _MODEL_NAME = "segmentation-3.0"
     _SAMPLE_RATE = 16000
@@ -31,15 +58,18 @@ class OverlapDetectEngine(BaseModel):
             self.device = f"cuda:{device_id}" if device_id >= 0 else "cpu"
 
     def _load_impl(self, device_id: Optional[str] = None) -> None:
+        import torch
         from pyannote.audio import Model
         from pyannote.audio.pipelines import OverlappedSpeechDetection
 
         local_device = device_id if device_id is not None else self.device
+        from .pyannote_weights import loading_context
 
         def _load():
             # pyannote 遇仓不可达/gated 未授权会 print 后 **return None** 而非抛——须显式判,否则被当成功
-            m = Model.from_pretrained("pyannote/segmentation-3.0",
-                                      use_auth_token=os.environ.get("HUGGINGFACE_TOKEN", "").strip() or None)
+            with loading_context():
+                m = Model.from_pretrained("pyannote/segmentation-3.0",
+                                          use_auth_token=os.environ.get("HUGGINGFACE_TOKEN", "").strip() or None)
             if m is None:
                 raise RuntimeError("pyannote Model.from_pretrained 返回 None: segmentation-3.0")
             return m
@@ -62,6 +92,7 @@ class OverlapDetectEngine(BaseModel):
     def _infer_impl(self, input_data: Union[str, Path], **_kwargs) -> dict:
         """音频文件(任意采样率/声道,内部转 16k 单声道)→ ``{"overlaps": [(start, end)], "duration": 秒}``。"""
         import librosa
+        import torch
 
         p = Path(input_data)
         if not p.exists():

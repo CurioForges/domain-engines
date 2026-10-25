@@ -20,9 +20,40 @@ from ..base import BaseModel, load_local_first, models_dir
 
 
 class LangIdEngine(BaseModel):
-    """AmberNet 口语语言识别(NeMo EncDecSpeakerLabelModel,VoxLingua107 107 语种)。"""
+    """AmberNet 口语语言识别(NeMo EncDecSpeakerLabelModel,VoxLingua107 107 语种)。
+    
+    接口地址：engines.LangIdEngine
+    
+    输入（data 为 JSON 对象）：
+      init：构造参数对象，可省略。
+      kwargs：推理参数对象，按下方参数填写。
+      args：位置参数数组，可省略；与 kwargs 对应同一套推理参数，不重复填写。
+    
+    构造参数（data.init）：
+      device_id：Optional[int]；可省略，默认 None。
+    
+    推理参数（data.kwargs）：
+      input_data：Union[str, Path]；必填。
+    
+    参数与结果说明：
+    识别音频源语言 → ``{"lang": ISO-639 短码, "prob": top1 softmax 概率}``。
+    
+    与官方 ``get_label`` 同一路径(重采样到训练采样率 → ``infer_segment`` → logits argmax,标签一致),
+    **另取 softmax 概率作置信度**(非官方输出:get_label 只返标签)。概率低 = 该说话人口音/内容超出模型
+    能力(实测判错时 top1 均值 0.48、判对 0.90),调用方据此决定是否采信。
+    
+    返回值：
+      dict
+      普通值直接返回；图像、数组和张量返回引擎域文件引用，可传给后续引擎还原。
+    
+    执行约定：
+      本域内串行完成加载、推理和资源释放；失败返回 execution_failed。
+      call_id 可选，用于业务调用去重与取消；不传时采用内核 message_id。
+      job_id、attempt、step 为可选审计字段。模型依赖与权重在实际调用时检查。
+    """
 
     HEAVY_INFERENCE = True   # 载权重上 GPU:仅管线上下文可用(base 闸 + 纪律测试对拍)
+    ENV = 'speech'
 
     _LID_MAX_SEC = 60   # LID 只需一小段代表性语音;长轨截断省显存/提速(不损准确)
 

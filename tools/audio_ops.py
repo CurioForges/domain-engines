@@ -1,0 +1,80 @@
+"""Engine-owned audio tools. No task or pipeline implementation imports."""
+from pathlib import Path
+
+
+def extract_audio(input_path,output_path):
+    from domains.engines.media.ffmpeg_tools import FfmpegTools
+    output=Path(output_path)
+    FfmpegTools.extract_audio(Path(input_path),output)
+    return {'path':str(output)}
+
+
+def detect_pauses(path):
+    from domains.engines.media.pause_detect import detect_pauses_file
+    pauses=detect_pauses_file(Path(path))
+    return {'syllable':pauses.syllable,'phrase':pauses.phrase,'cores':pauses.cores}
+
+
+def voice_ref_metrics(audio, sampling_rate):
+    from domains.engines.media.audio_quality import voice_ref_components
+    from domains.engines.media.speech_rate import analyze
+    return {'components':voice_ref_components(audio,sampling_rate),
+            'n_syllables':analyze(audio,sampling_rate).n_syllables}
+
+
+def extract_audio_segment(source, output, span, denoise=False):
+    from domains.engines.media.ffmpeg_tools import FfmpegTools
+    FfmpegTools.extract_audio_segment(source=Path(source),output=Path(output),span=tuple(span),denoise=denoise)
+    return {'path':str(output)}
+
+
+def score_audio_span(audio_path,start_sec,dur_sec):
+    from domains.engines.media.audio_quality import score_span
+    return score_span(audio_path,start_sec,dur_sec)
+
+
+def concat_audio(chunks,output_path):
+    from domains.engines.media.ffmpeg_tools import FfmpegTools
+    FfmpegTools.concat_audio_segments([Path(p) for p in chunks],Path(output_path))
+    return {'path':str(output_path)}
+
+
+def fit_audio_duration(source,output,target_dur):
+    from domains.engines.media.ffmpeg_tools import FfmpegTools
+    FfmpegTools.fit_audio_duration(Path(source),Path(output),target_dur)
+    return {'path':str(output)}
+
+
+def mix_stems(stems,output):
+    from domains.engines.media.ffmpeg_tools import FfmpegTools
+    FfmpegTools.mix_stems([Path(p) for p in stems],Path(output))
+    return {'path':str(output)}
+
+
+def measure_loudness(path):
+    from domains.engines.media.ffmpeg_tools import FfmpegTools
+    return FfmpegTools.measure_loudness_lufs(Path(path))
+
+
+def normalize_video(input_path, output_path):
+    from domains.engines.media.ffmpeg_tools import FfmpegTools
+    return {'path': str(FfmpegTools.normalize_source_to_sdr8(Path(input_path), Path(output_path)))}
+
+
+def ingest_video(url, output_dir, config=None):
+    from dataclasses import asdict
+    from domains.engines.media.youtube_ingest import YouTubeIngest, IngestConfig
+    meta, video, cover = YouTubeIngest(IngestConfig(**(config or {}))).ingest(url, Path(output_dir))
+    return {'metadata': asdict(meta), 'video': str(video), 'cover': str(cover) if cover else None}
+
+
+def probe_media(path):
+    from domains.engines.media.ffmpeg_tool import FfmpegTool
+    return {'duration': FfmpegTool.get_duration(Path(path)),
+            'video_stream': FfmpegTool.probe_video_stream(Path(path))}
+
+
+def mux_media(video_path, audio_path, output_path, progress_key='', progress_total=0):
+    from domains.engines.media.ffmpeg_tools import FfmpegTools
+    return FfmpegTools.mux_video_audio(Path(video_path), Path(audio_path), Path(output_path),
+                                      progress_key=progress_key, progress_total=progress_total)

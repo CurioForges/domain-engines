@@ -370,11 +370,46 @@ _KINDS: dict[str, Callable[[dict], str]] = {
 
 class SlideEngine(BaseModel):
     """简报版面片段引擎:一段结构化文本 → 一张版面卡 + 一个自带元素进出场的视频片段。
-
+    
     继承 BaseModel:被"加载"的资源是 Playwright Chromium(无 GPU 权重)——
     load 启动一次浏览器,同一 with 内多段 infer 复用(省每段 ~1-2s 冷启动),
     release 关闭浏览器;并复用基类统一日志/心跳/每次推理后的内存回收。
+    
+    接口地址：engines.SlideEngine
+    
+    输入（data 为 JSON 对象）：
+      init：构造参数对象，可省略。
+      kwargs：推理参数对象，按下方参数填写。
+      args：位置参数数组，可省略；与 kwargs 对应同一套推理参数，不重复填写。
+    
+    构造参数（data.init）：
+      无额外参数。
+    
+    推理参数（data.kwargs）：
+      input_data：dict[str, Any]；必填。
+      output：str | Path；必填。
+      duration：float；可省略，默认 5.0。
+      loop_phase：float；可省略，默认 0.0。
+      fly_out：bool；可省略，默认 True。
+      可接收额外关键字参数，具体行为见本引擎说明。
+    
+    参数与结果说明：
+    input_data:结构化文本(schema 见模块 docstring);output:片段路径(.mp4);
+    duration:片段总时长秒(含进出场);loop_phase:声波条起始相位(接上一段 next_phase);
+    fly_out:False 则无出场段(收尾卡用:元素飞入后定格到片段结束)。
+    返回 {"card": 驻留态PNG, "output": 片段路径, "duration": 秒, "next_phase": 相位}。
+    
+    返回值：
+      dict[str, Any]
+      普通值直接返回；图像、数组和张量返回引擎域文件引用，可传给后续引擎还原。
+    
+    执行约定：
+      本域内串行完成加载、推理和资源释放；失败返回 execution_failed。
+      call_id 可选，用于业务调用去重与取消；不传时采用内核 message_id。
+      job_id、attempt、step 为可选审计字段。模型依赖与权重在实际调用时检查。
     """
+
+    ENV = 'hf4-media'
 
     _MODEL_NAME = "SlideEngine"
     # 心跳沿用基类默认(单段逐帧截图渲染几十秒,终端「进行中 X秒」必要);纯 CPU,不占 GPU

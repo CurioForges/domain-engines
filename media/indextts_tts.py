@@ -37,24 +37,54 @@ def _ensure_unidic_dict() -> None:
 
 class IndexTTSEngine(BaseModel):
     """IndexTTS 2.5 声纹克隆引擎 - 多语种语音合成（Bilibili）。
-
+    
     代码源：本簇 indextts/（git 子模块,已迁入新系统树;indextts.infer_v2_5.IndexTTS2）
     支持双参考音频：spk_audio_prompt（声纹）+ emo_audio_prompt（语气）；按 ``lang`` 指定合成语种。
-
+    
     下载模型权重（ModelScope,避 HF LFS stall）：
-        modelscope download --model IndexTeam/IndexTTS-2.5 \\
+        modelscope download --model IndexTeam/IndexTTS-2.5 \
             --local_dir checkpoints/indextts-2.5
     w2v-bert-2.0 / campplus / bigvgan 等辅助子模型由 infer_v2_5 首次加载时经
     ``ensure_models_available()`` 自动补下到 ``<model_dir>/hf_cache/``（ModelScope 源）。
-
+    
     模型目录由 config.toml [models].models_dir + _MODEL_DIR 决定。
+    
+    接口地址：engines.IndexTTSEngine
+    
+    输入（data 为 JSON 对象）：
+      init：构造参数对象，可省略。
+      kwargs：推理参数对象，按下方参数填写。
+      args：位置参数数组，可省略；与 kwargs 对应同一套推理参数，不重复填写。
+    
+    构造参数（data.init）：
+      device_id：Optional[int]；可省略，默认 None。
+    
+    推理参数（data.kwargs）：
+      text：str；必填。
+      reference_audio：Path；必填。
+      output_dir：Path | None；可省略，默认 None。
+      emotion_audio：Path | None；可省略，默认 None。
+      emo_alpha：float；可省略，默认 1.0。
+      lang：str；可省略，默认 'zh'。
+      duration_factor：float；可省略，默认 1.0。
+      seed：int | None；可省略，默认 None。
+      可接收额外关键字参数，具体行为见本引擎说明。
+    
+    返回值：
+      dict
+      普通值直接返回；图像、数组和张量返回引擎域文件引用，可传给后续引擎还原。
+    
+    执行约定：
+      本域内串行完成加载、推理和资源释放；失败返回 execution_failed。
+      call_id 可选，用于业务调用去重与取消；不传时采用内核 message_id。
+      job_id、attempt、step 为可选审计字段。模型依赖与权重在实际调用时检查。
     """
     HEAVY_INFERENCE = True   # 载权重上 GPU:仅管线上下文可用(base 闸 + 纪律测试对拍)
     # 专属依赖环境:子进程跑在 .venvs/indextts(上游 uv.lock 原样,见 requirements-indextts.txt),与主环境语音链解耦。
     # ⚠ 本模块顶层**不得 import 任何重依赖**(numpy/soundfile/torch 都算):spawn 子进程反序列化引擎类时会先 import
     # 本模块,这一步早于换 site-packages,顶层 import 的包会从**主环境**加载并钉死(实测:主环境 torch 2.5.1 抢先载入,
     # 子环境 torchaudio 2.8 报 undefined symbol)。重依赖一律在方法内 import。
-    ENV = "indextts"
+    ENV = 'indextts'
 
     # 逐段回收保持基类默认(True):生产双卡并发跑上百任务验证过 True 稳定。曾误判
     # "并发 empty_cache 竞态"而关掉——真凶是 map_concurrent 跨线程传引擎致 current-device

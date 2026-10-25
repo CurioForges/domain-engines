@@ -134,10 +134,40 @@ def _pdac(probs: np.ndarray, max_len: float, min_len: float, threshold: float,
 
 
 class SpeechSegmentEngine(BaseModel[list]):
-    """单人纯人声轨 → [(start,end)] 语义单元(SHAS:XLS-R + 训练分类头 + pDAC,≤max_dur)。"""
+    """单人纯人声轨 → [(start,end)] 语义单元(SHAS:XLS-R + 训练分类头 + pDAC,≤max_dur)。
+    
+    接口地址：engines.SpeechSegmentEngine
+    
+    输入（data 为 JSON 对象）：
+      init：构造参数对象，可省略。
+      kwargs：推理参数对象，按下方参数填写。
+      args：位置参数数组，可省略；与 kwargs 对应同一套推理参数，不重复填写。
+    
+    构造参数（data.init）：
+      device_id：Optional[int]；可省略，默认 None。
+    
+    推理参数（data.kwargs）：
+      input_data：Union[str, Path, np.ndarray]；必填。
+      max_dur：Optional[float]；可省略，默认 None。
+      min_dur：Optional[float]；可省略，默认 None。
+      not_strict：bool；可省略，默认 False。
+    
+    参数与结果说明：
+    ``not_strict=True`` = 官方非严格 pDAC:无真段界时保留超长段、绝不因 max_dur 强切(见 ``_pdac``)。
+    
+    返回值：
+      list[tuple[float, float]]
+      普通值直接返回；图像、数组和张量返回引擎域文件引用，可传给后续引擎还原。
+    
+    执行约定：
+      本域内串行完成加载、推理和资源释放；失败返回 execution_failed。
+      call_id 可选，用于业务调用去重与取消；不传时采用内核 message_id。
+      job_id、attempt、step 为可选审计字段。模型依赖与权重在实际调用时检查。
+    """
 
     HEAVY_INFERENCE = True     # 载 XLS-R + 分类头上 GPU:base 闸 + 纪律测试对拍,仅 task 管线可用
     VRAM_GB = 3.0
+    ENV = 'speech'
 
     _CKPT = ("shas", "multilingual.pt")   # SHAS 多语言分类头 ckpt
     _CKPT_GDRIVE_ID = "1GzwhzbHBFtwDmQPKoDOdAfESvWBrv_wB"   # mt-upc/SHAS 官方 multilingual 分类器(GDrive)

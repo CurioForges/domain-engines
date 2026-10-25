@@ -1,11 +1,7 @@
-"""engines 域存储声明 —— 全局引擎设置(engines_settings 单行信封)。
+"""engines 域设置模型。
 
-引擎库本体保持纯净(**永不读写本表**);本声明是"喂引擎的人"的统一取值源:
-  · 拥有域写方 = 组装点用 core.settings 底座接的通用 owner(engines 无 impl/服务);
-  · 读方 = 各调用域(task 管线步等)`SettingsStore.peek` 后经构造参数注入引擎;
-  · 兜底 = 引擎构造参数缺省时走 `llm_base.ollama_host()`(OLLAMA_HOST 环境变量
-    → localhost),保证引擎库单独拎走仍可用(可移植性)。
-权威取值链:engines_settings(前端可改)→ 构造注入 → env/默认。
+字段与 UI 元数据由本域声明；启动时注册到 Web 域，由 Web 域统一保存。
+旧本域表保留为一次性迁移来源，不再由运行时设置读取或写入。
 """
 
 from __future__ import annotations
@@ -15,7 +11,7 @@ from typing import ClassVar
 from pydantic import Field
 
 from atelier_core.core.contracts import Record, Setting
-from .llm.llm_base import ollama_host
+from domains.engines.config.llm_config import ollama_host
 
 DOMAIN = "engines"
 

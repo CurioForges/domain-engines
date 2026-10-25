@@ -15,7 +15,45 @@ import soundfile as sf
 
 
 class DemucsEngine(BaseModel[dict[str, str]]):
-    """Demucs 模型引擎 - 音频源分离(单段单卡;多卡提速编排见 units/audio_split.py)。"""
+    """Demucs 模型引擎 - 音频源分离(单段单卡;多卡提速编排见 units/audio_split.py)。
+    
+    接口地址：engines.DemucsEngine
+    
+    输入（data 为 JSON 对象）：
+      init：构造参数对象，可省略。
+      kwargs：推理参数对象，按下方参数填写。
+      args：位置参数数组，可省略；与 kwargs 对应同一套推理参数，不重复填写。
+    
+    构造参数（data.init）：
+      device_id：Optional[int]；可省略，默认 None。
+    
+    构造说明：
+    初始化推理引擎。
+    
+    Args:
+        device_id: GPU 设备 ID（None=自动最优, 0=GPU0, 1=GPU1, -1=CPU）
+    
+    推理参数（data.kwargs）：
+      input_data：Union[str, Path]；必填。
+      output_dir：Union[str, Path, None]；可省略，默认 None。
+      sample_rate：Optional[int]；可省略，默认 None。
+    
+    参数与结果说明：
+    对**一段**音频做 htdemucs 分离,各 stem 落 wav,返回 ``{stem: 路径}``。
+    
+    无状态、单段单卡;切分/拼接原语在 units/audio_split.py、编排在 S01,引擎只推理不管拆分。
+    
+    返回值：
+      dict[str, str]
+      普通值直接返回；图像、数组和张量返回引擎域文件引用，可传给后续引擎还原。
+    
+    执行约定：
+      本域内串行完成加载、推理和资源释放；失败返回 execution_failed。
+      call_id 可选，用于业务调用去重与取消；不传时采用内核 message_id。
+      job_id、attempt、step 为可选审计字段。模型依赖与权重在实际调用时检查。
+    """
+
+    ENV = 'hf4-media'
     HEAVY_INFERENCE = True   # 载权重上 GPU:仅管线上下文可用(base 闸 + 纪律测试对拍)
 
     # 内部配置（外部不可改动，但可控制质量）

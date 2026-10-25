@@ -19,6 +19,7 @@ import subprocess
 import tempfile
 import time
 import urllib.request
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -39,24 +40,7 @@ ProgressCb = Callable[[float, str], None]
 CookieRefresher = Callable[[str], str]
 
 
-@dataclass(frozen=True)
-class IngestConfig:
-    """引擎的**已解析**采集配置——引擎唯一的入参形态(一个值对象顶掉一堆构造旋钮)。
-
-    可移植性的关键:cookie/画质/pot 的**获取**是域(platform_adapters)的事,它读库、
-    提 cookie、连边车,组装好这个对象喂进来;引擎只认这里的字段,不 import 任何域、
-    不碰存储枢纽。空 ``IngestConfig()`` = 全走 yt-dlp 内置默认(引擎裸用也能跑)。
-    """
-
-    cookie_text: str | None = None                 # Netscape cookies 文本本体(库为真相源;引擎每次调用落瞬态临时文件喂 yt-dlp、用完即删)
-    cookie_file: str | None = None                 # 或指向已有 cookies.txt 路径(裸用/兜底);cookie_text 优先
-    cookies_from_browser: tuple[str, ...] | None = None  # 或直取浏览器(如 ("firefox",));三者按 text>file>browser 取
-    merge_format: str | None = None                # 合流封装;空=mp4
-    extractor_args: dict[str, Any] | None = None   # yt-dlp 提取器高级参数
-    js_runtime_node: str | None = None             # node 可执行路径(YouTube 有时需 JS 运行时)
-    remote_components: tuple[str, ...] | None = None
-    pot_base_url: str | None = None                # bgutil POT 供给器 base_url;非空则注入 extractor_args
-    cookie_refresher: "CookieRefresher | None" = None  # 域注入:登录兜底级按需刷 cookie(不做即 None)
+from domains.engines.config.ingest_config import IngestConfig
 
 
 # ── 采集目标:画质**上限 1440p**(不取 4K),区间内尽可能高。画质逻辑写死、不做配置。
@@ -436,8 +420,9 @@ class YouTubeIngest:
         progress_state: dict[str, Any] = {}
         prog_key = out.name           # 临时进度行的稳定 key(前端按它原地刷新);= video_id.mp4
         t0 = time.time()
+        op_id = uuid.uuid4().hex
         logger.info("yt-dlp 开始下载 %s 目标=≤1440p 最高", out.name,
-                    layer=_LAYER, component=self._component, phase="start")
+                    layer=_LAYER, component=self._component, phase=f"download:start:{op_id}")
 
         def _dl_for(fs: str):
             def _run(opts: dict[str, Any]) -> None:
@@ -472,13 +457,17 @@ class YouTubeIngest:
                     logger.info("yt-dlp 下载完成 file=%s size=%s quality=%s 策略=%s 耗时=%.1fs",
                                 resolved.name, size_disp, quality, _strat_name(no_cookies, pc),
                                 time.time() - t0,
-                                layer=_LAYER, component=self._component, phase="finish")
+                                layer=_LAYER, component=self._component, phase=f"download:finish:{op_id}")
                     return resolved
             if last_exc is not None:
                 _log_ytdlp_cookie_troubleshoot(last_exc)
                 _log_ytdlp_format_troubleshoot(last_exc)
                 raise last_exc
             raise RuntimeError("yt-dlp 下载失败:无可用策略")
+        except BaseException:
+            logger.error("yt-dlp 下载中断或失败", layer=_LAYER, component=self._component,
+                         phase=f"download:fail:{op_id}")
+            raise
         finally:
             # 无论成败,清掉前端那条 live 进度行(黑匣子只留 start/finish 两条持久行)
             logger.progress("", layer=_LAYER, component=self._component, key=prog_key, done=True)

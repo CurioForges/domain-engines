@@ -27,10 +27,52 @@ from ._common import (LORA_FILE, OUTPUT_RESOLUTION, REPO, TR_MAX_MEMORY, TURBO_S
 
 
 class QwenImage21DenoiseEngine(BaseModel):
-    """transformer + VAE(仅编码用)→ 潜变量。仅管线上下文可用。"""
+    """transformer + VAE(仅编码用)→ 潜变量。仅管线上下文可用。
+    
+    接口地址：engines.QwenImage21DenoiseEngine
+    
+    输入（data 为 JSON 对象）：
+      init：构造参数对象，可省略。
+      kwargs：推理参数对象，按下方参数填写。
+      args：位置参数数组，可省略；与 kwargs 对应同一套推理参数，不重复填写。
+    
+    构造参数（data.init）：
+      device_id：Optional[int]；可省略，默认 None。
+      turbo：bool；可省略，默认 True。
+    
+    推理参数（data.kwargs）：
+      prompt_embeds：Any；必填。
+      prompt_embeds_mask：Any；必填。
+      image_pad_mask：Any；必填。
+      images：Optional[list]；可省略，默认 None。
+      negative_prompt_embeds：Any；可省略，默认 None。
+      negative_prompt_embeds_mask：Any；可省略，默认 None。
+      negative_image_pad_mask：Any；可省略，默认 None。
+      size：Optional[tuple[int, int]]；可省略，默认 None。
+      steps：int；可省略，默认 40。
+      cfg：float；可省略，默认 4.0。
+      seed：int；可省略，默认 0。
+      output_resolution：int；可省略，默认 OUTPUT_RESOLUTION。
+    
+    参数与结果说明：
+    预编码 embeds(+可选条件图)→ ``{"latents": CPU 张量, "size": (W,H)}``。
+    
+    ``images`` 给了就是**编辑模式**、不给就是**文生图**——由官方 ``__call__`` 按 ``image is not None``
+    自动切换,本引擎不做特殊处理。
+    
+    返回值：
+      dict[str, Any]
+      普通值直接返回；图像、数组和张量返回引擎域文件引用，可传给后续引擎还原。
+    
+    执行约定：
+      本域内串行完成加载、推理和资源释放；失败返回 execution_failed。
+      call_id 可选，用于业务调用去重与取消；不传时采用内核 message_id。
+      job_id、attempt、step 为可选审计字段。模型依赖与权重在实际调用时检查。
+    """
 
     HEAVY_INFERENCE = True
-    ENV = "qwen21"          # 依赖与主环境不可共存:需 transformers>=5.17 + diffusers git main
+    MODEL_PARALLEL = True
+    ENV = 'hf5-media'
 
     # transformer 13.2G + vae 1.3G + 去噪激活(实测单卡峰值 12.1G,双卡合计约 18G);
     # 不含解码大块(已拆给解码引擎)。声明值**超单卡容量**即基类的模型并行标记。

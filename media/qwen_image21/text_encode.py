@@ -25,10 +25,43 @@ from ._common import REPO, TE_MAX_MEMORY, model_dir
 
 
 class QwenImage21TextEncodeEngine(BaseModel):
-    """Qwen3-VL 文本编码(bf16)→ prompt_embeds / mask / image_pad_mask(CPU)。仅管线上下文可用。"""
+    """Qwen3-VL 文本编码(bf16)→ prompt_embeds / mask / image_pad_mask(CPU)。仅管线上下文可用。
+    
+    接口地址：engines.QwenImage21TextEncodeEngine
+    
+    输入（data 为 JSON 对象）：
+      init：构造参数对象，可省略。
+      kwargs：推理参数对象，按下方参数填写。
+      args：位置参数数组，可省略；与 kwargs 对应同一套推理参数，不重复填写。
+    
+    构造参数（data.init）：
+      无额外参数。
+    
+    推理参数（data.kwargs）：
+      prompt：str；必填。
+      images：Optional[list]；可省略，默认 None。
+      negative：Optional[str]；可省略，默认 None。
+    
+    参数与结果说明：
+    提示词(+条件图+负面)→ CPU 张量字典。
+    
+    返回 ``{prompt_embeds, prompt_embeds_mask, image_pad_mask[, negative_*]}``。
+    ``image_pad_mask`` **必须一并返回并下传**:官方 ``__call__`` 在"给了 embeds 又给了条件图"
+    时会检查它(告诉 transformer 哪些位置是图像 token),缺了直接抛错。
+    
+    返回值：
+      dict[str, Any]
+      普通值直接返回；图像、数组和张量返回引擎域文件引用，可传给后续引擎还原。
+    
+    执行约定：
+      本域内串行完成加载、推理和资源释放；失败返回 execution_failed。
+      call_id 可选，用于业务调用去重与取消；不传时采用内核 message_id。
+      job_id、attempt、step 为可选审计字段。模型依赖与权重在实际调用时检查。
+    """
 
     HEAVY_INFERENCE = True
-    ENV = "qwen21"          # 依赖与主环境不可共存:需 transformers>=5.17 + diffusers git main
+    MODEL_PARALLEL = True
+    ENV = 'hf5-media'
 
     # 权重 17G + 编码激活(实测单卡峰值 9.8G @1.06MP 条件图、10.2G @1.75MP,双卡合计约 20G)。
     # 声明值**超单卡容量**即基类的模型并行标记:map_concurrent 见状不会每卡起一个实例。

@@ -24,13 +24,56 @@ from dataclasses import dataclass
 
 class RifeEngine(BaseModel):
     """RIFE 视频调速引擎。
-
+    
     减速（target > current）：RIFE AI 帧插值，生成平滑中间帧
     加速（target < current）：均匀抽帧，保护首尾帧
-
+    
     代码：src/engines/rife/IFNet_HDv3.py
     权重：checkpoints/rife/flownet.pkl
+    
+    接口地址：engines.RifeEngine
+    
+    输入（data 为 JSON 对象）：
+      init：构造参数对象，可省略。
+      kwargs：推理参数对象，按下方参数填写。
+      args：位置参数数组，可省略；与 kwargs 对应同一套推理参数，不重复填写。
+      batch：可选非空 [{kwargs: {...}}, ...]，与顶层 args/kwargs 互斥。
+        一次加载后按顺序处理多个切片，返回同序结果列表；每项前检查取消，结束后释放。
+    
+    构造参数（data.init）：
+      device_id：Optional[int]；可省略，默认 None。
+      warmup_video：Optional[Union[str, Path]]；可省略，默认 None。
+    
+    推理参数（data.kwargs）：
+      input_path：Union[str, Path]；必填。
+      output_path：Union[str, Path]；必填。
+      target_duration：Optional[float]；可省略，默认 None。
+      speed_ratio：Optional[float]；可省略，默认 None。
+    
+    参数与结果说明：
+    调整视频片段速度以匹配目标时长。
+    
+    Args:
+        input_path:      输入视频（纯视频轨）
+        output_path:     输出视频
+        target_duration: 目标时长（秒），与 speed_ratio 二选一
+        speed_ratio:     速度比（>1 加速，<1 减速）
+    
+    Returns:
+        {"output": str, "original_duration": float,
+         "actual_duration": float, "method": str, "frames_changed": int}
+    
+    返回值：
+      dict
+      普通值直接返回；图像、数组和张量返回引擎域文件引用，可传给后续引擎还原。
+    
+    执行约定：
+      本域内串行完成加载、推理和资源释放；失败返回 execution_failed。
+      call_id 可选，用于业务调用去重与取消；不传时采用内核 message_id。
+      job_id、attempt、step 为可选审计字段。模型依赖与权重在实际调用时检查。
     """
+
+    ENV = 'hf4-media'
     HEAVY_INFERENCE = True   # 载权重上 GPU:仅管线上下文可用(base 闸 + 纪律测试对拍)
     SUBPROCESS_INFER = False # 留进程内:自带 24-worker 多卡子进程池,再套一层 spawn 会子进程嵌套 spawn
     SUBPROCESS_INFER_OPTOUT = "自带 24-worker 多卡子进程池,重工作已在其子进程内;再套 spawn 会嵌套"

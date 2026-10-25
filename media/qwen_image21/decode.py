@@ -25,10 +25,41 @@ from ._common import REPO, flatten_rgba, model_dir
 
 
 class QwenImage21DecodeEngine(BaseModel):
-    """VAE 解码:潜变量 → 图。仅管线上下文可用。"""
+    """VAE 解码:潜变量 → 图。仅管线上下文可用。
+    
+    接口地址：engines.QwenImage21DecodeEngine
+    
+    输入（data 为 JSON 对象）：
+      init：构造参数对象，可省略。
+      kwargs：推理参数对象，按下方参数填写。
+      args：位置参数数组，可省略；与 kwargs 对应同一套推理参数，不重复填写。
+    
+    构造参数（data.init）：
+      device_id：Optional[int]；可省略，默认 None。
+    
+    推理参数（data.kwargs）：
+      latents：Any；必填。
+      size：tuple[int, int]；必填。
+      output：str | Path | None；可省略，默认 None。
+      tiling：bool；可省略，默认 False。
+    
+    参数与结果说明：
+    潜变量 + 出图尺寸 → ``{"image": PIL[, "output": 路径]}``。
+    
+    ``tiling=True`` 仅在显存确实不够时开(有分块接缝风险);独占整卡时无需。
+    
+    返回值：
+      dict[str, Any]
+      普通值直接返回；图像、数组和张量返回引擎域文件引用，可传给后续引擎还原。
+    
+    执行约定：
+      本域内串行完成加载、推理和资源释放；失败返回 execution_failed。
+      call_id 可选，用于业务调用去重与取消；不传时采用内核 message_id。
+      job_id、attempt、step 为可选审计字段。模型依赖与权重在实际调用时检查。
+    """
 
     HEAVY_INFERENCE = True
-    ENV = "qwen21"          # 依赖与主环境不可共存:需 transformers>=5.17 + diffusers git main
+    ENV = 'hf5-media'
 
     VRAM_GB = 6.0             # 权重仅 1.3G,余量全留给解码激活(独占,故不开 tiling)
 

@@ -51,9 +51,39 @@ def _safe_json(text: str) -> dict:
 
 class DirectorEngine(BaseModel):
     """简报导演:一期文案素材 → 片段结构化计划(SlideEngine spec + 口播稿)。
-
+    
     继承 BaseModel:统一生命周期日志 + 心跳(慢 LLM 编排)。自身无权重,_load_impl 仅置标记。
+    
+    接口地址：engines.DirectorEngine
+    
+    输入（data 为 JSON 对象）：
+      init：构造参数对象，可省略。
+      kwargs：推理参数对象，按下方参数填写。
+      args：位置参数数组，可省略；与 kwargs 对应同一套推理参数，不重复填写。
+    
+    构造参数（data.init）：
+      无额外参数。
+    
+    推理参数（data.kwargs）：
+      input_data：dict[str, Any]；必填。
+      可接收额外关键字参数，具体行为见本引擎说明。
+    
+    参数与结果说明：
+    input_data:{brand, date, episode, items:[{title, summary, source, image?, numbers?}]}。
+    返回 {"segments": [{"spec": SlideEngine入参, "narration": 口播稿, "fly_out": bool}, ...]}——
+    首段 cover、末段 outro(fly_out=False),中间逐条;spec 已注入 brand/date/index/image/source。
+    
+    返回值：
+      dict[str, Any]
+      普通值直接返回；图像、数组和张量返回引擎域文件引用，可传给后续引擎还原。
+    
+    执行约定：
+      本域内串行完成加载、推理和资源释放；失败返回 execution_failed。
+      call_id 可选，用于业务调用去重与取消；不传时采用内核 message_id。
+      job_id、attempt、step 为可选审计字段。模型依赖与权重在实际调用时检查。
     """
+
+    ENV = 'hf4-media'
 
     _RECLAIM_AFTER_INFER = False
 

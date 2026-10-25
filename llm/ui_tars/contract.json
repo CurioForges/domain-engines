@@ -1,0 +1,10 @@
+{
+  "official_repo": "https://github.com/bytedance/UI-TARS",
+  "official_revision": "d9dedaf620a2f5776b26f944268f180ef08c6b82",
+  "prompt_source": "data/test_messages.json[0].content before task instruction",
+  "prompt_sha256": "971aa37710b9e452c006df25d6ad23084afd16b4342a97f37153cb3d0613c91e",
+  "parser_package": "ui-tars==0.1.4",
+  "parser_source": "codes/ui_tars/action_parser.py",
+  "parser_sha256": "eb17c4109bbd775c195f20e548f2fa5c18cd491f947017b59554ec740c0cd275",
+  "license": "Apache-2.0"
+}

@@ -81,8 +81,44 @@ def _decode(sm) -> list[np.ndarray]:
 
 
 class SpeechSeparationEngine(BaseModel):
-    """MossFormer2_SS_16K 语音分离引擎，固定输出 2 条说话人音轨。"""
+    """MossFormer2_SS_16K 语音分离引擎，固定输出 2 条说话人音轨。
+    
+    接口地址：engines.SpeechSeparationEngine
+    
+    输入（data 为 JSON 对象）：
+      init：构造参数对象，可省略。
+      kwargs：推理参数对象，按下方参数填写。
+      args：位置参数数组，可省略；与 kwargs 对应同一套推理参数，不重复填写。
+    
+    构造参数（data.init）：
+      device_id：Optional[int]；可省略，默认 None。
+    
+    推理参数（data.kwargs）：
+      mixture：Path；必填。
+      output_dir：Path；必填。
+      可接收额外关键字参数，具体行为见本引擎说明。
+    
+    参数与结果说明：
+    将混合人声分离为 2 条独立音轨。
+    
+    Args:
+        mixture:    混合人声 wav 路径
+        output_dir: 输出目录根（clearvoice 实际写入 output_dir/MossFormer2_SS_16K/）
+    
+    Returns:
+        {"tracks": [Path, Path], "sample_rate": int}
+    
+    返回值：
+      dict
+      普通值直接返回；图像、数组和张量返回引擎域文件引用，可传给后续引擎还原。
+    
+    执行约定：
+      本域内串行完成加载、推理和资源释放；失败返回 execution_failed。
+      call_id 可选，用于业务调用去重与取消；不传时采用内核 message_id。
+      job_id、attempt、step 为可选审计字段。模型依赖与权重在实际调用时检查。
+    """
     HEAVY_INFERENCE = True   # 载权重上 GPU:仅管线上下文可用(base 闸 + 纪律测试对拍)
+    ENV = 'hf4-media'
 
     # 注:clearvoice/MossFormer2 内部有张量未跟 device_id 走,**同进程多线程双卡**会
     # "tensors on cuda:0 and cuda:1"。故不可线程并发——map_concurrent 已改**纯进程级**
@@ -111,13 +147,20 @@ class SpeechSeparationEngine(BaseModel):
         # (复用现有权重、不散落到各变体 CWD)。CWD 恰为权重根父目录时(本地/CWD==models_dir)自动跳过。
         _shared = (models_dir() / self._MODEL_NAME).resolve()
         _local = (Path("checkpoints") / self._MODEL_NAME).absolute()
-        if _local != _shared and not _local.exists():
+        if _local != _shared:
             _shared.mkdir(parents=True, exist_ok=True)
             _local.parent.mkdir(parents=True, exist_ok=True)
-            try:
+            if _local.is_symlink() and not _local.exists():
+                old_target = os.readlink(_local)
+                replacement = _local.with_name(_local.name + '.next')
+                os.symlink(_shared, replacement)
+                os.replace(replacement, _local)
+                logger.info('修复失效的权重链接 %s: %s → %s', _local, old_target, _shared,
+                            layer='ENGINES', component='SpeechSeparationEngine')
+            elif not _local.exists():
                 os.symlink(_shared, _local)
-            except FileExistsError:
-                pass
+            elif _local.resolve() != _shared:
+                raise RuntimeError(f'ClearVoice 权重目录与共享根不一致: {_local} → {_local.resolve()}')
 
         # 本地优先:检查点齐则离线构造;缺/坏才联网构造(ClearVoice 构造内自行 snapshot_download 补齐)
         self.model = load_local_first(

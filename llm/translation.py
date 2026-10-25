@@ -1,4 +1,5 @@
 """(自 src/engines/translation_engine.py 移植,业务逻辑零改动,仅换 logger/base import。)"""
+from domains.engines.control.capabilities import TRANSLATION_LANGUAGES
 from typing import Any
 from .llm_base import LLMBaseEngine
 from atelier_core.core import logger
@@ -7,11 +8,59 @@ import regex
 
 class TranslationEngine(LLMBaseEngine):
     """翻译专用引擎，支持跨片段上下文一致性与名词对照表。
-
+    
     用户只需：传入原文 → 获取译文
     模型行为完全由系统提示词控制，用户消息只含原文。
     引擎内部维护翻译历史，自动保持术语和风格一致性。
+    
+    接口地址：engines.TranslationEngine
+    
+    输入（data 为 JSON 对象）：
+      init：构造参数对象，可省略。
+      kwargs：推理参数对象，按下方参数填写。
+      args：位置参数数组，可省略；与 kwargs 对应同一套推理参数，不重复填写。
+      batch：可选非空 [{kwargs: {...}}, ...]，与顶层 args/kwargs 互斥。
+        同一实例一次加载后按列表顺序逐句推理，返回同序列表，不限制句数。
+        同一语义流仅首项提供 history（或不提供以使用空历史），其余项省略 history。
+        每项前检查取消；失败终止批次并释放模型。不同语义流分别调用以隔离上下文。
+    
+    构造参数（data.init）：
+      target_language：str；可省略，默认 '简体中文'。
+      glossary：dict[str, str] | None；可省略，默认 None。
+      context_guidance：str；可省略，默认 ''。
+      summary：str；可省略，默认 ''。
+      model：由原引擎接口定义；可省略，默认 None。
+    
+    推理参数（data.kwargs）：
+      text：str；必填。
+      speaker：str；可省略，默认 ''。
+      src_dur：float | None；可省略，默认 None。
+      terms：'dict[str, Any] | None'；可省略，默认 None。
+      history：可选 [原文,译文,说话人] 列表；提供时恢复该语义流的最近上下文。
+      return_context：bool，默认 False；True 时返回 text 与新的 history，供跨消息顺序调用。
+    
+    参数与结果说明：
+    执行翻译推理，自动注入带说话人标注的历史上下文。
+    
+    Args:
+        text:    原始文本
+        speaker: 说话人标签（如 SPEAKER_00），为空时不标注
+        src_dur: 源句口播时长(秒)；CJK 短句据此算字数预算,提示精简以合口型
+    
+    Returns:
+        译文文本
+    
+    返回值：
+      默认 str；return_context=True 时为 {text: str, history: list}。
+      普通值直接返回；图像、数组和张量返回引擎域文件引用，可传给后续引擎还原。
+    
+    执行约定：
+      本域内串行完成加载、推理和资源释放；失败返回 execution_failed。
+      call_id 可选，用于业务调用去重与取消；不传时采用内核 message_id。
+      job_id、attempt、step 为可选审计字段。模型依赖与权重在实际调用时检查。
     """
+
+    ENV = 'hf4-media'
 
     _MODEL_NAME = "qwen3.6:27b"          # 类默认(engines_settings 未配时兜底)
     _CFG_MODEL_KEY = "llm_general_model"  # 翻译走**主力大模型**(engines_settings 自读)
@@ -48,9 +97,7 @@ class TranslationEngine(LLMBaseEngine):
     }
     # 目标语言码 → 提示词用的语言名:管线传的是码(如 "en"),直接内插进 prompt("Write entirely in en")
     # 对 LLM 偏弱;归一成语言名("English")更明确。仅提示词表述用,与 UI 选项(码+显示名)是不同关注点。
-    _CODE_TO_NAME: dict[str, str] = {
-        "zh": "简体中文", "en": "English", "ja": "日本語", "es": "Español",
-    }
+    _CODE_TO_NAME = TRANSLATION_LANGUAGES
 
     @classmethod
     def lang_name(cls, x: str) -> str:
@@ -340,7 +387,9 @@ class TranslationEngine(LLMBaseEngine):
         speaker: str = "",
         src_dur: float | None = None,
         terms: "dict[str, Any] | None" = None,   # 值可为 译名 或 (译名, 解释)
-    ) -> str:
+        history: list | None = None,
+        return_context: bool = False,
+    ) -> str | dict:
         """执行翻译推理，自动注入带说话人标注的历史上下文。
 
         Args:
@@ -351,6 +400,11 @@ class TranslationEngine(LLMBaseEngine):
         Returns:
             译文文本
         """
+        if history is not None:
+            if not isinstance(history,list) or any(not isinstance(row,(list,tuple)) or len(row)!=3
+                or any(not isinstance(item,str) for item in row) for row in history):
+                raise ValueError('翻译 history 必须为 [原文,译文,说话人] 的列表')
+            self._context = [tuple(row) for row in history[-self._CONTEXT_SIZE:]] if self._CONTEXT_SIZE>0 else []
         max_chars = self._char_budget(src_dur)
         local_messages = [
             {"role": "system", "content": self._system_prompt},
@@ -405,7 +459,7 @@ class TranslationEngine(LLMBaseEngine):
         self._context.append((text, local_result, speaker))
         if self._CONTEXT_SIZE > 0 and len(self._context) > self._CONTEXT_SIZE:
             self._context = self._context[-self._CONTEXT_SIZE:]
-        return local_result
+        return {'text': local_result, 'history': [list(row) for row in self._context]} if return_context else local_result
 
     def reset_context(self) -> None:
         """清空跨片段上下文历史。切换**独立语义流**时用(如说话单元批 → 唱段单元批),

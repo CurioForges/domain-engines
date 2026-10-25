@@ -361,7 +361,32 @@ class SplitPredictor:
 
 
 class SplitPredictorEngine(BaseModel):
-    """spaCy 依存句法切分打分。CPU 推理,子进程屏蔽 GPU;一个 with 内多次打分复用一次载入,用完即释放。"""
+    """spaCy 依存句法切分打分。CPU 推理,子进程屏蔽 GPU;一个 with 内多次打分复用一次载入,用完即释放。
+    
+    接口地址：engines.SplitPredictorEngine
+    
+    输入（data 为 JSON 对象）：
+      init：构造参数对象，可省略。
+      kwargs：推理参数对象，按下方参数填写。
+      args：位置参数数组，可省略；与 kwargs 对应同一套推理参数，不重复填写。
+    
+    构造参数（data.init）：
+      lang：str；必填。
+    
+    推理参数（data.kwargs）：
+      words：list[dict]；必填。
+    
+    返回值：
+      list[float]
+      普通值直接返回；图像、数组和张量返回引擎域文件引用，可传给后续引擎还原。
+    
+    执行约定：
+      本域内串行完成加载、推理和资源释放；失败返回 execution_failed。
+      call_id 可选，用于业务调用去重与取消；不传时采用内核 message_id。
+      job_id、attempt、step 为可选审计字段。模型依赖与权重在实际调用时检查。
+    """
+
+    ENV = 'hf4-media'
 
     CPU_ONLY = True
     RAM_GB = 0.5                 # 实测子进程峰值 RSS 0.48G(en_core_web_sm,10 窗×60 词)

@@ -26,7 +26,6 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Optional, Union
 
-import numpy as np
 
 from atelier_core.core import logger
 from ..base import BaseModel, fetch_hf, load_local_first, models_dir
@@ -38,9 +37,37 @@ _TARGET_MIDS = {"speech": "/m/09x0r", "singing": "/m/015lz1", "choir": "/m/0l14j
 
 
 class SingingDetectEngine(BaseModel[dict]):
-    """BEATs iter3+ 音频打标:一段音频 → 官方四标签概率(判定在算法层)。仅管线上下文可用(重推理闸)。"""
+    """BEATs iter3+ 音频打标:一段音频 → 官方四标签概率(判定在算法层)。仅管线上下文可用(重推理闸)。
+    
+    接口地址：engines.SingingDetectEngine
+    
+    输入（data 为 JSON 对象）：
+      init：构造参数对象，可省略。
+      kwargs：推理参数对象，按下方参数填写。
+      args：位置参数数组，可省略；与 kwargs 对应同一套推理参数，不重复填写。
+    
+    构造参数（data.init）：
+      device_id：Optional[int]；可省略，默认 None。
+    
+    推理参数（data.kwargs）：
+      input_data：Union[str, Path, 'np.ndarray']；必填。
+    
+    参数与结果说明：
+    一段音频(wav 路径 / 16kHz mono float32 数组)→ ``{speech, singing, choir, rapping, music}``
+    官方标签概率。**不判唱说**:抑制、比大小与边界都在管线算法层(见模块文档)。
+    
+    返回值：
+      dict
+      普通值直接返回；图像、数组和张量返回引擎域文件引用，可传给后续引擎还原。
+    
+    执行约定：
+      本域内串行完成加载、推理和资源释放；失败返回 execution_failed。
+      call_id 可选，用于业务调用去重与取消；不传时采用内核 message_id。
+      job_id、attempt、step 为可选审计字段。模型依赖与权重在实际调用时检查。
+    """
 
     HEAVY_INFERENCE = True     # 载权重上 GPU:base 闸 + 纪律测试对拍,仅 task 管线可用
+    ENV = 'speech'
     VRAM_GB = 1.5              # BEATs 单实例峰值
 
     _SR = 16000               # BEATs fbank 采样率
@@ -84,6 +111,7 @@ class SingingDetectEngine(BaseModel[dict]):
     def _probs(self, batch: "np.ndarray") -> "np.ndarray":
         """``[B, T]`` 等长波形 → ``[B, 527]`` sigmoid 概率。**只走官方 forward**,不拆内部池化。"""
         import torch
+        import numpy as np
 
         with torch.no_grad():
             x = torch.from_numpy(np.ascontiguousarray(batch, dtype="float32")).to(self.device)
@@ -96,6 +124,7 @@ class SingingDetectEngine(BaseModel[dict]):
         """一段音频(wav 路径 / 16kHz mono float32 数组)→ ``{speech, singing, choir, rapping, music}``
         官方标签概率。**不判唱说**:抑制、比大小与边界都在管线算法层(见模块文档)。"""
         import librosa
+        import numpy as np
 
         if isinstance(input_data, np.ndarray):
             y = input_data.astype("float32")

@@ -206,7 +206,8 @@ class FfmpegTools:
         S13/RIFE 全部吃干净 8-bit 源。
 
         判定与处理(探测第一视频流的 pix_fmt/color_transfer/color_primaries):
-        - **8-bit SDR**(已合规):**原样返回 source,不转码**(零开销)。
+        - **8-bit SDR**(BT.709 或色彩声明不完整):**原样返回 source,不转码**。
+        - **色彩信息完整且矩阵非 BT.709 的 SDR**:zscale 转换到 BT.709，避免普通段与 RIFE 段混合矩阵。
         - **10-bit HDR**(bt2020 或 PQ/HLG):zscale 线性化 → ``tonemap`` HDR→SDR → 回 bt709 → 8-bit。
         - **10-bit SDR**(bt709 10-bit,无 HDR 传递):仅 ``format=yuv420p`` 降 8-bit(无需色调映射)。
 
@@ -225,8 +226,12 @@ class FfmpegTools:
         is_hdr = (transfer in FfmpegTools._HDR_TRANSFERS
                   or primaries in FfmpegTools._HDR_PRIMARIES
                   or space.startswith("bt2020"))
+        # 只转换明确已知的源色彩，不从分辨率猜测原色/传递函数，也不只覆盖元数据标签。
+        unknown = {"", "unknown", "unspecified", "reserved"}
+        needs_sdr_color = (not is_hdr and space not in unknown | {"bt709"}
+                           and primaries not in unknown and transfer not in unknown)
 
-        if not is_10bit and not is_hdr:                  # 已是 8-bit SDR:原样返回,不转码
+        if not is_10bit and not is_hdr and not needs_sdr_color:
             return source
 
         output = Path(output)
@@ -237,6 +242,8 @@ class FfmpegTools:
         if is_hdr:                                       # HDR→SDR:线性化→tonemap→bt709→8-bit
             vf = ("zscale=t=linear:npl=100,tonemap=hable,"
                   "zscale=t=bt709:m=bt709:p=bt709:r=tv,format=yuv420p")
+        elif needs_sdr_color:
+            vf = "zscale=t=bt709:m=bt709:p=bt709:r=tv,format=yuv420p"
         else:                                            # 10-bit SDR:仅降 8-bit
             vf = "format=yuv420p"
         args = ["-hwaccel", "cuda"]

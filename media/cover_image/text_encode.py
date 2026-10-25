@@ -27,7 +27,39 @@ _IMG_TAG = "Picture 1: <|vision_start|><|image_pad|><|vision_end|>"
 
 
 class QwenImageTextEncodeEngine(BaseModel):
-    """Qwen2.5-VL 文本编码(bf16 全精度)→ prompt/negative embeds(CPU)。仅管线上下文可用。"""
+    """Qwen2.5-VL 文本编码(bf16 全精度)→ prompt/negative embeds(CPU)。仅管线上下文可用。
+    
+    接口地址：engines.QwenImageTextEncodeEngine
+    
+    输入（data 为 JSON 对象）：
+      init：构造参数对象，可省略。
+      kwargs：推理参数对象，按下方参数填写。
+      args：位置参数数组，可省略；与 kwargs 对应同一套推理参数，不重复填写。
+    
+    构造参数（data.init）：
+      无额外参数。
+    
+    推理参数（data.kwargs）：
+      instruction：str；必填。
+      image：Any；必填。
+      negative：Optional[str]；可省略，默认 None。
+    
+    参数与结果说明：
+    编辑指令(+可选负面)+ 原图 → {prompt_embeds, prompt_embeds_mask[, negative_*]}(CPU 张量)。
+    条件图按管线口径 resize 到 CONDITION_IMAGE_SIZE 再编码,保证与扩散侧一致。
+    
+    返回值：
+      dict[str, Any]
+      普通值直接返回；图像、数组和张量返回引擎域文件引用，可传给后续引擎还原。
+    
+    执行约定：
+      本域内串行完成加载、推理和资源释放；失败返回 execution_failed。
+      call_id 可选，用于业务调用去重与取消；不传时采用内核 message_id。
+      job_id、attempt、step 为可选审计字段。模型依赖与权重在实际调用时检查。
+    """
+
+    MODEL_PARALLEL = True
+    ENV = 'hf5-media'
 
     HEAVY_INFERENCE = True     # 载 7B TE 上 GPU
     VRAM_GB = 15.5             # bf16 Qwen2.5-VL-7B;单独占卡运行(不与扩散共存)

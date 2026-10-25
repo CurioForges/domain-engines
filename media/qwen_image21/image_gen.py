@@ -28,14 +28,64 @@ from ._common import (COND_RESOLUTION_MAX, DECODE_TILING_MP, NEG, OUTPUT_RESOLUT
 
 
 class ImageGenEngine(BaseModel):
-    """通用图片引擎:提示词(+参考图)(+画幅列表)→ 每画幅一张图。仅管线上下文可用。"""
+    """通用图片引擎:提示词(+参考图)(+画幅列表)→ 每画幅一张图。仅管线上下文可用。
+    
+    接口地址：engines.ImageGenEngine
+    
+    输入（data 为 JSON 对象）：
+      init：构造参数对象，可省略。
+      kwargs：推理参数对象，按下方参数填写。
+      args：位置参数数组，可省略；与 kwargs 对应同一套推理参数，不重复填写。
+    
+    构造参数（data.init）：
+      无额外参数。
+    
+    推理参数（data.kwargs）：
+      prompt：str；必填。
+      images：Optional[list]；可省略，默认 None。
+      ratios：Optional[list[str]]；可省略，默认 None。
+      negative：Optional[str]；可省略，默认 NEG。
+      output_dir：str | Path | None；可省略，默认 None。
+      steps：int；可省略，默认 40。
+      cfg：float；可省略，默认 4.0。
+      seed：int；可省略，默认 0。
+      output_resolution：int；可省略，默认 OUTPUT_RESOLUTION。
+      turbo：bool；可省略，默认 True。
+    
+    参数与结果说明：
+    提示词(+参考图列表)(+画幅列表)→ ``{"images": {画幅: PIL}, "outputs": {画幅: 路径}}``。
+    
+    Args:
+        prompt:   正向提示词(只写"要什么";否定项交 ``negative``)。
+        images:   参考图(PIL 或路径)列表;**给了=编辑模式,不给=文生图**。最多 10 张。
+        ratios:   出图画幅,如 ``["16:9", "1:1"]``;缺省 ``["16:9"]``。
+        output_dir: 给了就把每张按 ``<画幅>.png`` 落盘。
+        turbo:    用 6 步加速 LoRA(默认开,实测对基座 40 步加速 9.7×、质量合格)。
+            **开 turbo 时 ``negative`` 被忽略**——它 true_cfg_scale=1.0 不做 CFG,
+            负面提示词根本不参与计算,留着只会误导读代码的人以为它在起作用。
+        output_resolution: 边长预算,**同时**定条件图与出图尺寸(官方单旋钮语义)。
+            默认 1024 面向封面;密集小字的信息图须抬高(实测见 _common 注释)。
+    
+    ⚠ ``ratios`` 给多个画幅时,条件图只按**源图自身宽高比**算一次、全批共用(与官方一致),
+    但目标块的网格随画幅变——只有画幅与源图同比例的那张能做到条件/目标网格同尺寸。
+    
+    返回值：
+      dict[str, Any]
+      普通值直接返回；图像、数组和张量返回引擎域文件引用，可传给后续引擎还原。
+    
+    执行约定：
+      本域内串行完成加载、推理和资源释放；失败返回 execution_failed。
+      call_id 可选，用于业务调用去重与取消；不传时采用内核 message_id。
+      job_id、attempt、step 为可选审计字段。模型依赖与权重在实际调用时检查。
+    """
 
     HEAVY_INFERENCE = True     # 内部按需起三个重引擎
     VRAM_GB = 0.0              # 自身不载权重;显存由子引擎各自声明
     # 本编排器**自身**也要那套依赖:它算出图尺寸时用的是官方 calculate_dimensions
     # (刻意引用官方实现以免尺寸口径分叉,见 _common),而那在主环境里不存在。
     # 所以它和三个子引擎同属 qwen21 环境,不是"只编排不碰依赖"的纯壳。
-    ENV = "qwen21"
+    MODEL_PARALLEL = True
+    ENV = 'hf5-media'
 
     def _load_impl(self, device_id: Optional[str] = None) -> None:
         self.model = True

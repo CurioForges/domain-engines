@@ -45,11 +45,43 @@ _Q_PASS = 0.8
 
 
 class CoverEngine(BaseModel):
-    """封面引擎:一张原始封面 → 提取文案 + 27b 生成主/副/辅标题 + FireRed 擦原文自由排版 → 4 比例。
-
-    继承 BaseModel:统一生命周期日志 + 心跳(OCR+LLM+扩散重生成,分钟级重活)。
-    自身无权重(推理内部按需起 PaddleOCR/LLM/FireRed 子引擎),_load_impl 仅置标记。
+    """封面本地化：读取原始封面、提取文字、生成主副标题，输出四种比例的封面。
+    
+    接口地址：engines.CoverEngine
+    
+    输入（data 为 JSON 对象）：
+      init：构造参数对象，可省略。
+      kwargs：推理参数对象，按下方参数填写。
+      args：位置参数数组，可省略；与 kwargs 对应同一套推理参数，不重复填写。
+    
+    构造参数（data.init）：
+      vision_model：str；可省略，默认 ''。
+    
+    构造说明：
+    vision_model:乱码校验视觉模型。显式参数 > engines_settings 自读 > 类默认 _VISION。
+    
+    推理参数（data.kwargs）：
+      input_data：str | Path；必填。
+      output：str | Path | None；可省略，默认 None。
+      context：str；可省略，默认 ''。
+      可接收额外关键字参数，具体行为见本引擎说明。
+    
+    参数与结果说明：
+    原始封面 → 4 比例本地化封面。返回 {"outputs": {ratio: Path}, "output": Path(16:9), "title": str}。
+    
+    input_data:必需的原始封面;context:可选视频简介+ASR(让标题贴合内容);**_ignored 吞历史多余参数。
+    
+    返回值：
+      dict[str, Any]
+      普通值直接返回；图像、数组和张量返回引擎域文件引用，可传给后续引擎还原。
+    
+    执行约定：
+      本域内串行完成加载、推理和资源释放；失败返回 execution_failed。
+      call_id 可选，用于业务调用去重与取消；不传时采用内核 message_id。
+      job_id、attempt、step 为可选审计字段。模型依赖与权重在实际调用时检查。
     """
+
+    ENV = 'hf4-media'
 
     _RECLAIM_AFTER_INFER = False   # 子引擎各自 with 生命周期内已回收
 
@@ -340,13 +372,11 @@ class CoverEngine(BaseModel):
             #    map_concurrent 抢占式取比例、原序返回;各比例先在「预算内最大安全尺寸」生成再缩回目标画幅。
             from PIL import Image
             keys = list(pending.keys())
-            items = [{"key": k, "gen_size": self._img_size(pending[k][0]), "seed": seed} for k in keys]
-            _emb, _gsrc = embeds, gen_src                      # 闭包捕获 → cloudpickle 送进各卡子进程
-            covers = FireRedDiffuseEngine.map_concurrent(
-                items, work=lambda eng, it: eng.infer(
-                    image=_gsrc, size=it["gen_size"], seed=it["seed"], **_emb[it["key"]])["image"])
-            for it, cover in zip(items, covers):
-                key = it["key"]
+            items = [{"image": gen_src, "size": self._img_size(pending[k][0]),
+                      "seed": seed, **embeds[k]} for k in keys]
+            covers = FireRedDiffuseEngine.map_concurrent(items)
+            for key, result in zip(keys, covers):
+                cover = result["image"]
                 (w, h), suffix = pending[key]
                 if cover.size != (w, h):
                     cover = cover.resize((w, h), Image.Resampling.LANCZOS)

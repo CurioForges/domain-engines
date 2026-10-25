@@ -4,8 +4,8 @@
 选型见 docs/cover-localization.md:Kontext 抹字忠实(不像 Z-Image blend 幻觉、不像 FireRed
 搅乱码);Nunchaku INT4 是 Ada 原生快内核(比 bnb nf4 快 ~2×,8 步 ~26s、4 步 ~14s)。
 
-依赖不动锁死栈:nunchaku 是附加 CUDA 内核(有 torch2.5 现成 wheel,同 flash-attn),
-主栈 torch/transformers 版本零改动。
+独立 flux-nunchaku 环境使用与 Torch 匹配的官方 CUDA wheel，
+配套 Transformers/Diffusers 不受其他语音或图像引擎的版本约束。
 
 双卡(2×16G,照 FireRedEditEngine):transformer(int4,极省)→ cuda:0;text_encoder(CLIP)
 + text_encoder_2(T5)+ vae → cuda:1;跨卡 forward 桥接。
@@ -27,7 +27,44 @@ from atelier_core.core import logger
 
 
 class TextEraseEngine(BaseModel):
-    """封面文字抹除:Kontext 上下文编辑抹字 + 背景续画 → 干净底。双卡 int4。"""
+    """封面文字抹除:Kontext 上下文编辑抹字 + 背景续画 → 干净底。双卡 int4。
+    
+    接口地址：engines.TextEraseEngine
+    
+    输入（data 为 JSON 对象）：
+      init：构造参数对象，可省略。
+      kwargs：推理参数对象，按下方参数填写。
+      args：位置参数数组，可省略；与 kwargs 对应同一套推理参数，不重复填写。
+    
+    构造参数（data.init）：
+      无额外参数。
+    
+    推理参数（data.kwargs）：
+      input_data：Any；必填。
+      output：str | Path | None；可省略，默认 None。
+      prompt：Optional[str]；可省略，默认 None。
+      size：Optional[tuple[int, int]]；可省略，默认 None。
+      steps：Optional[int]；可省略，默认 None。
+      seed：int；可省略，默认 0。
+    
+    参数与结果说明：
+    抹除画面文字 → {"image": PIL[, "output": 路径]}。
+    
+    input_data:图片路径或 PIL.Image;prompt:覆盖默认抹字指令;size:输出尺寸(默认=原图尺寸);
+    steps:覆盖默认步数(默认 8);seed:随机种。每次调用全新 generator,各次推理相互独立。
+    
+    返回值：
+      dict[str, Any]
+      普通值直接返回；图像、数组和张量返回引擎域文件引用，可传给后续引擎还原。
+    
+    执行约定：
+      本域内串行完成加载、推理和资源释放；失败返回 execution_failed。
+      call_id 可选，用于业务调用去重与取消；不传时采用内核 message_id。
+      job_id、attempt、step 为可选审计字段。模型依赖与权重在实际调用时检查。
+    """
+
+    MODEL_PARALLEL = True
+    ENV = 'flux-nunchaku'
     HEAVY_INFERENCE = True   # 载权重上 GPU:仅管线上下文可用(base 闸 + 纪律测试对拍)
     VRAM_GB = 20.0           # int4 transformer(cuda:0)+ T5/CLIP/vae(cuda:1):单实例峰值跨双卡合计
                              # > 单卡 16G → 模型并行·自管双卡,map_concurrent 拒绝并发(仅单实例 infer)

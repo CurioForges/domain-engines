@@ -25,7 +25,38 @@ _DEFAULT_MODEL = "sat-12l-sm"
 
 
 class SentenceSegmentEngine(BaseModel):
-    """SaT 分句:``infer(texts, threshold=None)`` → 每条文本的 ``[{"text","start","end"}, ...]``。"""
+    """SaT 分句:``infer(texts, threshold=None)`` → 每条文本的 ``[{"text","start","end"}, ...]``。
+    
+    接口地址：engines.SentenceSegmentEngine
+    
+    输入（data 为 JSON 对象）：
+      init：构造参数对象，可省略。
+      kwargs：推理参数对象，按下方参数填写。
+      args：位置参数数组，可省略；与 kwargs 对应同一套推理参数，不重复填写。
+    
+    构造参数（data.init）：
+      device_id：Optional[int]；可省略，默认 None。
+      model_name：str；可省略，默认 _DEFAULT_MODEL。
+    
+    推理参数（data.kwargs）：
+      texts：Union[str, list[str]]；必填。
+      threshold：Optional[float]；可省略，默认 None。
+    
+    参数与结果说明：
+    ``texts`` 为 str → 返回该文本的段列表;为 list[str] → 逐条返回段列表(原序)。
+    ``threshold``=None 用官方模型默认(-sm 0.25);给定须在 (0,1) 开区间。
+    
+    返回值：
+      Union[list[dict[str, Any]], list[list[dict[str, Any]]]]
+      普通值直接返回；图像、数组和张量返回引擎域文件引用，可传给后续引擎还原。
+    
+    执行约定：
+      本域内串行完成加载、推理和资源释放；失败返回 execution_failed。
+      call_id 可选，用于业务调用去重与取消；不传时采用内核 message_id。
+      job_id、attempt、step 为可选审计字段。模型依赖与权重在实际调用时检查。
+    """
+
+    ENV = 'hf4-media'
 
     HEAVY_INFERENCE = True     # 载权重上 GPU(12l ~1.1G fp32,半精度运行):仅管线上下文可用(base 闸)
     VRAM_GB = 2.0              # 半精度权重 + 激活;< 单卡 → map_concurrent 可 per-card 复制

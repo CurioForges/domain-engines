@@ -29,9 +29,9 @@ from email.utils import parsedate_to_datetime
 from typing import Any, Callable
 from urllib.parse import quote, urlsplit, urlunsplit
 
-from .llm.llm_base import ollama_host
+from domains.engines.llm.llm_base import ollama_host
 from atelier_core.core import logger
-from .base import BaseModel
+from domains.engines.base import BaseModel
 
 _TITLE_SIM = 0.6   # 跨源同题聚类阈值(difflib 兜底用,字符相似)
 # 向量模型名归 EmbeddingEngine._MODEL_NAME(单一真源);此处不再重复常量
@@ -126,10 +126,45 @@ def _content_marked_old(title: str, now_year: int) -> bool:
 
 class NewsCollectEngine(BaseModel):
     """全品类热点采集:热榜 + RSS + SearXNG 富化 → 合规滤 → 去重 → 热度分 → 落库返回。
-
+    
     继承 BaseModel:复用统一生命周期日志(开始+收口两行,无心跳);阶段进度经
     progress 回调上抛调用方(任务进度→前端)。纯网络无权重,_load_impl 仅置标记。
+    
+    接口地址：engines.NewsCollectEngine
+    
+    输入（data 为 JSON 对象）：
+      init：构造参数对象，可省略。
+      kwargs：推理参数对象，按下方参数填写。
+      args：位置参数数组，可省略；与 kwargs 对应同一套推理参数，不重复填写。
+    
+    构造参数（data.init）：
+      无额外参数。
+    
+    推理参数（data.kwargs）：
+      sources：dict[str, Any] | None；可省略，默认 None。
+      progress：Callable[[float, str], None] | None；可省略，默认 None。
+      可接收额外关键字参数，具体行为见本引擎说明。
+    
+    参数与结果说明：
+    采集一轮:返回 {"clustered": [...按热度倒序...], "stats": 部分统计}。
+    
+    与旧版的层次差异(语义不变,见 task/collect_service.py):落库与候选池读取
+    上交给采集服务——引擎归纯(零持久化),对外行为由服务包装后与旧版一致。
+    
+    进度呈现只走 progress(frac, msg) 回调上抛调用方(任务进度→前端);
+    _infer_progress_hint 仅作最近阶段标记(排障看引擎状态用,不打印)。
+    
+    返回值：
+      dict[str, Any]
+      普通值直接返回；图像、数组和张量返回引擎域文件引用，可传给后续引擎还原。
+    
+    执行约定：
+      本域内串行完成加载、推理和资源释放；失败返回 execution_failed。
+      call_id 可选，用于业务调用去重与取消；不传时采用内核 message_id。
+      job_id、attempt、step 为可选审计字段。模型依赖与权重在实际调用时检查。
     """
+
+    ENV = 'hf4-media'
 
     _RECLAIM_AFTER_INFER = False   # 纯网络/文本,无显存或大缓冲
 
@@ -310,7 +345,7 @@ class NewsCollectEngine(BaseModel):
         if not titles or not ollama_host.strip():   # 空 host=显式不用向量,直接 difflib 兜底
             return None
         try:
-            from .llm.embedding import EmbeddingEngine
+            from domains.engines.llm.embedding import EmbeddingEngine
             with EmbeddingEngine(model=embedding_model or None, host=ollama_host) as emb:
                 vecs = emb.infer(titles)
             return vecs if getattr(vecs, "size", 0) else None
@@ -575,4 +610,15 @@ class NewsCollectEngine(BaseModel):
                  "elapsed_sec": round(time.monotonic() - t0, 1)}
         logger.info("NewsCollect: 采集完成(待落库)%s", stats,
                     layer="ENGINES", component="NewsCollectEngine")
-        return {"clustered": clustered, "stats": stats}
+        # JSON message boundary: calculations above keep datetime; the existing
+        # daemons pool already accepts epoch seconds and stores that representation.
+        wire_items = []
+        for item in clustered:
+            value = dict(item)
+            published = value.get("published_at")
+            if isinstance(published, datetime):
+                if published.tzinfo is None:
+                    published = published.replace(tzinfo=timezone.utc)
+                value["published_at"] = published.timestamp()
+            wire_items.append(value)
+        return {"clustered": wire_items, "stats": stats}

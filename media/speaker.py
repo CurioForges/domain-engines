@@ -16,14 +16,47 @@ from ..base import BaseModel, load_local_first, models_dir
 
 class SpeakerEngine(BaseModel):
     """Pyannote 说话人分离引擎。
-
+    
     完全由引擎控制：
     - 模型选择 (speaker-diarization-3.1)
     - 推理参数（说话人数控制等）
     - 设备管理（自动选最优GPU）
-
+    
     用户只需：传入音频 → 获取说话人标注
+    
+    接口地址：engines.SpeakerEngine
+    
+    输入（data 为 JSON 对象）：
+      init：构造参数对象，可省略。
+      kwargs：推理参数对象，按下方参数填写。
+      args：位置参数数组，可省略；与 kwargs 对应同一套推理参数，不重复填写。
+    
+    构造参数（data.init）：
+      device_id：Optional[int]；可省略，默认 None。
+    
+    构造说明：
+    初始化说话人分离引擎。
+    
+    Args:
+        device_id: GPU 设备 ID（None=自动最优, 0=GPU0, 1=GPU1, -1=CPU）
+    
+    推理参数（data.kwargs）：
+      input_data：Union[str, Path]；必填。
+      num_speakers：Optional[int]；可省略，默认 None。
+      min_speakers：Optional[int]；可省略，默认 None。
+      max_speakers：Optional[int]；可省略，默认 None。
+    
+    返回值：
+      dict
+      普通值直接返回；图像、数组和张量返回引擎域文件引用，可传给后续引擎还原。
+    
+    执行约定：
+      本域内串行完成加载、推理和资源释放；失败返回 execution_failed。
+      call_id 可选，用于业务调用去重与取消；不传时采用内核 message_id。
+      job_id、attempt、step 为可选审计字段。模型依赖与权重在实际调用时检查。
     """
+
+    ENV = 'speech'
     HEAVY_INFERENCE = True   # 载权重上 GPU:仅管线上下文可用(base 闸 + 纪律测试对拍)
 
     _MODEL_NAME = "speaker-diarization-3.1"
@@ -75,14 +108,16 @@ class SpeakerEngine(BaseModel):
         3. 将模型设为 eval 模式
         """
         from pyannote.audio import Pipeline
+        from .pyannote_weights import loading_context
 
         local_device = device_id if device_id is not None else self.device
 
         def _load():
             # pyannote 遇仓不可达/gated 未授权会 print 后 **return None** 而非抛——须显式判,否则被当成功
-            p = Pipeline.from_pretrained(
-                "pyannote/speaker-diarization-3.1",
-                use_auth_token=os.environ.get("HUGGINGFACE_TOKEN", "").strip() or None)
+            with loading_context():
+                p = Pipeline.from_pretrained(
+                    "pyannote/speaker-diarization-3.1",
+                    use_auth_token=os.environ.get("HUGGINGFACE_TOKEN", "").strip() or None)
             if p is None:
                 raise RuntimeError("pyannote Pipeline.from_pretrained 返回 None: speaker-diarization-3.1")
             return p

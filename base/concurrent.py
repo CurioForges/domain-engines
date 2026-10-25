@@ -65,6 +65,25 @@ class _ConcurrentMixin:
         **显存闸**:子类声明 ``VRAM_GB``(单实例峰值)后,若 > 单卡容量即模型并行的单实例引擎
         (自管多卡),无法 per-card 复制 → 本方法**抛 RuntimeError 拒绝并发**,须改用单次 ``infer()``。
         """
+        import os
+        if cls.ENV and os.environ.get('ATELIER_ENGINE_PROFILE') != cls.ENV:
+            if work is not None:
+                raise ValueError('跨环境批次须传纯参数，不传 Python work 闭包')
+            from domains.engines.execution.worker_client import WorkerSession
+            from domains.engines.execution.message_data import EngineData
+            from domains.engines.environments.profiles import ROOT
+            from domains.engines.execution.worker_context import SETTINGS
+            codec = EngineData(ROOT / 'data/engine-artifacts', ROOT / 'data/pipelines-artifacts')
+            def event(message):
+                if message['event'] == 'log':
+                    logger.reinject(message['record'])
+                elif message['event'] == 'progress' and on_progress is not None:
+                    on_progress(message['done'], message['total'])
+            with WorkerSession(cls.ENV, cpu_only=cls.CPU_ONLY, cancelled=cancelled, on_event=event) as session:
+                output = session.request('map_concurrent', engine=cls.__name__, items=codec.encode(items),
+                    init=codec.encode(init_kwargs), max_cards=max_cards, settings=SETTINGS)
+                session.finish()
+                return codec.decode(output)
         import multiprocessing as _mp
         import multiprocessing.spawn as _mp_spawn
         import queue as _queue
@@ -85,6 +104,9 @@ class _ConcurrentMixin:
         k = max(1, k)
         device_ids: list[Optional[int]] = list(range(k)) if ngpu else [None]
 
+        if cls.MODEL_PARALLEL and len(device_ids) > 1:
+            raise RuntimeError(f'{cls.__name__} 需要跨卡模型并行，不能按卡复制多个实例；请用顺序 batch')
+
         # 显存闸:单实例峰值显存 > 单卡容量 = 模型并行的单实例引擎(自管多卡,如 TextErase/
         # FireRedEdit)——各实例已吃掉多张卡,无法在同一批卡上 per-card 复制多实例。显式拒绝
         # 并发(铁律#4:前置条件缺失就抛清晰错,不静默兜底),令调用方走单次 infer()。
@@ -102,7 +124,7 @@ class _ConcurrentMixin:
         work_blob = cloudpickle.dumps(work)   # 闭包也能送进子进程(标准 pickle 送不了 lambda)
         mpctx = _mp.get_context("spawn")       # CUDA 必须 spawn(fork 带不动 CUDA 上下文)
         # 跨环境:声明了 ENV 则各 worker 换解释器 + 换 site-packages(与单次推理路径同一机制)
-        child_py, child_sp = env_paths(cls.ENV) if getattr(cls, "ENV", "") else ("", "")
+        child_py, child_sp = ("", "")  # Pool inherits this already-selected execution environment.
         load_lock = mpctx.Lock()   # 跨进程加载串行:防各进程同时解包权重撑爆 tmpfs + 同时抢显存
 
         # **父进程逐项派活**(每 worker 一条独立 Pipe;worker 做完**同步**回传结果再收下一项)。
@@ -431,7 +453,13 @@ def _mp_worker(cls: type, device_id: Optional[int], init_kwargs: dict,
         with heavy_inference_scope():
             # 加载跨进程串行(防同时解包权重撑爆 tmpfs + 同时抢显存);载完即放锁,推理并行
             with load_lock:
-                engine = cls(device_id=device_id, **init_kwargs)   # type: ignore[call-arg]
+                import inspect
+                if 'device_id' in inspect.signature(cls).parameters:
+                    engine = cls(device_id=device_id, **init_kwargs)
+                elif device_id is None:
+                    engine = cls(**init_kwargs)
+                else:
+                    raise TypeError(f'{cls.__name__} 构造函数没有 device_id，不能指定 GPU 并发')
                 engine._in_worker = True   # 已在子进程内:__enter__/infer 走进程内路径,不嵌套 spawn
                 engine.__enter__()
             conn.send(("ready", True, None))

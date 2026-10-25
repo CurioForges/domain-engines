@@ -80,10 +80,40 @@ def _numbers_verified(numbers: Any, text: str) -> list[list[Any]] | None:
 
 class CuratorEngine(BaseModel):
     """选题主编:合规精判(仅海外)→ 同事件合并 → 品类多样性 → 精选 + numbers 回验。
-
+    
     继承 BaseModel:统一生命周期日志 + 心跳(慢 LLM 选题 ~数十秒)。自身无权重,推理内部起
     LLMGeneralEngine(ollama),故 _load_impl 仅置标记。
+    
+    接口地址：engines.CuratorEngine
+    
+    输入（data 为 JSON 对象）：
+      init：构造参数对象，可省略。
+      kwargs：推理参数对象，按下方参数填写。
+      args：位置参数数组，可省略；与 kwargs 对应同一套推理参数，不重复填写。
+    
+    构造参数（data.init）：
+      无额外参数。
+    
+    推理参数（data.kwargs）：
+      input_data：dict[str, Any]；必填。
+      settings：dict | None；可省略，默认 None。
+      可接收额外关键字参数，具体行为见本引擎说明。
+    
+    参数与结果说明：
+    input_data:{items: 候选池(采集输出,热度倒序)};settings:选题参数(注入)。
+    返回 {"items": 选中条目(头条在前,含 category/url_hash), "dropped_intl": n, "categories": 分布}。
+    
+    返回值：
+      dict[str, Any]
+      普通值直接返回；图像、数组和张量返回引擎域文件引用，可传给后续引擎还原。
+    
+    执行约定：
+      本域内串行完成加载、推理和资源释放；失败返回 execution_failed。
+      call_id 可选，用于业务调用去重与取消；不传时采用内核 message_id。
+      job_id、attempt、step 为可选审计字段。模型依赖与权重在实际调用时检查。
     """
+
+    ENV = 'hf4-media'
 
     _RECLAIM_AFTER_INFER = False
 

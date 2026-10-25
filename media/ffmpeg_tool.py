@@ -422,6 +422,9 @@ class FfmpegTool:
                 "-g", "60", "-bf", "0", "-tag:v", "hvc1", "-gpu", str(idx),
                 "-c:a", "copy", "-map_metadata", "0",
                 "-movflags", "+faststart",
+                # CUDA 帧上下文在拼接段切换时会重建；默认 autoscale 插入软件 scale，无法处理 cuda。
+                # 本方法不请求改尺寸，禁止该隐式转换，保持 NVDEC→NVENC 全显存链路。
+                "-noautoscale",
                 str(output_path),
             ],
             progress_key=progress_key, progress_total=total,
@@ -676,7 +679,7 @@ class FfmpegTool:
                     + ["-i", str(inp)]
                     + post_input
                     + _codec
-                    + ["-gpu", str(idx), "-c:a", "copy", "-map_metadata", "0", str(out)],
+                    + ["-gpu", str(idx), "-c:a", "copy", "-map_metadata", "0", "-noautoscale", str(out)],
                     progress_cb=_progress_cb(idx) if progress_key else None,
                 )
                 elapsed = _time.perf_counter() - t0

@@ -76,20 +76,15 @@ class BaseModel(_SubprocessInferMixin, _ConcurrentMixin, Generic[_R], abc.ABC):
     # CPU_ONLY 引擎子进程的峰值常驻内存(GB,实测填)。本机与生产同机,内存是和生产任务共享的资源。
     RAM_GB: float = 0.0
 
-    # 专属依赖环境名。空=用当前解释器(默认,现有引擎一律不动);非空=该引擎的重依赖与主环境
-    # **不可共存**(如 Qwen-Image-2.1 要 transformers>=5.17,而语音链钉死 4.52),
-    # 其子进程改用 ``<变体根>/.venvs/<ENV>/`` 那套解释器与包。
-    #
-    # 成立的前提(缺一失效):
-    #   · 引擎模块**顶层不得 import 重依赖**(torch/transformers/diffusers 等放方法内),
-    #     否则父进程光是 import 引擎类就会炸;
-    #   · 子环境须装 cloudpickle + atelier_core + torch(实例要在那边反序列化重建);
-    #   · 入参/返回仍须纯数据(既有硬约束)。
+    # 所有实现声明共享执行 profile。宿主仅用 AST 读取 ENV；在该 profile 的
+    # 干净进程内才导入/构造实现。组合引擎跨 profile 同样走 JSON/文件引用，
+    # 不传模型实例。ENV 不是“依赖冲突时才设置”的例外机制。
     ENV: str = ""
 
     # 单实例峰值显存需求(GB,跨其占用的所有卡合计);0=未声明/轻量,不约束并发。
     # 用途:map_concurrent 据此判能否 per-card 复制多实例——若 > 单卡容量,该实例已属
     # 模型并行(自管多卡,如 TextErase/FireRedEdit),无法在同一批卡上复制 → 显式拒绝并发。
+    MODEL_PARALLEL: bool = False
     VRAM_GB: float = 0.0
 
     # 单次推理是否在独立子进程里跑(故障隔离 + 完美显存回收)。None=取 HEAVY_INFERENCE
@@ -122,6 +117,21 @@ class BaseModel(_SubprocessInferMixin, _ConcurrentMixin, Generic[_R], abc.ABC):
                 f"(SUBPROCESS_INFER=False)必须声明 SUBPROCESS_INFER_OPTOUT 正当理由(如'自带多卡子进程池')。"
                 f"GPU 权重引擎不是轻模型——若只想省 spawn 开销,应保持 SUBPROCESS_INFER=None(默认子进程,"
                 f"故障隔离+显存回收);真正的轻模型(CPU 可快跑、无 GPU 权重)请置 HEAVY_INFERENCE=False。")
+        import functools
+        import inspect
+        original = cls.__dict__.get('__init__')
+        if original is None:
+            return
+        signature = inspect.signature(original)
+        @functools.wraps(original)
+        def initialize(self, *args, **kw):
+            bound = signature.bind(self, *args, **kw)
+            parameters = {k: v for k, v in bound.arguments.items() if k != 'self'}
+            outer = not hasattr(self, '_engine_constructor')
+            if outer:
+                self._engine_constructor = parameters
+            original(self, *args, **kw)
+        cls.__init__ = initialize
 
     _LOAD_LOCKS_GUARD = threading.Lock()
     _CLASS_LOAD_LOCKS: dict[type, threading.RLock] = {}
@@ -133,7 +143,12 @@ class BaseModel(_SubprocessInferMixin, _ConcurrentMixin, Generic[_R], abc.ABC):
         "demucs", "accelerate",
     )
 
+
+    def _constructor_arguments(self):
+        return getattr(self, '_engine_constructor', {})
+
     def __init__(self) -> None:
+        self._env_session = None
         self.model: Any = None
         self.device: str = "auto"
         self.model_name: str | None = None
@@ -265,7 +280,7 @@ class BaseModel(_SubprocessInferMixin, _ConcurrentMixin, Generic[_R], abc.ABC):
                         "载入完成" if ok else "载入失败", elapsed, device_label,
                         self._model_source or "unset",
                         self._model_cache_path or "unset",
-                        layer="ENGINES", component=eng, phase=f"load:finish:{op_id}")
+                        layer="ENGINES", component=eng, phase=f"load:{'finish' if ok else 'fail'}:{op_id}")
 
     @abc.abstractmethod
     def _load_impl(self, device_id: Optional[str] = None) -> None:
@@ -280,6 +295,28 @@ class BaseModel(_SubprocessInferMixin, _ConcurrentMixin, Generic[_R], abc.ABC):
                 f"{type(self).__name__} 是重推理引擎(载权重上 GPU),只准在 task 管线"
                 "上下文内使用(heavy_inference_scope)——域服务/handler 直调会与运行中"
                 "的任务抢显卡。手工排障可显式设 GCP_ALLOW_HEAVY_OUTSIDE_PIPELINE=1 放行")
+        if self.ENV and (not self._in_worker or os.environ.get('ATELIER_ENGINE_PROFILE') != self.ENV):
+            from domains.engines.execution.worker_client import WorkerSession
+            from domains.engines.execution.worker_context import SETTINGS
+            from domains.engines.execution.message_data import EngineData
+            from .gates import _current_cancel
+            from domains.engines.environments.profiles import ROOT
+            # The constructor parameters are captured by the clean cross-profile factory.
+            session = WorkerSession(self.ENV, cpu_only=self.CPU_ONLY,
+                cancelled=_current_cancel()[0] or (lambda: False),
+                on_event=lambda event: logger.reinject(event['record']) if event['event'] == 'log' else None)
+            codec = EngineData(ROOT / 'data/engine-artifacts', ROOT / 'data/pipelines-artifacts')
+            try:
+                result = session.request('open', engine=type(self).__name__,
+                    init=codec.encode(self._constructor_arguments()), settings=SETTINGS)
+            except BaseException:
+                session.close()
+                raise
+            self._env_session = session
+            self._is_loaded = True
+            self._model_source = result['model_source']
+            self.device = result['device']
+            return self
         # 重引擎单次推理在**独立子进程**里跑(故障隔离 + 完美显存回收);已在子进程内
         # (_in_worker:map_concurrent worker / 本模式 RPC 子进程)则进程内直载,防递归 spawn。
         if self._subprocess_enabled() and not self._in_worker:
@@ -291,6 +328,22 @@ class BaseModel(_SubprocessInferMixin, _ConcurrentMixin, Generic[_R], abc.ABC):
             device = ("cpu" if self.CPU_ONLY
                       else self._get_best_device() if self.device in (None, "", "auto")
                       else self.device)
+            # Recheck shared GPU memory immediately before the weight loader.
+            if self.HEAVY_INFERENCE and str(device).startswith('cuda') and self.VRAM_GB > 0:
+                from .device import _gpu_free_mb
+                free = _gpu_free_mb()
+                if free is None:
+                    raise RuntimeError('无法探测实际空闲显存，拒绝加载 GPU 模型')
+                ids = getattr(self, 'device_ids', None)
+                if ids is not None:
+                    available = sum(free.get(i, 0) for i in ids)
+                elif self.MODEL_PARALLEL:
+                    available = sum(free.values())
+                else:
+                    index = int(str(device).split(':')[1])
+                    available = free.get(index, 0)
+                if available < self.VRAM_GB * 1024:
+                    raise RuntimeError(f'实际空闲显存 {available} MiB 小于 {type(self).__name__} 需求 {self.VRAM_GB} GiB')
             with type(self)._get_class_load_lock():
                 with BaseModel._get_device_load_lock(str(device)):
                     self.device = str(device)
@@ -319,11 +372,19 @@ class BaseModel(_SubprocessInferMixin, _ConcurrentMixin, Generic[_R], abc.ABC):
 
         子进程模式:杀子进程即整块回收其显存(不必逐资源清),父进程只拆队列/线程。
         """
-        if self._sp_proc is not None:
+        session = getattr(self, '_env_session', None)
+        if session is not None:
+            self._env_session = None
+            try:
+                session.finish()
+            finally:
+                self._is_loaded = False
+            return
+        if getattr(self, '_sp_proc', None) is not None:
             self._sp_teardown()
             self._is_loaded = False
             return
-        if self._is_loaded:
+        if getattr(self, '_is_loaded', False):
             self._release_resources()
             self._is_loaded = False
             self.model = None
@@ -399,6 +460,12 @@ class BaseModel(_SubprocessInferMixin, _ConcurrentMixin, Generic[_R], abc.ABC):
         # 子进程内本身(_in_worker)则直跑,不再转发(否则递归)。
         if self._sp_proc is not None and not self._in_worker:
             return self._rpc_infer(args, kwargs, quiet, suppress_logs, cancelled)
+        if self._env_session is not None:
+            from domains.engines.execution.message_data import EngineData
+            from domains.engines.environments.profiles import ROOT
+            codec = EngineData(ROOT / 'data/engine-artifacts', ROOT / 'data/pipelines-artifacts')
+            return codec.decode(self._env_session.request('infer', args=codec.encode(args),
+                kwargs=codec.encode(dict(kwargs, quiet=quiet, suppress_logs=suppress_logs))))
         eng = self.__class__.__name__
         desc = self._describe_infer(args, kwargs)
         op_id = uuid.uuid4().hex[:8]   # 与收口行精确配对(结构化 phase,不猜文本)
@@ -408,6 +475,7 @@ class BaseModel(_SubprocessInferMixin, _ConcurrentMixin, Generic[_R], abc.ABC):
                         layer="ENGINES", component=eng, phase=f"infer:start:{op_id}")
         t0 = time.perf_counter()
         summary = "result=<none>"
+        ok = False
         try:
             if suppress_logs and _quiet_mod._PROXIES_INSTALLED:
                 _ThreadLocalStdout.suppress()
@@ -426,13 +494,14 @@ class BaseModel(_SubprocessInferMixin, _ConcurrentMixin, Generic[_R], abc.ABC):
                     result, args=args, kwargs=kwargs)
             except Exception:  # noqa: BLE001
                 summary = _summarize_infer_result(result)
+            ok = True
             return result
         finally:
             self._infer_progress_hint = ""
             elapsed = time.perf_counter() - t0
             if not quiet:
-                logger.info("执行完成,耗时 %.2f 秒 %s", elapsed, summary,
-                            layer="ENGINES", component=eng, phase=f"infer:finish:{op_id}")
+                logger.info("%s,耗时 %.2f 秒 %s", "执行完成" if ok else "执行失败或中断", elapsed, summary,
+                            layer="ENGINES", component=eng, phase=f"infer:{'finish' if ok else 'fail'}:{op_id}")
             if self._RECLAIM_AFTER_INFER:
                 with contextlib.suppress(Exception):
                     self._reclaim_memory()
