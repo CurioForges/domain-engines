@@ -79,3 +79,7 @@
 ## 内部消息来源
 
 处理器不按 `source_domain` 设置业务来源白名单。`consumer_ready` 保留 `consumer_epoch` 格式校验；`cancel` 按 `call_id` 取消排队或执行中的调用，重复取消保持幂等。来源继续用于审计和进度回传目标推导，消息身份、参数形状、进度范围及目标合法性校验保留。
+
+## 视频源探测
+
+新建任务输入使用 `engines.probe_source`：只读探测远端单视频URL或服务器本地视频，复用本域采集设置，不下载媒体、不调用模型、不占重推理锁。完整输入/结果/错误契约见 [SOURCE_PROBE.md](docs/SOURCE_PROBE.md)。

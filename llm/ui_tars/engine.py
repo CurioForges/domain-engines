@@ -126,13 +126,14 @@ def parse_prediction(prediction: str, width: int, height: int) -> list[dict]:
 class UITarsEngine(BaseModel):
     """engines.UITarsEngine：UI-TARS 原生模型 + 官方动作解析器。
 
-    init: device_ids 可选 GPU 编号数组；不传则单卡。
+    init: 无硬件参数；视觉编码与语言生成分阶段加载，语言阶段按可见 GPU 实时显存均衡分片。
     kwargs: instruction 必填；screenshot/screenshot_base64 二选一；history、scale_factor、max_new_tokens 可选。
     返回 prediction、parsedPredictions、screenContext、model、revision；见本目录 README.md。
     """
     HEAVY_INFERENCE = True
+    MODEL_PARALLEL = True
     ENV = 'hf4-media'
-    VRAM_GB = 20.0  # bf16 参数约 16.58 GB + 推理余量，禁止在单张 16GB 卡复制实例。
+    VRAM_GB = 0.0  # 编排器不载权重；显存由视觉/语言子引擎分别检查。
 
     def _describe_infer(self, args: tuple, kwargs: dict) -> str:
         """图像只记长度及摘要，避免二进制base64被作为文本日志复制。"""
@@ -150,12 +151,9 @@ class UITarsEngine(BaseModel):
             positional[5] = image_summary(positional[5])
         return super()._describe_infer(tuple(positional), safe)
 
-    def __init__(self, device_ids: list[int] | None = None) -> None:
+    def __init__(self) -> None:
         super().__init__()
-        if device_ids is not None and (not isinstance(device_ids, list) or not device_ids or len(set(device_ids)) != len(device_ids)
-                or any(isinstance(i, bool) or not isinstance(i, int) or i < 0 for i in device_ids)):
-            raise ValueError("device_ids 必须为不重复的非负 GPU 编号数组")
-        self.device_ids = device_ids
+        self.device_ids = None
         self.model_name = MODEL_ID
 
     def _load_impl(self, device_id: str | None = None) -> None:
@@ -164,12 +162,10 @@ class UITarsEngine(BaseModel):
         os.environ["HF_XET_CACHE"] = str((models_dir() / "hf_cache" / "xet").resolve())
         import torch
         from huggingface_hub import snapshot_download
-        from accelerate import init_empty_weights, infer_auto_device_map
-        from transformers import AutoConfig, AutoProcessor, Qwen2_5_VLForConditionalGeneration
+        from transformers import AutoProcessor
 
         if not torch.cuda.is_available():
             raise RuntimeError("UI-TARS 原生 GPU 引擎需要 CUDA")
-        selected = self.device_ids or [torch.device(device_id or self.device).index or 0]
         cache = str((models_dir() / "hf_cache").resolve())
         from huggingface_hub.errors import LocalEntryNotFoundError
         download_args = dict(repo_id=MODEL_ID, revision=MODEL_REVISION, cache_dir=cache,
@@ -185,35 +181,10 @@ class UITarsEngine(BaseModel):
             snapshot = snapshot_download(**download_args)
         except FileNotFoundError:
             snapshot = snapshot_download(**download_args)
-        dtype = torch.bfloat16 if all(torch.cuda.get_device_capability(i)[0] >= 8 for i in selected) else torch.float16
-        # 发布文件为 FP32；按官方 config 的 bf16 推理，不能把磁盘字节数当显存需求。
-        with init_empty_weights():
-            empty = Qwen2_5_VLForConditionalGeneration(AutoConfig.from_pretrained(snapshot, local_files_only=True))
-            empty.tie_weights()
-        element_size = torch.tensor([], dtype=dtype).element_size()
-        weight_bytes = sum(p.numel() * element_size for p in empty.parameters())
-        weight_bytes += sum(b.numel() * b.element_size() for b in empty.buffers())
-        # 下载可能耗时很久，在真正加载前重新读取实时显存，不能复用下载前的快照。
-        free = {i: torch.cuda.mem_get_info(i)[0] for i in selected}
-        # 按目标精度的参数/缓冲字节数预算；每卡保留 1.5 GiB 给视觉输入/激活/KV cache。
-        budget = {i: max(0, n - int(1.5 * 1024**3)) for i, n in free.items()}
-        if sum(budget.values()) < weight_bytes + 1024**3:
-            raise RuntimeError(f"UI-TARS 显存不足，未加载权重；free_bytes={free}，"
-                               f"weight_bytes={weight_bytes}")
         self.processor = AutoProcessor.from_pretrained(snapshot, local_files_only=True,
                                                        min_pixels=MIN_PIXELS, max_pixels=MAX_PIXELS, use_fast=False)
-        if len(selected) == 1:
-            mapping = {"": selected[0]}
-        else:
-            mapping = infer_auto_device_map(empty, max_memory={**budget, "cpu": 0}, dtype=dtype,
-                                            no_split_module_classes=empty._no_split_modules)
-            if any(v in {"cpu", "disk"} for v in mapping.values()):
-                raise RuntimeError("UI-TARS 所选 GPU 无法容纳完整模型，拒绝隐式 CPU/disk 卸载")
-        del empty
-        self.model = Qwen2_5_VLForConditionalGeneration.from_pretrained(
-            snapshot, torch_dtype=dtype, device_map=mapping,
-            attn_implementation="sdpa", local_files_only=True, use_safetensors=True,
-        ).eval()
+        # The orchestrator loads each phase only when its inputs are available.
+        self.model = True
         self._model_source = f"{MODEL_ID}@{MODEL_REVISION}"
         self._model_cache_path = snapshot
 
@@ -246,11 +217,14 @@ class UITarsEngine(BaseModel):
             raise ValueError("scale_factor 必须为正数")
         text = self.processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
         batch = self.processor(text=[text], images=images, padding=True, return_tensors="pt")
-        batch = batch.to(self.model.get_input_embeddings().weight.device)
-        with torch.inference_mode():
-            generated = self.model.generate(**batch, max_new_tokens=max_new_tokens, do_sample=False)
-        eos = self.model.generation_config.eos_token_id
-        eos_ids = set(eos if isinstance(eos, list) else [eos])
+        from .vision import UITarsVisionEngine
+        from .language import UITarsLanguageEngine
+        with UITarsVisionEngine() as vision:
+            features = vision.infer(pixel_values=batch['pixel_values'], image_grid_thw=batch['image_grid_thw'])
+        # Exiting the child context reaps its process and releases all visual weights before language loading.
+        with UITarsLanguageEngine() as language:
+            result = language.infer(features=features, inputs=dict(batch), max_new_tokens=max_new_tokens)
+        generated, eos_ids = result['generated'], set(result['eos_ids'])
         eos_ids.add(self.processor.tokenizer.eos_token_id)
         prediction = self.processor.batch_decode(
             generated[:, batch["input_ids"].shape[1]:], skip_special_tokens=True,

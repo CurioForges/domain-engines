@@ -120,7 +120,7 @@ def main():
                             on_progress=progress, max_cards=request.get('max_cards'), **codec.decode(request.get('init', {}))))
                     elif operation == 'tool':
                         import importlib
-                        modules = {'audio_ops', 'image_ops', 'video_ops', 'llm_ops', 'worker_tools'}
+                        modules = {'audio_ops', 'image_ops', 'video_ops', 'llm_ops', 'worker_tools', 'source_probe'}
                         module = request['module']
                         if module not in modules or request['operation'].startswith('_'):
                             raise ValueError('未知执行工具')

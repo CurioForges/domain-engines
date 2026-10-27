@@ -8,26 +8,35 @@
 当前变体 kernel_boot.json 指定 GCP_MODELS_DIR=/home/Architecture/checkpoints/。
 本地权重优先；缺失时下载固定 revision。发布文件约 33.17 GB（FP32），按官方模型配置
 以 bf16 加载时参数约 16.58 GB，不静默量化或 CPU 卸载。
-实际加载前检查所选 GPU 的可用显存；每卡预留 1.5 GiB，再为整模型预留 1 GiB，
-剩余容量不足以装入 meta 模型按目标精度计算的参数与缓冲区则显式失败。
-这只是加载前资源闸门，不能保证任意图片或生成长度都不会 OOM。
+`UITarsEngine`仅编排，两个阶段分别是继承BaseModel的`UITarsVisionEngine`与`UITarsLanguageEngine`，
+通过已有独立工作进程和CPU张量文件契约传递结果，沿用图片生成引擎的顺序`with`生命周期。
+视觉阶段只读取并加载官方视觉编码器权重，
+图像特征移至CPU并退出视觉子引擎、回收其进程后，才加载官方语言解码器和输出头；
+语言阶段完成也退出子引擎并回收进程。语言阶段
+使用 Accelerate `get_balanced_memory` 与 `infer_auto_device_map` 均衡分片。
+原始截图、图像网格、官方多模态位置编码、生成与动作解析契约保持不变。
+CPU只暂存权重/阶段特征，不承担模型推理；不使用隐式CPU或磁盘推理卸载。
+每卡预留1.5 GiB运行余量，语言阶段另留1 GiB总余量；视觉块和语言解码层不从内部切分。
+这只是加载前资源闸门，不能保证任意图片或生成长度都不会OOM。
 
 输入沿用引擎域通用信封：
 
 ```json
 {
-  "init": {"device_ids": [0, 1]},
+  "init": {},
   "kwargs": {
     "instruction": "将标题输入框设置为本次任务标题",
     "screenshot": "/absolute/path/screenshot.png",
     "history": [],
-    "scale_factor": 1,
-    "max_new_tokens": 512
+    "scale_factor": 1
   }
 }
 ```
 
-`device_ids` 可省略，省略时使用 BaseModel 选出的单卡；多卡必须显式指定。
+调用方不传GPU编号或加载策略。引擎分别在两个阶段加载前探测所有可见GPU的实时显存；
+视觉编码选择空闲显存最多的卡，语言生成按可用容量均衡分配到可见GPU，单卡时使用单卡。
+显存预算不足或分片无法完整放入GPU时明确失败。
+均衡分片不代表逐token推理时各卡计算利用率始终相同。
 `history` 最多 5 项，每项为 `{screenshot: 路径, prediction: 上一次模型原文}`。
 历史由调用者传入，模型实例不保存任务、账号或页面会话。
 截图须为执行器实际抓取的截图；`scale_factor` 为截图像素到执行器坐标的倍率。
@@ -67,3 +76,12 @@ scroll、wait、finished。校验每项坐标、参数和动作数量；某项�
 实现、官方模板、契约来源、许可、依赖和验证记录均位于本目录。
 运行环境由environments/requirements-hf4-media.txt 的完整精确依赖统一构建；本目录不再维护重复依赖清单。
 验证状态见 [VALIDATION.md](VALIDATION.md)。
+
+## 自动生成预算
+
+调用方不提供max_new_tokens。语言子引擎读取固定checkpoint的max_position_embeddings，
+扣除包含截图与历史在内的实际输入token；再按各GPU分配的K/V投影头数、维度、精度和层数，
+结合加载完成后的实时空闲显存计算KV容量，每卡保留1.5GiB运行余量。
+最大输出取上下文剩余容量与各卡KV剩余容量的最小值，不再对外设置512/2048之类固定上限。
+EOS仍会让生成提前自然结束；输入已满或显存预算不足会明确失败，达到预算但没有EOS时继续拒绝执行截断动作。
+KV估算不覆盖所有瞬时激活和运行时并发占用，不能保证任意输入均不发生OOM。

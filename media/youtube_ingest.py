@@ -372,7 +372,7 @@ class YouTubeIngest:
         with self._cookie_session(fresh) as ck:
             return run({**self._base_opts(cookie_override=ck, player_client=player_client), **extra})
 
-    def fetch_metadata(self, url: str) -> YouTubeVideoMetadata:
+    def fetch_metadata(self, url: str, *, probe: bool = False) -> YouTubeVideoMetadata:
         """仅拉元数据,不下载音视频。返回常用字段见 :class:`YouTubeVideoMetadata`(详尽键见 ``raw``)。
 
         走与下载同一套策略阶梯(匿名默认 → 匿名广撒网 → 登录默认),逐级试到提取成功。"""
@@ -385,7 +385,12 @@ class YouTubeIngest:
         last_exc: Exception | None = None
         for no_cookies, pc in self._iter_strategies():
             try:
-                info = self._run_session(no_cookies, pc, {"skip_download": True}, _extract, url)
+                extra = {"skip_download": True}
+                if probe:
+                    extra.update(noplaylist=True, extract_flat='in_playlist', lazy_playlist=True,
+                                 playlistend=1, socket_timeout=8, retries=0, extractor_retries=0,
+                                 cachedir=False, writethumbnail=False, writeinfojson=False)
+                info = self._run_session(no_cookies, pc, extra, _extract, url)
                 if isinstance(info, dict):
                     return YouTubeVideoMetadata.from_ytdlp(info)
                 last_exc = RuntimeError("yt-dlp returned non-dict info")

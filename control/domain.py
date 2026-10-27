@@ -54,6 +54,46 @@ class EngineDomain:
         self.sdk.handler('image_tool')(self.image_tool)
         self.sdk.handler('configure_ingest')(self.configure_ingest)
         self.ingest_config_lock = asyncio.Lock()
+        self.source_probe_slots = asyncio.Semaphore(2)
+        self.sdk.handler('probe_source')(self.probe_source)
+
+    async def probe_source(self, msg):
+        """只读探测单个视频来源。data={source:string}；返回ok/kind/source/title/thumbnail/duration/video或error，不下载媒体。"""
+        if not self.ready or self.stopping:
+            raise RuntimeError('引擎域未就绪或正在关闭')
+        source = msg.data.get('source')
+        if not isinstance(source, str) or not source.strip() or len(source) > 8192 or '\x00' in source:
+            raise ValueError('source 必须是非空视频URL或服务器本地路径（最多8192字符）')
+        source = source.strip()
+        # Independent CPU metadata queue: never waits for or interrupts the model execution lock.
+        async with self.source_probe_slots:
+            config = await self.settings('ingest') if source.lower().startswith(('http://', 'https://')) else {}
+            cancelled = threading.Event()
+            entry = {'source': msg.source_domain, 'cancel': cancelled,
+                     'log_state': {'component': 'SourceProbe'}}
+            call_id = msg.message_id
+            if call_id in self.active:
+                raise ValueError('探测消息已在执行')
+            self.active[call_id] = entry
+            def run():
+                with WorkerSession('hf4-media', cpu_only=True, cancelled=cancelled.is_set) as worker:
+                    return worker.request('tool', module='source_probe', operation='probe_source',
+                                          kwargs={'source': source, 'config': config})
+            work = asyncio.create_task(asyncio.to_thread(run))
+            try:
+                return await asyncio.wait_for(asyncio.shield(work), timeout=45)
+            except asyncio.TimeoutError:
+                return {'ok': False, 'kind': 'remote' if config or source.startswith(('http://', 'https://')) else 'local',
+                        'source': source, 'error': {'code': 'TIMEOUT', 'message': '视频来源探测超时，请稍后重试'}}
+            finally:
+                cancelled.set()
+                try:
+                    try:
+                        await asyncio.shield(work)
+                    except Exception:
+                        pass
+                finally:
+                    self.active.pop(call_id, None)
 
     async def configure_ingest(self,msg):
         """合并本域采集设置，经 Web 域统一校验和保存；不返回 cookie 内容。"""
