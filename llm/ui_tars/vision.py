@@ -45,7 +45,7 @@ class UITarsVisionEngine(BaseModel):
 
     def _infer_impl(self, pixel_values, image_grid_thw):
         import torch
-        from atelier_runtime import logger
+        from atelier_sdk import logger
         sizes = image_grid_thw.prod(dim=-1).tolist()
         logger.info('逐图视觉编码：保留全部 %s 张截图及原始顺序', len(sizes),
                     layer='ENGINES', component=type(self).__name__)

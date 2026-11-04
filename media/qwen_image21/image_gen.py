@@ -20,7 +20,7 @@ import time
 from pathlib import Path
 from typing import Any, Optional
 
-from atelier_runtime import logger
+from atelier_sdk import logger
 
 from ...base import BaseModel
 from ._common import (COND_RESOLUTION_MAX, DECODE_TILING_MP, NEG, OUTPUT_RESOLUTION,

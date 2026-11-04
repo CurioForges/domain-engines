@@ -15,7 +15,7 @@ from contextlib import AbstractContextManager, nullcontext
 from pathlib import Path
 from typing import Any, Callable, Generic, Iterator, Optional, Self, TypeVar
 
-from atelier_runtime import logger
+from atelier_sdk import logger
 
 from . import quiet as _quiet_mod   # 别名:infer() 有同名参数 quiet,直接叫 quiet 会被遮蔽
 from .concurrent import _ConcurrentMixin

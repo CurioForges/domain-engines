@@ -12,7 +12,7 @@ import re
 from pathlib import Path
 from typing import Optional, Union
 
-from atelier_runtime import logger
+from atelier_sdk import logger
 from ..base import BaseModel, load_local_first, models_dir
 
 # Whisper 幻觉黑名单:large-v3 训练数据吃了大量带版权/水印/频道署名/引流的字幕,在**音乐/器乐/无语音**

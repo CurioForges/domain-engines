@@ -1,6 +1,6 @@
 """UI-TARS language generation, independent from the released visual worker."""
 from domains.engines.base import BaseModel
-from atelier_runtime import logger
+from atelier_sdk import logger
 
 
 def language_model_class(dtype):

@@ -17,7 +17,7 @@
 例如 [llm/ui_tars/](llm/ui_tars/README.md)。执行环境按兼容依赖聚合；标准入口为 `environments/<ENV>/<平台>/pyproject.toml` 与 `uv.lock`。引擎专有模板、许可和依赖说明仍随引擎目录保存。
 
 ## 导入约定
-- 新内核接入：`domain.py` 直接使用 `atelier_sdk`；模型生命周期日志用本仓 `atelier_runtime.logger`（与旧 `atelier_core.core.logger` 同形），并接入 SDK 结构化日志，不启动旧总线。
+- 新内核接入：`domain.py` 直接使用 `atelier_sdk`；模型生命周期日志用内核 SDK 的模块级日志器 `atelier_sdk.logger`（域主进程与 worker 子进程同一调用，由 SDK 判定去向），不启动旧总线。
 - 自身:相对 `from ..base import …` / `from ..llm.llm_general import …`
 - 不引其他域实现；其他域通过 `engines.<handler>` 消息调用，不跨域导入模型。
 

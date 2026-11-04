@@ -77,7 +77,7 @@ def parse_prediction(prediction):
 
 class UIVenusEngine(Qwen35GuiEngine):
     """UI-Venus-2-9B 原生浏览器模型。instruction、screenshot/screenshot_base64、完整history；返回原始prediction、nativeToolCalls、统一parsedPredictions和screenContext。"""
-    ENV = 'fara'
+    ENV = 'ui-venus'
     HEAVY_INFERENCE = True
     MODEL_PARALLEL = True
     VRAM_GB = 22.0

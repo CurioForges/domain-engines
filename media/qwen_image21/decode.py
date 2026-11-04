@@ -18,7 +18,7 @@ import time
 from pathlib import Path
 from typing import Any, Optional
 
-from atelier_runtime import logger
+from atelier_sdk import logger
 
 from ...base import BaseModel, load_local_first
 from ._common import REPO, flatten_rgba, model_dir

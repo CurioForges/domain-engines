@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import Optional, Union
 
 
-from atelier_runtime import logger
+from atelier_sdk import logger
 from ..base import BaseModel, fetch_hf, load_local_first, models_dir
 
 # 目标类的 AudioSet mid(machine id)。**BEATs 微调头的输出顺序按 checkpoint['label_dict']**(官方文档:

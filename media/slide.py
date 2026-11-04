@@ -36,7 +36,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
-from atelier_runtime import logger
+from atelier_sdk import logger
 
 from ..base import BaseModel
 

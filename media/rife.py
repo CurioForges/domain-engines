@@ -5,7 +5,7 @@ DEBUG(5s 节流)仅收尾一行 INFO 汇总;权重路径改 CWD 相对 checkpoin
 """
 from ..base import BaseModel, models_dir
 from .ffmpeg_tool import FfmpegTool
-from atelier_runtime import logger
+from atelier_sdk import logger
 from typing import Any, Optional, Union
 from pathlib import Path
 import torch

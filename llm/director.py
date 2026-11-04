@@ -27,7 +27,7 @@ import re
 from typing import Any
 
 from .llm_base import ollama_host
-from atelier_runtime import logger
+from atelier_sdk import logger
 from ..base import BaseModel
 
 _KIND_SET = {"headline", "item", "stat", "quote"}

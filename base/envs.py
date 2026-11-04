@@ -5,7 +5,7 @@ from __future__ import annotations
 import threading
 from pathlib import Path
 
-from atelier_runtime import logger
+from atelier_sdk import logger
 
 # set_executable 是 spawn 模块的全局状态(非 per-context),跨环境 spawn 须在此锁内设置+还原
 _SPAWN_EXEC_LOCK = threading.Lock()

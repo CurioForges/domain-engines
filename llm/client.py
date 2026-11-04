@@ -12,7 +12,7 @@ from pathlib import Path
 import time
 from urllib.parse import urlsplit, urlunsplit
 
-from atelier_runtime import logger
+from atelier_sdk import logger
 
 
 def endpoint(host):

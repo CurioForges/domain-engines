@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from ...base import BaseModel, fetch_hf, load_local_first
-from atelier_runtime import logger
+from atelier_sdk import logger
 from ._common import (BASE_REPO, CFG_REPO, GGUF_FILE, GGUF_REPO, LIGHT_FILE,
                       LORA_ZOO, firered_dir)
 

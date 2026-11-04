@@ -8,7 +8,7 @@ import os
 import threading
 from typing import Any, Callable, Optional
 
-from atelier_runtime import logger
+from atelier_sdk import logger
 
 from .envs import _SPAWN_EXEC_LOCK, _rebind_site_packages, env_paths
 from .gates import _current_cancel, heavy_inference_scope
@@ -203,16 +203,16 @@ def _mp_rpc_worker(self_blob: bytes, req_q: Any, res_q: Any,
 
     import cloudpickle
 
-    # 日志:摘子进程控制台(父进程 reinject 再进控制台/库/流,别双份),装队列转发
+    # 日志:摘子进程控制台(父进程 reinject 再进控制台/库/流,别双份),记录走 SDK sink
     with contextlib.suppress(Exception):
         logger.detach_console()
-    root = logging.getLogger(logger.ROOT)
-    root.addHandler(_MpQueueLogHandler(log_q))
-    root.setLevel(logging.INFO)
+    logger.attach_worker_sink(log_q.put, forward_stdlib=True)
+    logging.getLogger().setLevel(logging.INFO)
 
     engine = None
     try:
         engine = cloudpickle.loads(self_blob)
+        logger.set_identity(type(engine).__name__)
         engine._in_worker = True                 # 双保险:进程内路径,不嵌套 spawn
         # 父进程本在管线上下文内(重引擎闸已开)→ 子进程内也开闸放行
         with heavy_inference_scope():

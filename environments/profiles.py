@@ -7,14 +7,17 @@ import os
 from pathlib import Path
 import platform
 import re
+import shutil
+import subprocess
 import threading
 import tomllib
 
-EXECUTION_PROFILES = ('hf4-media', 'speech', 'indextts', 'hf5-media', 'flux-nunchaku', 'paddle-ocr', 'fara')
+EXECUTION_PROFILES = ('hf4-media', 'speech', 'indextts', 'hf5-media', 'flux-nunchaku', 'paddle-ocr', 'fara', 'ui-venus')
 ROOT = Path(__file__).resolve().parents[3]
 PROJECTS = Path(__file__).resolve().parent
 _build_lock = threading.Lock()
 _builds = {}
+_sdk_checked = {}
 
 
 class EnvironmentUnavailable(RuntimeError):
@@ -97,12 +100,60 @@ def tool_paths_for(profile):
     return entries[project.registry_key].get('tool_paths', [])
 
 
+def _runtime_sdk_wheel():
+    """变体 sdk/ 目录里版本最新的 atelier_sdk wheel。"""
+    candidates = [p for p in (ROOT / 'sdk').glob('atelier_sdk-*.whl') if p.is_file()]
+    if not candidates:
+        return None
+
+    def version_key(path):
+        try:
+            return tuple(int(part) for part in path.name.split('-')[1].split('.'))
+        except (IndexError, ValueError):
+            return (0,)
+
+    return max(candidates, key=version_key)
+
+
+def _ensure_runtime_sdk(python, *, emit=print):
+    """引擎 worker 环境必须能 import atelier_sdk（模块级日志器）。
+
+    环境重建会清掉后装的 wheel，所以在每次取得解释器后校验一次版本；缺失或过旧则补装。
+    探测结果按 (解释器, wheel mtime) 缓存，正常路径只多一次 import。
+    """
+    wheel = _runtime_sdk_wheel()
+    if wheel is None:
+        raise RuntimeError('缺少 sdk/atelier_sdk-*.whl，无法为引擎环境安装日志 SDK')
+    key = (str(python), wheel.stat().st_mtime)
+    if _sdk_checked.get(key):
+        return
+    expected = wheel.name.split('-')[1]
+    probe = subprocess.run(
+        [str(python), '-c', 'import atelier_sdk;print(atelier_sdk.__version__)'],
+        capture_output=True, text=True, timeout=120)
+    if probe.returncode == 0 and probe.stdout.strip() == expected:
+        _sdk_checked[key] = True
+        return
+    uv = shutil.which('uv')
+    if not uv:
+        raise RuntimeError('引擎环境缺少 atelier-sdk，且未找到 uv 无法补装')
+    emit(f'{Path(python).parents[1].name}: 安装 atelier-sdk {expected}')
+    result = subprocess.run(
+        [uv, 'pip', 'install', '--python', str(python), '--no-deps', str(wheel)],
+        capture_output=True, text=True, timeout=600)
+    if result.returncode != 0:
+        raise RuntimeError(f'安装 atelier-sdk {expected} 失败: {result.stderr[-400:]}')
+    _sdk_checked[key] = True
+
+
 def ensure_python(profile, *, cancelled=lambda: False, emit=print):
     """Build a missing/stale locked project once; resume the original caller."""
     if cancelled():
         raise RuntimeError('引擎环境准备已取消')
     try:
-        return python_for(profile)
+        python = python_for(profile)
+        _ensure_runtime_sdk(python, emit=emit)
+        return python
     except EnvironmentUnavailable:
         pass
     project = project_for(profile)
@@ -121,7 +172,9 @@ def ensure_python(profile, *, cancelled=lambda: False, emit=print):
             from .build_envs import build
             emit(f'{project.registry_key}: 开始准备 Python {project.python_version} 与锁定依赖')
             build(profile, emit=emit, cancelled=cancelled)
-            pending.set_result(python_for(profile))
+            built = python_for(profile)
+            _ensure_runtime_sdk(built, emit=emit)
+            pending.set_result(built)
         except BaseException as error:
             pending.set_exception(error)
         finally:

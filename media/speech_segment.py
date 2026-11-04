@@ -21,7 +21,7 @@ from typing import Optional, Union
 
 import numpy as np
 
-from atelier_runtime import logger
+from atelier_sdk import logger
 from ..base import BaseModel, fetch_gdrive, load_local_first, models_dir
 
 _INPUT_SR = 16000

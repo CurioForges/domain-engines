@@ -19,7 +19,7 @@ from __future__ import annotations
 import time
 from typing import Any, Optional
 
-from atelier_runtime import logger
+from atelier_sdk import logger
 
 from ...base import BaseModel, load_local_first
 from ._common import (LORA_FILE, LORA_REPO, OUTPUT_RESOLUTION, REPO, TR_MAX_MEMORY, TURBO_SIGMAS,

@@ -2,7 +2,7 @@
 from domains.engines.control.capabilities import TRANSLATION_LANGUAGES
 from typing import Any
 from .llm_base import LLMBaseEngine
-from atelier_runtime import logger
+from atelier_sdk import logger
 import regex
 
 

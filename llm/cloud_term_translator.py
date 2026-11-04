@@ -13,7 +13,7 @@ import re
 import time
 from typing import Any
 
-from atelier_runtime import logger
+from atelier_sdk import logger
 
 # 小批:云端多为**推理模型**(思维链单独计费/耗时),词多了非线性膨胀 → 又慢又易撞额度。小批控住。
 _BATCH = 15

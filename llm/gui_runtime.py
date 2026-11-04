@@ -1,4 +1,5 @@
 """Shared Qwen3.5 GUI loading and inference; native protocols stay with each engine."""
+import os
 from abc import abstractmethod
 
 from domains.engines.base import BaseModel, load_local_first, models_dir
@@ -30,6 +31,10 @@ def frame_messages(instruction, current, history, system, read_image=read_screen
 
 class Qwen35GuiEngine(BaseModel):
     """Common GPU runtime, not a standalone registered engine."""
+
+    # 生成预算上限：典型 GUI 动作在 500 token 内收尾；没有上限时模型会偶发写成几千 token 的"探索"，
+    # 单次调用从 ~1 分钟拖到 ~10 分钟。默认 1024（典型值的 2 倍），可用环境变量覆盖。
+    MAX_NEW_TOKENS = int(os.environ.get('ATELIER_GUI_MAX_NEW_TOKENS', '1024'))
 
     @abstractmethod
     def _messages_for(self, instruction, current, history, system=None):
@@ -105,6 +110,7 @@ class Qwen35GuiEngine(BaseModel):
         length = len(plan['ids']) if plan else len(ids)
         budget = generation_budget(config.max_position_embeddings, length,
             kv_bytes, {index: torch.cuda.mem_get_info(index)[0] for index in kv_bytes})
+        budget = min(int(budget), max(1, int(self.MAX_NEW_TOKENS)))
         with torch.inference_mode():
             if plan is not None and prefix_cache and prefix['cache'] is not None:
                 try:
@@ -152,11 +158,11 @@ class Qwen35GuiEngine(BaseModel):
                 'screenContext': {'width': image.width, 'height': image.height, 'scaleFactor': scale_factor}}
 
     def sdk_logger_warning(self, message):
-        from atelier_runtime import logger
+        from atelier_sdk import logger
         logger.warning(message, layer='ENGINES', component=type(self).__name__)
 
     def sdk_logger_info(self, message):
-        from atelier_runtime import logger
+        from atelier_sdk import logger
         logger.info(message, layer='ENGINES', component=type(self).__name__)
 
     def _eos_ids(self):

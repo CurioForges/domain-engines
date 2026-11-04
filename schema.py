@@ -8,9 +8,26 @@ from __future__ import annotations
 
 from typing import ClassVar
 
-from pydantic import Field
+import typing
 
-from atelier_runtime.contracts import Record, Setting
+from pydantic import BaseModel, ConfigDict, Field
+from pydantic_core import PydanticUndefined
+
+def Setting(default: typing.Any = PydanticUndefined, *, label: str, widget: str = "auto",
+            options: "list | str | None" = None, secret: bool = False, hidden: bool = False,
+            help: str = "", default_factory: typing.Any = None) -> typing.Any:
+    """声明一个自带 UI 元数据的设置字段（Web 域接收后校验并渲染）。"""
+    ui = {"label": label, "widget": widget, "options": options,
+          "secret": secret, "hidden": hidden, "help": help}
+    if default_factory is not None:
+        return Field(default_factory=default_factory, json_schema_extra={"ui": ui})
+    return Field(default, json_schema_extra={"ui": ui})
+
+
+class Record(BaseModel):
+    """存储载荷基类：不可变、禁未声明字段——形状即契约，写入时按声明校验。"""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
 from domains.engines.config.llm_config import ollama_host
 
 DOMAIN = "engines"

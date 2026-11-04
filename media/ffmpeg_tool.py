@@ -9,7 +9,7 @@ import time
 from pathlib import Path
 from typing import Callable, List, Optional, Union
 
-from atelier_runtime import logger
+from atelier_sdk import logger
 
 from ..base import BaseModel
 

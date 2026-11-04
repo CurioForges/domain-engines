@@ -37,41 +37,16 @@ def main():
     from domains.engines.execution import worker_context
     worker_context.EVENT_SINK = send
 
+    # 日志：worker 子进程角色。所有模块统一用 logger.info(...)；
+    # SDK 判断该发往父进程，identity 在解析出引擎类后设置为引擎名。
+    from atelier_sdk import logger
+    logger.detach_console()
+    logger.attach_worker_sink(lambda record: send({'event': 'log', 'record': record}),
+                              forward_stdlib=True)   # 第三方库日志同走这条链路
+
     from domains.engines.config.runtime_settings import initialize_model_libraries
     initialize_model_libraries()
-    from atelier_runtime import logger
-    logger.detach_console()
-    class Relay(logging.Handler):
-        def emit(self, record):
-            if getattr(record, 'console_only', False):
-                return
-            send({'event': 'log', 'record': {'ts': record.created, 'level': record.levelname,
-                'layer': getattr(record, 'layer', '') or 'ENGINES',
-                'component': getattr(record, 'component', '') or '',
-                'phase': getattr(record, 'phase', '') or '', 'message': record.getMessage()}})
-    relay = Relay()
-    logging.getLogger(logger.ROOT).addHandler(relay)
-    logging.getLogger(logger.ROOT).setLevel(logging.INFO)
-    progress_stop = threading.Event()
-    progress_ready = threading.Event()
-    def forward_progress():
-        async def run():
-            queue = logger.subscribe()
-            progress_ready.set()
-            try:
-                while not progress_stop.is_set():
-                    try:
-                        record = await asyncio.wait_for(queue.get(), timeout=0.1)
-                    except asyncio.TimeoutError:
-                        continue
-                    if record.get('ephemeral'):
-                        send({'event': 'log', 'record': record})
-            finally:
-                logger.unsubscribe(queue)
-        asyncio.run(run())
-    progress_thread = threading.Thread(target=forward_progress, daemon=True)
-    progress_thread.start()
-    progress_ready.wait()
+
     def stop(*_):
         raise KeyboardInterrupt('执行进程收到取消/停止')
     signal.signal(signal.SIGTERM, stop)
@@ -125,6 +100,8 @@ def main():
                             raise RuntimeError('执行进程已有引擎')
                         prepare(request.get('settings', {}))
                         cls = resolve(request['engine'])
+                        logger.set_identity(cls.__name__)
+                        logger.info('执行进程就绪 engine=%s pid=%s', cls.__name__, os.getpid())
                         # Input authority is selected by the parent from the message sender.
                         codec.input_root = Path(request.get('input_root') or codec.root).resolve()
                         engine = cls(**codec.decode(request.get('init', {})))
@@ -173,9 +150,6 @@ def main():
     finally:
         if engine is not None:
             engine.release()
-        progress_stop.set()
-        progress_thread.join(timeout=1)
-        logging.getLogger(logger.ROOT).removeHandler(relay)
         stream.close()
         channel.close()
         worker_context.EVENT_SINK = None

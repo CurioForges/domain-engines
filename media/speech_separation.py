@@ -27,7 +27,7 @@ from typing import Optional
 import numpy as np
 import torch
 
-from atelier_runtime import logger
+from atelier_sdk import logger
 from ..base import BaseModel, load_local_first, models_dir
 
 

@@ -9,7 +9,7 @@ import threading
 import time
 from typing import TYPE_CHECKING, Any, Callable, Optional, Self, Sequence
 
-from atelier_runtime import logger
+from atelier_sdk import logger
 
 from .device import _gpu_free_mb
 from .envs import _SPAWN_EXEC_LOCK, _rebind_site_packages, env_paths
@@ -490,12 +490,11 @@ def _mp_worker(cls: type, device_id: Optional[int], init_kwargs: dict,
 
     import cloudpickle
 
-    # 日志:摘子进程控制台(父进程 reinject 会再进控制台/库/流,别双份),装队列转发
+    # 日志:摘子进程控制台(父进程 reinject 会再进控制台/库/流,别双份),记录走 SDK sink
     with contextlib.suppress(Exception):
         logger.detach_console()
-    root = logging.getLogger(logger.ROOT)
-    root.addHandler(_MpQueueLogHandler(log_q))
-    root.setLevel(logging.INFO)
+    logger.attach_worker_sink(log_q.put, identity=cls.__name__, forward_stdlib=True)
+    logging.getLogger().setLevel(logging.INFO)
 
     work = cloudpickle.loads(work_blob)
     wf = work if work is not None else _mp_default_work

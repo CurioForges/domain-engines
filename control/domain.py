@@ -81,9 +81,9 @@ class EngineDomain:
         self.settings_locations = {}
         self.data = EngineData(Path.cwd() / 'data' / 'engine-artifacts')
         # Existing model workers already reinject their structured logs into this logger.
-        from atelier_runtime import logger
+        from atelier_sdk import logger
         logger.detach_console()
-        logging.getLogger(logger.ROOT).addHandler(self.sdk.attach_stdlib_logging())
+        self.sdk.attach_stdlib_logging()   # 第三方库 → 内核；模块日志器走 domain._emit_log
         for name, fn in [('ping', self.ping), ('catalog', self.catalog),
                          ('consumer_ready', self.consumer_ready),
                          ('inspect', self.inspect), ('cancel', self.cancel)]:
@@ -335,7 +335,7 @@ class EngineDomain:
 
     def _worker_event(self, event):
         if event['event'] == 'log':
-            from atelier_runtime import logger
+            from atelier_sdk import logger
             record = event['record']
             if record.get('ephemeral'):
                 self.sdk.logger.progress(record.get('message', ''),
