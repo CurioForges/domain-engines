@@ -1,6 +1,7 @@
 """Clean execution entrypoint. Only this process imports model and media libraries."""
 from __future__ import annotations
 import asyncio
+import base64
 import contextlib
 import json
 import logging
@@ -16,7 +17,16 @@ from domains.engines.execution.worker_context import SETTINGS
 
 
 def main():
-    channel = socket.socket(fileno=int(os.environ.pop('ATELIER_ENGINE_WORKER_FD')))
+    if os.name == 'nt':
+        if os.environ.pop('ATELIER_ENGINE_WORKER_SOCKET_STDIN', None) != '1':
+            raise RuntimeError('缺少 Windows 执行进程 socket 引导')
+        # A Windows venv redirector can have a different PID from Python itself.
+        print(json.dumps({'event': 'worker_bootstrap', 'pid': os.getpid()}), flush=True)
+        channel = socket.fromshare(base64.b64decode(sys.stdin.buffer.readline()))
+        sys.stdin.close()
+    else:
+        channel = socket.socket(fileno=int(os.environ.pop('ATELIER_ENGINE_WORKER_FD')))
+    channel.set_inheritable(False)
     stream = channel.makefile('rb')
     send_lock = threading.Lock()
     def send(value):
@@ -24,7 +34,12 @@ def main():
         with send_lock:
             channel.sendall(raw)
 
-    from atelier_core.core import logger
+    from domains.engines.execution import worker_context
+    worker_context.EVENT_SINK = send
+
+    from domains.engines.config.runtime_settings import initialize_model_libraries
+    initialize_model_libraries()
+    from atelier_runtime import logger
     logger.detach_console()
     class Relay(logging.Handler):
         def emit(self, record):
@@ -90,8 +105,22 @@ def main():
             operation = request.pop('op')
             closing = operation == 'close'
             try:
+                from domains.engines.execution.call_context import set_current
+                set_current(request.get('call_id'))
                 with heavy_inference_scope(), cancellation_scope(lambda: False, RuntimeError):
-                    if operation == 'open':
+                    if operation == 'identity':
+                        from domains.engines.base.weights import models_dir
+                        from huggingface_hub import constants as hub_constants
+                        result = {'pid': os.getpid(), 'profile': os.environ['ATELIER_ENGINE_PROFILE'],
+                                  'python_prefix': sys.prefix, 'python_executable': sys.executable,
+                                  'models_dir': str(models_dir().resolve()),
+                                  'huggingface_hub_cache': hub_constants.HF_HUB_CACHE,
+                                  'huggingface_home': hub_constants.HF_HOME,
+                                  'modelscope_credential_dir': str(sys.modules['modelscope.hub.api'].ModelScopeConfig.path_credential)
+                                      if 'modelscope.hub.api' in sys.modules else None,
+                                  'huggingface_token_configured': bool(os.environ.get('HF_TOKEN')),
+                                  'huggingface_token_aliases_match': os.environ.get('HF_TOKEN', '') == os.environ.get('HUGGINGFACE_TOKEN', '')}
+                    elif operation == 'open':
                         if engine is not None:
                             raise RuntimeError('执行进程已有引擎')
                         prepare(request.get('settings', {}))
@@ -114,10 +143,12 @@ def main():
                         prepare(request.get('settings', {}))
                         cls = resolve(request['engine'])
                         codec.input_root = Path(request.get('input_root') or codec.root).resolve()
-                        from domains.engines.execution.batch_results import collect_inference
+                        from domains.engines.execution.batch_results import call_inference, collect_inference
                         result = codec.encode(cls.map_concurrent(codec.decode(request['items']),
-                            work=collect_inference if request.get('collect_errors') else None,
-                            on_progress=progress, max_cards=request.get('max_cards'), **codec.decode(request.get('init', {}))))
+                            work=collect_inference if request.get('collect_errors') else call_inference,
+                            on_progress=progress, max_cards=request.get('max_cards'),
+                            auto_width=bool(request.get('auto_width')),
+                            **codec.decode(request.get('init', {}))))
                     elif operation == 'tool':
                         import importlib
                         modules = {'audio_ops', 'image_ops', 'video_ops', 'llm_ops', 'worker_tools', 'source_probe'}
@@ -147,6 +178,7 @@ def main():
         logging.getLogger(logger.ROOT).removeHandler(relay)
         stream.close()
         channel.close()
+        worker_context.EVENT_SINK = None
 
 
 if __name__ == '__main__':

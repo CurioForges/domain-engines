@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from ...base import BaseModel, load_local_first
-from atelier_core.core import logger
+from atelier_runtime import logger
 from ._common import BASE_REPO
 
 # 与 QwenImageEditPlusPipeline.__init__ 逐字一致(管线版本升级时需对齐)

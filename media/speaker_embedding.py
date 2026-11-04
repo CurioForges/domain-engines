@@ -62,6 +62,7 @@ class SpeakerEmbeddingEngine(BaseModel):
       job_id、attempt、step 为可选审计字段。模型依赖与权重在实际调用时检查。
     """
     HEAVY_INFERENCE = True   # 载权重上 GPU:仅管线上下文可用(base 闸 + 纪律测试对拍)
+    VRAM_GB = 1.0            # wespeaker-resnet34 权重 0.02G;< 单卡容量 → 批量可按卡各一份
     ENV = 'speech'
 
     _MODEL_ID = "pyannote/wespeaker-voxceleb-resnet34-LM"

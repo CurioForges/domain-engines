@@ -45,6 +45,13 @@ class UITarsVisionEngine(BaseModel):
 
     def _infer_impl(self, pixel_values, image_grid_thw):
         import torch
+        from atelier_runtime import logger
+        sizes = image_grid_thw.prod(dim=-1).tolist()
+        logger.info('逐图视觉编码：保留全部 %s 张截图及原始顺序', len(sizes),
+                    layer='ENGINES', component=type(self).__name__)
+        features = []
         with torch.inference_mode():
-            return self.model(pixel_values.to(device=self.device, dtype=self.model.dtype),
-                              grid_thw=image_grid_thw.to(self.device)).cpu()
+            for pixels, grid in zip(pixel_values.split(sizes), image_grid_thw.split(1)):
+                features.append(self.model(pixels.to(device=self.device, dtype=self.model.dtype),
+                                           grid_thw=grid.to(self.device)).cpu())
+        return torch.cat(features, dim=0)

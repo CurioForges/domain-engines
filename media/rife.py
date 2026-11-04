@@ -5,7 +5,7 @@ DEBUG(5s 节流)仅收尾一行 INFO 汇总;权重路径改 CWD 相对 checkpoin
 """
 from ..base import BaseModel, models_dir
 from .ffmpeg_tool import FfmpegTool
-from atelier_core.core import logger
+from atelier_runtime import logger
 from typing import Any, Optional, Union
 from pathlib import Path
 import torch
@@ -75,6 +75,8 @@ class RifeEngine(BaseModel):
 
     ENV = 'hf4-media'
     HEAVY_INFERENCE = True   # 载权重上 GPU:仅管线上下文可用(base 闸 + 纪律测试对拍)
+    MODEL_PARALLEL = True    # 不可并发:单实例接管所有显卡(自带 24-worker 多卡池),批量宽度固定 1
+    VRAM_GB = 6.0            # 跨卡合计估算(单卡 flownet+帧缓冲约 3G×2);MODEL_PARALLEL 下按所有卡合计校验
     SUBPROCESS_INFER = False # 留进程内:自带 24-worker 多卡子进程池,再套一层 spawn 会子进程嵌套 spawn
     SUBPROCESS_INFER_OPTOUT = "自带 24-worker 多卡子进程池,重工作已在其子进程内;再套 spawn 会嵌套"
 

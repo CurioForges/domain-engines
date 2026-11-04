@@ -1,6 +1,6 @@
 """NewsCollectEngine:资讯采集引擎(news_digest N01)——全品类"最热+最新",打破信息茧房。
 (自 src/engines/news_collect_engine.py 移植:采集/过滤/聚类/评分逐行一致;
- 配置改注入、落库上交 task 域采集服务——引擎归纯。)
+ 配置改注入、落库归调用方(daemons 资讯采集服务)——引擎归纯。)
 
 三腿采集(config.toml [news_digest],端点均经 2026-07-04 实测):
   ① 热榜聚合(热度真值):百度热搜 / 头条热榜 / B站热门——自带全品类热度排名;
@@ -30,7 +30,7 @@ from typing import Any, Callable
 from urllib.parse import quote, urlsplit, urlunsplit
 
 from domains.engines.llm.llm_base import ollama_host
-from atelier_core.core import logger
+from atelier_runtime import logger
 from domains.engines.base import BaseModel
 
 _TITLE_SIM = 0.6   # 跨源同题聚类阈值(difflib 兜底用,字符相似)
@@ -40,7 +40,7 @@ _UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.
 
 
 def _cfg(sources: dict[str, Any] | None = None) -> dict[str, Any]:
-    """采集源配置:调用方注入(运行时配置=域数据,由 task 域设置仓提供),
+    """采集源配置:调用方注入(运行时配置=调用方域的数据,daemons 采集服务传入),
     键与默认值同旧版 config.toml [news_digest] 读取逻辑。"""
     c = sources or {}
     return {

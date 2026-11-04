@@ -1,0 +1,10 @@
+{
+  "source": "https://github.com/inclusionAI/UI-Venus/blob/6d5f8baf3d28868b3e32fefa9da501e99964a8c5/models/browser/venus_browser.py",
+  "source_sha256": "a1a9971828b3cd2e14a9df2e435eb192d6eb10398316eded075a0161de7c27b1",
+  "reused": [
+    "PROMPT",
+    "parse_action"
+  ],
+  "model": "inclusionAI/UI-Venus-2-9B",
+  "model_revision": "90d6dfe13ece735f82793635b69bcc10c710e2ab"
+}

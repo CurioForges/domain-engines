@@ -15,7 +15,7 @@ from contextlib import AbstractContextManager, nullcontext
 from pathlib import Path
 from typing import Any, Callable, Generic, Iterator, Optional, Self, TypeVar
 
-from atelier_core.core import logger
+from atelier_runtime import logger
 
 from . import quiet as _quiet_mod   # 别名:infer() 有同名参数 quiet,直接叫 quiet 会被遮蔽
 from .concurrent import _ConcurrentMixin
@@ -24,6 +24,12 @@ from .gates import _heavy_gate_open
 from .quiet import _install_output_proxies, _SuppressTransformersNoise, _ThreadLocalStderr, _ThreadLocalStdout
 from .subprocess_infer import _SubprocessInferMixin
 from .weights import models_dir
+
+
+def _operation_id() -> str:
+    """本次执行的操作 id:优先复用内核 call_id,使载入/执行与调用级生命周期同 id。"""
+    from ..execution.call_context import current
+    return current() or uuid.uuid4().hex[:8]
 
 _R = TypeVar("_R")
 
@@ -64,8 +70,8 @@ class BaseModel(_SubprocessInferMixin, _ConcurrentMixin, Generic[_R], abc.ABC):
     # 不打周期心跳——执行/载入计时的动态显示是前端的事(SSE/任务进度),不是日志的。
     _RECLAIM_AFTER_INFER: bool = True
 
-    # 引擎分级(宪法铁律 5「引擎按设备分级,一律不常驻」,见 atelier-core docs/domains.md):
-    # **载模型的引擎类须二选一声明**,静态执法在内核 atelier_core.discipline(变体根 python -m atelier_core.discipline src)。
+    # 引擎分级(宪法铁律 5「引擎按设备分级,一律不常驻」,见 docs/kernel/CONSTITUTION.md):
+    # **载模型的引擎类须二选一声明**,静态执法由内核检查器负责(`./runtime/atelier-kernel --check ./kernel_boot.windows.json`)。
     # · GPU 重引擎置 HEAVY_INFERENCE=True(本进程载权重上 GPU):__enter__ 只在管线上下文内放行;
     # · CPU 轻引擎置 CPU_ONLY=True(用推理框架跑 CPU):任何域可调,**强制**独立子进程(内存完美回收)
     #   且子进程屏蔽 GPU(CUDA_VISIBLE_DEVICES="",物理上碰不到显卡),须声明 RAM_GB。
@@ -86,6 +92,16 @@ class BaseModel(_SubprocessInferMixin, _ConcurrentMixin, Generic[_R], abc.ABC):
     # 模型并行(自管多卡,如 TextErase/FireRedEdit),无法在同一批卡上复制 → 显式拒绝并发。
     MODEL_PARALLEL: bool = False
     VRAM_GB: float = 0.0
+
+    # 多阶段编排引擎:一次推理内部顺序加载多个模型阶段(如 ImageGen 的 编码→去噪→解码),
+    # 各阶段自己占卡、自己校验显存;编排器本身通常不载权重(VRAM_GB=0)。
+    # 约束:批量宽度恒为 1(不按卡复制)、拒绝 op='batch'(逐项批会把每个阶段重复载入 N 次)、
+    # 子卡日志按调用 id 折进调用卡(前端 buildLogCards)。需要单卡多实例的由引擎内部解决。
+    MULTI_STAGE: bool = False
+
+    # 弃用标记:非空字符串 = 弃用原因。引擎仍注册、仍可调用(便于排障),但每次调用记一条 warning,
+    # 且环境验收(validate_loads)默认跳过。新代码不要再用;真正下线时再移除处理器。
+    DEPRECATED: str = ""
 
     # 单次推理是否在独立子进程里跑(故障隔离 + 完美显存回收)。None=取 HEAVY_INFERENCE
     # (重引擎默认走子进程,轻引擎进程内)。IPC 不友好的重引擎(张量返回/自带多卡子进程池)
@@ -177,6 +193,9 @@ class BaseModel(_SubprocessInferMixin, _ConcurrentMixin, Generic[_R], abc.ABC):
         脱离 checkpoints/、与显式 models_dir() 的引擎(rife/singing/…)分裂成两根。force 保证
         "权重钉死 checkpoints/"对任何环境成立。(indextts 另有 workaround:infer_v2_5 import 期
         又把 HF_HUB_CACHE 设成相对路径,故其内部还会再 force 一次,与此处不冲突。)"""
+        # Also covers multiprocessing workers spawned by map_concurrent.
+        from domains.engines.config.runtime_settings import initialize_model_libraries
+        initialize_model_libraries()
         hf = str((models_dir() / "hf_cache").resolve())
         (models_dir() / "hf_cache").mkdir(parents=True, exist_ok=True)
         for var in ("HF_HOME", "HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE",
@@ -249,12 +268,13 @@ class BaseModel(_SubprocessInferMixin, _ConcurrentMixin, Generic[_R], abc.ABC):
         device_label = device_id if device_id not in (None, "") else self.device
         BaseModel._ensure_model_cache_env()
         desc = self._describe_model()
-        op_id = uuid.uuid4().hex[:8]   # 与收口行精确配对(结构化 phase,不猜文本)
+        op_id = _operation_id()   # 一次调用一个 id:优先用内核 call_id,脱离调用时退回本地短 id
         logger.info("载入开始%s → 设备=%s",
                     f":{desc}" if desc else "", device_label,
                     layer="ENGINES", component=eng, phase=f"load:start:{op_id}")
         t0 = time.perf_counter()
         ok = False
+        scope_token = logger.push_scope("load", op_id)   # 载入期间的所有日志都归入这次调用的载入周期
         tf_filter = _SuppressTransformersNoise()
         targets = list(logging.getLogger("transformers").handlers) \
             + list(logging.getLogger().handlers)
@@ -272,6 +292,7 @@ class BaseModel(_SubprocessInferMixin, _ConcurrentMixin, Generic[_R], abc.ABC):
                 _ThreadLocalStderr.restore()
             ok = True
         finally:
+            logger.pop_scope(scope_token)
             for h in targets:
                 with contextlib.suppress(Exception):
                     h.removeFilter(tf_filter)
@@ -292,19 +313,19 @@ class BaseModel(_SubprocessInferMixin, _ConcurrentMixin, Generic[_R], abc.ABC):
         if (self.HEAVY_INFERENCE and not _heavy_gate_open()
                 and os.environ.get("GCP_ALLOW_HEAVY_OUTSIDE_PIPELINE") != "1"):
             raise RuntimeError(
-                f"{type(self).__name__} 是重推理引擎(载权重上 GPU),只准在 task 管线"
-                "上下文内使用(heavy_inference_scope)——域服务/handler 直调会与运行中"
+                f"{type(self).__name__} 是重推理引擎(载权重上 GPU),只准在管线"
+                "执行上下文内使用(heavy_inference_scope)——域服务/handler 直调会与运行中"
                 "的任务抢显卡。手工排障可显式设 GCP_ALLOW_HEAVY_OUTSIDE_PIPELINE=1 放行")
         if self.ENV and (not self._in_worker or os.environ.get('ATELIER_ENGINE_PROFILE') != self.ENV):
             from domains.engines.execution.worker_client import WorkerSession
-            from domains.engines.execution.worker_context import SETTINGS
+            from domains.engines.execution.worker_context import SETTINGS, relay_event
             from domains.engines.execution.message_data import EngineData
             from .gates import _current_cancel
             from domains.engines.environments.profiles import ROOT
             # The constructor parameters are captured by the clean cross-profile factory.
             session = WorkerSession(self.ENV, cpu_only=self.CPU_ONLY,
                 cancelled=_current_cancel()[0] or (lambda: False),
-                on_event=lambda event: logger.reinject(event['record']) if event['event'] == 'log' else None)
+                on_event=relay_event)
             codec = EngineData(ROOT / 'data/engine-artifacts', ROOT / 'data/pipelines-artifacts')
             try:
                 result = session.request('open', engine=type(self).__name__,
@@ -337,7 +358,7 @@ class BaseModel(_SubprocessInferMixin, _ConcurrentMixin, Generic[_R], abc.ABC):
                 ids = getattr(self, 'device_ids', None)
                 if ids is not None:
                     available = sum(free.get(i, 0) for i in ids)
-                elif self.MODEL_PARALLEL:
+                elif self.MODEL_PARALLEL or self.MULTI_STAGE:
                     available = sum(free.values())
                 else:
                     index = int(str(device).split(':')[1])
@@ -468,7 +489,7 @@ class BaseModel(_SubprocessInferMixin, _ConcurrentMixin, Generic[_R], abc.ABC):
                 kwargs=codec.encode(dict(kwargs, quiet=quiet, suppress_logs=suppress_logs))))
         eng = self.__class__.__name__
         desc = self._describe_infer(args, kwargs)
-        op_id = uuid.uuid4().hex[:8]   # 与收口行精确配对(结构化 phase,不猜文本)
+        op_id = _operation_id()   # 一次调用一个 id:优先用内核 call_id,脱离调用时退回本地短 id
         if not quiet:
             logger.info("执行开始%s @ %s",
                         f":{desc}" if desc else "", self.device or "cpu",
@@ -476,6 +497,7 @@ class BaseModel(_SubprocessInferMixin, _ConcurrentMixin, Generic[_R], abc.ABC):
         t0 = time.perf_counter()
         summary = "result=<none>"
         ok = False
+        scope_token = logger.push_scope("infer", op_id)   # 执行期间的所有日志都归入这次调用的执行周期
         try:
             if suppress_logs and _quiet_mod._PROXIES_INSTALLED:
                 _ThreadLocalStdout.suppress()
@@ -497,6 +519,7 @@ class BaseModel(_SubprocessInferMixin, _ConcurrentMixin, Generic[_R], abc.ABC):
             ok = True
             return result
         finally:
+            logger.pop_scope(scope_token)
             self._infer_progress_hint = ""
             elapsed = time.perf_counter() - t0
             if not quiet:

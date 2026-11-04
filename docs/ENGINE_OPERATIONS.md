@@ -1,0 +1,72 @@
+# 引擎消息处理器：两种模式、四种操作
+
+每个引擎只有**一个处理器** `engines.<Engine>`，消息用 `op` 区分四种操作：
+
+| op | 语义 | 载入 | 卸载 | 占用执行槽位 |
+|---|---|---|---|---|
+| `load` | 载入模型并建立会话 | 1 次 | 否（保持） | 是，直到 unload |
+| `infer` | 推理；有会话则复用 | 会话内 0 次；无会话时 1 次 | 会话内不卸载；无会话时立即卸载 | 会话已占用；无会话时本次占用 |
+| `unload` | 关闭会话、卸载模型 | — | 1 次 | 释放 |
+| `batch` | 一次发一批 item，**并发宽度由引擎决定**（多阶段引擎直接拒绝） | 见下 | 批次结束即卸载 | 本次占用 |
+
+## 模式一：单次推理（会话）
+
+调用方先 `load` 一次，随后连发多条 `infer` 复用同一个已载模型，任务结束发 `unload`。
+
+```json
+{"op":"load","init":{}}
+→ {"op":"load","session_id":"FaraEngine:publishers","engine":"FaraEngine","device":"cuda:0","pid":1234,"reused":false,"infers":0}
+
+{"op":"infer","kwargs":{...}}
+→ <引擎返回值>                       // 复用已载模型，不重新载入
+
+{"op":"unload"}
+→ {"op":"unload","released":true,"session_id":"FaraEngine:publishers","infers":7}
+```
+
+- 会话按 **(来源域, 引擎)** 唯一；同一来源域重复 `load` 幂等返回已有会话（`reused:true`）。
+- `load` 占用引擎域唯一的执行槽位，`unload` 才释放；期间其他重引擎调用排队或超时。
+- **`unload` 成功回执 = 会话已注销 + 引擎已卸载**：这两件事由引擎域保证，调用方拿到回执即可，
+  不需要在回执之外再自行校验会话状态；调用方只在收到成功回执后清自己的本地会话记录。
+- **来源域下线或代际变化时自动卸载**：引擎域订阅域状态快照，会话所属域不再 active、或
+  `instance_id` 变化（来源域重启）即关闭会话并释放槽位；`ping().sessions[].owner_instance` 可观察归属代际。
+- 不带 `load` 直接 `infer` 仍然可用：一次性载入→推理→卸载（保持既有调用方行为）。
+- 取消沿用 `engines.cancel {call_id}`；`unload` 幂等。
+
+## 模式二：批量
+
+一次消息发整批 item，**调用方不选择并发方式**：
+
+```json
+{"op":"batch","items":[{"kwargs":{...}},{"kwargs":{...}}],"collect_errors":true}
+→ [逐项结果…]   // 顺序与 items 一致
+```
+
+引擎域按引擎自身声明与硬件决定宽度 k，**且单卡至多一个实例**：
+
+1. `CPU_ONLY` → k=1（按卡复制无意义，内存预算未校验前不并发）；
+2. `MULTI_STAGE=True` → k=1，并且**整个批量操作被拒绝**（`MULTI_STAGE_NO_BATCH`）；
+3. `MODEL_PARALLEL=True` 或 `VRAM_GB >` 单卡容量 → k=1，由引擎内部接管分片（`device_map=balanced` 等）；
+4. 其余 → k=`min(可用卡数, item 数)`，**每张卡一个独立实例**；
+5. 多 worker 时每个子进程在启动前被钉到唯一一张卡（`CUDA_VISIBLE_DEVICES`），引擎即使忽略 `device_id` 也落不回别的卡；单 worker 不钉卡，允许引擎自己跨卡。
+6. `collect_errors=false`（默认）时任一失败即抛错；`true` 时逐项返回成功/错误，不中断其余项。
+
+**多阶段引擎（`MULTI_STAGE`）**：一次推理内部顺序加载多个模型阶段（ImageGen 的编码→去噪→解码、UITars 的视觉→语言、Cover 的 OCR→视觉→擦字→编码→扩散）。编排器本身通常不载权重（`VRAM_GB=0`），各阶段自己占卡、自己校验显存。这类引擎：
+
+- 不接受 `op='batch'`——逐项批量会把每个阶段重复载入 N 次；正确用法是把多个目标放进单次 `kwargs`（如 `ratios=[...]`），或由管线串行多次调用；
+- 不能被按卡复制（`map_concurrent` 显式调用同样拒绝）；
+- 其子引擎日志与调用共用同一 `call_id`，前端按调用聚合成一张卡 + 若干子卡（见 `docs/ENGINE_MULTISTAGE_LOGS.md`）。
+
+**弃用引擎（`DEPRECATED`）**：非空字符串即弃用原因。引擎仍注册、仍可调用（便于排障与历史对比），但每次调用记一条 warning，环境验收（`validate_loads`）默认跳过。当前弃用：`CoverEngine`（封面链路已由 `ImageGenEngine` 承担）、`UITarsEngine`（发布域视觉已改用 `UIVenusEngine`，Fara 为备选）；两者都保留为多阶段编排参考实现。
+
+**显存声明的语义**：只用于（a）载入前的空闲显存准入，（b）判断该引擎是否需要自己跨卡分片（声明 > 单卡容量）。
+它**不**用于在同一张卡上塞多个实例——需要单卡多实例的引擎由自己在进程内解决。
+
+`batch` 与 `load`/`unload` 互不相关：它自己起进程、自己结束，不复用会话。
+
+## 约束与边界
+
+- 同一消息不允许 `items` 与 `args`/`kwargs` 同时出现。
+- 幂等指纹包含 `op`、`init`、`args`、`kwargs`、`items`；相同 `call_id` 换参数会报冲突。
+- `ping` 暴露 `execution_slot_held` 与当前 `sessions`，可直接观察会话占用。
+- 会话模式让"一次任务多次推理"只付一次载入；批量模式让"一批独立任务"铺满硬件。二者互补，不可混用。

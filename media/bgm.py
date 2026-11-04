@@ -19,7 +19,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from atelier_core.core import logger
+from atelier_runtime import logger
 
 
 class BgmEngine:

@@ -18,7 +18,7 @@ from __future__ import annotations
 
 from typing import Any, Optional, Union
 
-from atelier_core.core import logger
+from atelier_runtime import logger
 from ..base import BaseModel, load_local_first
 
 _DEFAULT_MODEL = "sat-12l-sm"

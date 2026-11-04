@@ -8,9 +8,9 @@ CookieRefresher = Callable[[str], str]
 class IngestConfig:
     """引擎的**已解析**采集配置——引擎唯一的入参形态(一个值对象顶掉一堆构造旋钮)。
 
-    可移植性的关键:cookie/画质/pot 的**获取**是域(platform_adapters)的事,它读库、
-    提 cookie、连边车,组装好这个对象喂进来;引擎只认这里的字段,不 import 任何域、
-    不碰存储枢纽。空 ``IngestConfig()`` = 全走 yt-dlp 内置默认(引擎裸用也能跑)。
+    可移植性的关键:cookie/画质/pot 的**获取**是调用方的事(daemons 采集时经
+    `publishers.ingest_session` 取得已确认有效的浏览器会话引用),组装好这个对象喂进来;
+    引擎只认这里的字段,不 import 任何域、不碰存储。空 ``IngestConfig()`` = 全走 yt-dlp 内置默认。
     """
 
     cookie_text: str | None = None                 # Netscape cookies 文本本体(库为真相源;引擎每次调用落瞬态临时文件喂 yt-dlp、用完即删)

@@ -2,7 +2,7 @@
 
 **Atelier 域:engines** —— 媒体处理与模型调用(media/ 簇 + llm/ 簇);**GPU 重型推理引擎的唯一归属**。
 
-本迁移变体将现有引擎实现挂成独立 Kernel 进程域，入口 `python -m domains.engines`，直接使用官方 SDK。现有 BaseModel 子类动态注册为各自的消息处理器，所有引擎调用共用一个异步执行锁，覆盖加载、推理、结果物化与释放。查询和取消控制独立响应。
+本迁移变体将现有引擎实现挂成独立 Kernel 进程域，入口 `python -m domains.engines`，直接使用官方 SDK。现有 BaseModel 子类动态注册为各自的消息处理器；每个引擎只有一个处理器 `engines.<Engine>`，用 `op` 区分 **load / infer / unload / batch** 四种操作、两种模式（会话与批量），见 [引擎操作契约](docs/ENGINE_OPERATIONS.md)。会话模式载入一次可连续推理、显式卸载；批量模式由引擎按显存声明与硬件自行决定并发宽度。查询和取消控制独立响应。
 
 消息契约、动态发现和验证边界见 [Kernel 域契约](docs/KERNEL_DOMAIN.md)。不再使用原 `kernel_adapter.py` 或共享 `kernel_bridge`。现有模型实现、独立 ENV、环境构建和子进程生命周期保留；声明目录不代表已验证所有真实模型可用。
 
@@ -14,10 +14,10 @@
 
 需要多个文件的引擎使用独立子目录，集中存放实现、模板、配置、许可、依赖清单和专有文档。
 目录以 Python 包组织，由目录内的实现模块声明 BaseModel 子类；消息入口仍按引擎类名发现。
-例如 [llm/ui_tars/](llm/ui_tars/README.md)。执行环境按兼容依赖聚合；标准入口为域根的 `requirements-<ENV>.txt`。引擎专有模板、许可和依赖说明仍随引擎目录保存。
+例如 [llm/ui_tars/](llm/ui_tars/README.md)。执行环境按兼容依赖聚合；标准入口为 `environments/<ENV>/<平台>/pyproject.toml` 与 `uv.lock`。引擎专有模板、许可和依赖说明仍随引擎目录保存。
 
 ## 导入约定
-- 新内核接入：`domain.py` 直接使用 `atelier_sdk`；现有模型生命周期日志暂沿用 `atelier_core.core.logger` API，并接入 SDK 结构化日志，不启动旧总线。
+- 新内核接入：`domain.py` 直接使用 `atelier_sdk`；模型生命周期日志用本仓 `atelier_runtime.logger`（与旧 `atelier_core.core.logger` 同形），并接入 SDK 结构化日志，不启动旧总线。
 - 自身:相对 `from ..base import …` / `from ..llm.llm_general import …`
 - 不引其他域实现；其他域通过 `engines.<handler>` 消息调用，不跨域导入模型。
 
@@ -65,13 +65,17 @@
 
 控制宿主共用项目基础环境（10项直接依赖、41包闭包，排除旧发布域），模型使用六个执行环境：`hf4-media`、`speech`、`indextts`、
 `hf5-media`、`flux-nunchaku`、`paddle-ocr`。完整边界见 [执行环境契约](docs/EXECUTION_ENVIRONMENTS.md)，本机逐项加载与推理证据见 [环境验收记录](docs/ENVIRONMENT_VALIDATION.md)。
-项目根 `requirements-base.txt` 是共享基础环境唯一清单；本域 `environments/` 内六份 `requirements-<profile>.txt` 分别包含完整精确依赖，不另设汇总或锁文件。
+项目根基础环境清单只用于域宿主；六组引擎环境分别以独立 uv 项目管理，每组包含 `linux-x86_64/` 与 `windows-x86_64/`，目录中共同保存 `pyproject.toml`、`uv.lock`、`.python-version`。当前 Python 均明确固定为 3.11.15，Windows 使用对应 PyTorch CUDA 包源，Linux 专属 CUDA 运行库保留在 Linux 锁中。
 
-- `./.venvs/shared-base-20261023/bin/python -m domains.engines.environments.build_envs`：在新版本目录构建环境，保留旧环境。
-- `./.venvs/shared-base-20261023/bin/python -m domains.engines.environments.build_envs --check`：检查六个执行环境是否可用。
-- `./.venvs/shared-base-20261023/bin/python -m domains.engines.environments.validate_loads`：顺序验证引擎加载并记录显存与释放结果。
-- `environments/requirements-*.txt` 六份清单：当前验收过的完整依赖锁，构建器直接安装，不再额外生成仓内锁文件。
-- `.venvs/engine-environments.json`：运行时 profile 到已就绪解释器的原子映射。
+首次调用引擎或媒体工具时，宿主按操作系统和架构选择项目，自动用 uv 准备声明的 Python、按 `uv sync --locked` 安装完整依赖、执行依赖检查、准备浏览器等资源，成功后发布独立环境并继续同一次调用。用户无需逐个运行环境构建命令。已就绪且指纹匹配的环境直接复用；锁文件更新后创建新候选，保留原环境。
+
+- `python -m domains.engines.environments.build_envs --check`：只读检查当前平台六组环境，不触发下载。
+- `python -m domains.engines.environments.build_envs --env speech`：可选的提前准备；普通调用会自动执行同一流程。
+- `.venvs/engine-environments.json`：按环境和平台记录解释器、锁文件指纹及 Python 版本。
+- `.venvs/.python/`、`.venvs/.uv-cache/`、`.venvs/.engine-builds/`：运行时资源，不入库。
+- 修改依赖后在相应平台目录执行 `uv lock` 并提交真实生成的锁文件；运行时只锁定安装，不重新解析或改写源码目录中的锁。
+
+权重仍按各模型既有的本地优先加载规则处理。环境建成、模型加载、真实推理是分别验收的事项；引擎 active 只证明消息入口已注册。
 
 宿主只传递 JSON 与文件引用；引擎实现、图像/音频处理及大对象编解码全部在干净执行进程内。
 所有引擎必须声明 ENV；缺环境显式失败，不回落主环境。组合引擎跨环境也经同一私有执行协议。

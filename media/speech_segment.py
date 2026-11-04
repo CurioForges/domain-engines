@@ -21,7 +21,7 @@ from typing import Optional, Union
 
 import numpy as np
 
-from atelier_core.core import logger
+from atelier_runtime import logger
 from ..base import BaseModel, fetch_gdrive, load_local_first, models_dir
 
 _INPUT_SR = 16000
@@ -165,7 +165,7 @@ class SpeechSegmentEngine(BaseModel[list]):
       job_id、attempt、step 为可选审计字段。模型依赖与权重在实际调用时检查。
     """
 
-    HEAVY_INFERENCE = True     # 载 XLS-R + 分类头上 GPU:base 闸 + 纪律测试对拍,仅 task 管线可用
+    HEAVY_INFERENCE = True     # 载 XLS-R + 分类头上 GPU:base 闸 + 内核纪律检查对拍,仅管线执行上下文可用
     VRAM_GB = 3.0
     ENV = 'speech'
 

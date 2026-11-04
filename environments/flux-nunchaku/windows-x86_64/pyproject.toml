@@ -1,0 +1,75 @@
+[project]
+name = "atelier-engine-flux-nunchaku-windows-x86_64"
+version = "0.1.0"
+requires-python = "==3.11.15"
+dependencies = [
+  "accelerate==1.10.1",
+  "annotated-types==0.8.0",
+  "certifi==2026.10.19",
+  "charset-normalizer==3.5.2",
+  "click==8.5.0",
+  "cloudpickle==3.1.2",
+  "diffusers==0.35.1",
+  "einops==0.8.2",
+  "filelock==4.2.4",
+  "fsspec==2026.9.0",
+  "h11==0.16.0",
+  "hf-xet==1.7.0",
+  "huggingface-hub==0.36.2",
+  "idna==3.20",
+  "importlib-metadata==9.1.0",
+  "jinja2==3.1.6",
+  "markupsafe==3.0.4",
+  "mpmath==1.3.0",
+  "networkx==3.6.1",
+  "numpy==1.26.4",
+  "nunchaku @ https://github.com/nunchaku-tech/nunchaku/releases/download/v1.0.1/nunchaku-1.0.1+torch2.5-cp311-cp311-win_amd64.whl",
+  "packaging==26.3",
+  "peft==0.17.1",
+  "pillow==13.0.0",
+  "protobuf==7.36.2",
+  "psutil==7.2.2",
+  "pydantic==2.13.3",
+  "pydantic-core==2.46.3",
+  "python-dotenv==1.2.2",
+  "pyyaml==6.0.3",
+  "regex==2026.9.29",
+  "requests==2.34.2",
+  "safetensors==0.8.0",
+  "sentencepiece==0.2.2",
+  "sympy==1.13.1",
+  "tokenizers==0.21.4",
+  "torch==2.5.1",
+  "torchvision==0.20.1",
+  "tqdm==4.70.1",
+  "transformers==4.55.4",
+  "typing-extensions==4.16.0",
+  "typing-inspection==0.4.4",
+  "urllib3==2.8.0",
+  "uvicorn==0.46.0",
+  "websockets==11.0.3",
+  "zipp==4.1.2",
+]
+
+[tool.uv]
+required-version = ">=0.11.8"
+package = false
+environments = ["sys_platform == 'win32' and platform_machine == 'AMD64'"]
+required-environments = ["sys_platform == 'win32' and platform_machine == 'AMD64'"]
+
+[tool.uv.sources]
+"torch" = { index = "pytorch-cuda" }
+"torchvision" = { index = "pytorch-cuda" }
+
+[[tool.uv.index]]
+name = "pytorch-cuda"
+url = "https://download.pytorch.org/whl/cu124"
+explicit = true
+
+[tool.atelier.environment]
+platform = "windows-x86_64"
+backend = "cuda"
+
+[tool.atelier.ffmpeg]
+url = "https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-10-26-14-25/ffmpeg-N-128100-gceb466cbcd-win64-gpl.zip"
+sha256 = "ab827dffa97ba92f1c2f0420ec8187088953cb21110c9461cc42bac18a7cb297"

@@ -87,17 +87,62 @@ def _official_parser():
     return action_parser
 
 
+def _split_action_block(block: str) -> list[str]:
+    """Separate adjacent calls without splitting delimiters inside their strings."""
+    actions = []
+    pos = 0
+    while pos < len(block):
+        while pos < len(block) and block[pos].isspace():
+            pos += 1
+        if pos == len(block):
+            break
+        start = pos
+        match = re.match(r"[A-Za-z_]\w*\s*\(", block[pos:])
+        if not match:
+            return [block]
+        pos += match.end()
+        depth, quote, escaped = 1, None, False
+        while pos < len(block) and depth:
+            char = block[pos]
+            if quote:
+                if escaped:
+                    escaped = False
+                elif char == "\\":
+                    escaped = True
+                elif char == quote:
+                    quote = None
+            elif char in "'\"":
+                quote = char
+            elif char == "(":
+                depth += 1
+            elif char == ")":
+                depth -= 1
+            pos += 1
+        if depth:
+            return [block]
+        actions.append(block[start:pos])
+    return actions or [block]
+
+
 def parse_prediction(prediction: str, width: int, height: int) -> list[dict]:
     """调用锁定的官方 Python 解析器；校验后原样返回，不混入 Desktop TS 字段。"""
     action_parser = _official_parser()
 
     if width <= 0 or height <= 0:
         raise ValueError("截图尺寸必须为正数")
-    parsed = action_parser.parse_action_to_structure_output(
-        prediction, factor=1000, origin_resized_height=height,
-        origin_resized_width=width, model_type="qwen25vl",
-        min_pixels=MIN_PIXELS, max_pixels=MAX_PIXELS,
-    )
+    # The locked official parser selects the last "Action: " block. Preserve
+    # every block in model order, still delegating each block to that parser.
+    blocks = re.split(r"(?m)^[ \t]*Action:[ \t]*", prediction)
+    if len(blocks) < 2 or any(not block.strip() for block in blocks[1:]):
+        raise ValueError("UI-TARS 输出缺少非空 Action 块")
+    parsed = []
+    for block in blocks[1:]:
+        for action in _split_action_block(block):
+            parsed.extend(action_parser.parse_action_to_structure_output(
+                blocks[0] + "Action: " + action.strip(), factor=1000,
+                origin_resized_height=height, origin_resized_width=width,
+                model_type="qwen25vl", min_pixels=MIN_PIXELS, max_pixels=MAX_PIXELS,
+            ))
     if not 1 <= len(parsed) <= 64:
         raise ValueError(f"UI-TARS 动作序列长度必须为 1–64，实际 {len(parsed)}")
     for action in parsed:
@@ -127,13 +172,14 @@ class UITarsEngine(BaseModel):
     """engines.UITarsEngine：UI-TARS 原生模型 + 官方动作解析器。
 
     init: 无硬件参数；视觉编码与语言生成分阶段加载，语言阶段按可见 GPU 实时显存均衡分片。
-    kwargs: instruction 必填；screenshot/screenshot_base64 二选一；history、scale_factor、max_new_tokens 可选。
+    kwargs: instruction 必填；screenshot/screenshot_base64 二选一；history、scale_factor 可选；生成预算由语言引擎自动计算。
     返回 prediction、parsedPredictions、screenContext、model、revision；见本目录 README.md。
     """
     HEAVY_INFERENCE = True
-    MODEL_PARALLEL = True
+    MULTI_STAGE = True
     ENV = 'hf4-media'
     VRAM_GB = 0.0  # 编排器不载权重；显存由视觉/语言子引擎分别检查。
+    DEPRECATED = "发布域视觉已改用 UIVenusEngine（Fara 为备选）；UI-TARS 两段编排保留作参考实现，新代码不要再用"
 
     def _describe_infer(self, args: tuple, kwargs: dict) -> str:
         """图像只记长度及摘要，避免二进制base64被作为文本日志复制。"""
@@ -147,8 +193,8 @@ class UITarsEngine(BaseModel):
         if "screenshot_base64" in safe:
             safe["screenshot_base64"] = image_summary(safe["screenshot_base64"])
         positional = list(args)
-        if len(positional) > 5:
-            positional[5] = image_summary(positional[5])
+        if len(positional) > 4:
+            positional[4] = image_summary(positional[4])
         return super()._describe_infer(tuple(positional), safe)
 
     def __init__(self) -> None:
@@ -189,29 +235,36 @@ class UITarsEngine(BaseModel):
         self._model_cache_path = snapshot
 
     def _infer_impl(self, instruction: str, screenshot: str | None = None, history: list[dict] | None = None,
-                    scale_factor: float = 1.0, max_new_tokens: int = 512,
+                    scale_factor: float = 1.0,
                     screenshot_base64: str | None = None) -> dict:
         import torch
 
         if not isinstance(instruction, str) or not instruction.strip():
             raise ValueError("instruction 不能为空")
-        if not isinstance(max_new_tokens, int) or isinstance(max_new_tokens, bool) or not 1 <= max_new_tokens <= 2048:
-            raise ValueError("max_new_tokens 必须为 1–2048")
-        if history is not None and (not isinstance(history, list) or len(history) > 5):
-            raise ValueError("history 最多 5 项")
+        if history is not None and not isinstance(history, list):
+            raise ValueError("history 必须为列表")
         for item in history or []:
             if (not isinstance(item, dict) or not isinstance(item.get("prediction"), str)
                     or not item["prediction"].strip()):
                 raise ValueError("history 每项必须包含 screenshot 路径和非空 prediction 文本")
         prompt = official_prompt(instruction)
-        messages = [{"role": "user", "content": [{"type": "text", "text": prompt}]}]
+        messages = []
+        user_content = [{"type": "text", "text": prompt}]
         images = []
-        for item in [*(history or []), {"screenshot": screenshot, "screenshot_base64": screenshot_base64}]:
+        for item in [*(history or []), {"instruction": instruction, "screenshot": screenshot, "screenshot_base64": screenshot_base64}]:
+            if item.get("instruction"):
+                if "prediction" in item:
+                    user_content.append({"type": "text", "text": "\n此前一轮的目标（历史记录）：\n"})
+                user_content.append({"type": "text", "text": item["instruction"]})
             image = read_screenshot(item)
             images.append(image)
-            messages.append({"role": "user", "content": [{"type": "image", "image": image}]})
+            user_content.append({"type": "image", "image": image})
+            messages.append({"role": "user", "content": user_content})
             if "prediction" in item:
                 messages.append({"role": "assistant", "content": _history_prediction(item["prediction"])})
+                user_content = []
+                if item.get("execution_feedback"):
+                    user_content.append({"type": "text", "text": item["execution_feedback"]})
         width, height = images[-1].size
         if not math.isfinite(scale_factor) or scale_factor <= 0:
             raise ValueError("scale_factor 必须为正数")
@@ -223,7 +276,7 @@ class UITarsEngine(BaseModel):
             features = vision.infer(pixel_values=batch['pixel_values'], image_grid_thw=batch['image_grid_thw'])
         # Exiting the child context reaps its process and releases all visual weights before language loading.
         with UITarsLanguageEngine() as language:
-            result = language.infer(features=features, inputs=dict(batch), max_new_tokens=max_new_tokens)
+            result = language.infer(features=features, inputs=dict(batch))
         generated, eos_ids = result['generated'], set(result['eos_ids'])
         eos_ids.add(self.processor.tokenizer.eos_token_id)
         prediction = self.processor.batch_decode(

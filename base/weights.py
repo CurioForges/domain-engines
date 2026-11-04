@@ -10,7 +10,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Iterator, Optional, TypeVar
 
-from atelier_core.core import logger
+from atelier_runtime import logger
 
 from .device import reclaim_memory
 

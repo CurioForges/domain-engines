@@ -34,7 +34,7 @@ def probe(declaration, init, log, timeout):
     ids = init.get('device_ids')
     if ids is not None:
         available = sum(before.get(i, 0) for i in ids)
-    elif declaration.model_parallel:
+    elif declaration.model_parallel or declaration.multi_stage:
         available = sum(before.values())
     elif isinstance(init.get('device_id'), int) and init['device_id'] >= 0:
         available = before.get(init['device_id'], 0)
@@ -84,7 +84,8 @@ def main():
     os.environ['HF_HUB_OFFLINE'] = '1'
     os.environ['TRANSFORMERS_OFFLINE'] = '1'
     catalog = discover()
-    names = args.engine or [name for name in catalog if name not in REMOTE] + sorted(REMOTE)
+    names = args.engine or [name for name in catalog if name not in REMOTE
+                            and not catalog[name].deprecated] + sorted(REMOTE)
     output = ROOT / args.output
     output.parent.mkdir(parents=True, exist_ok=True)
     rows = []

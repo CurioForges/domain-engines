@@ -15,7 +15,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Optional, Union
 
-from atelier_core.core import logger
+from atelier_runtime import logger
 from ..base import BaseModel, load_local_first, models_dir
 
 
@@ -53,6 +53,7 @@ class LangIdEngine(BaseModel):
     """
 
     HEAVY_INFERENCE = True   # 载权重上 GPU:仅管线上下文可用(base 闸 + 纪律测试对拍)
+    VRAM_GB = 2.0            # AmberNet 权重 0.11G + 特征缓冲;< 单卡容量 → 批量可按卡各一份
     ENV = 'speech'
 
     _LID_MAX_SEC = 60   # LID 只需一小段代表性语音;长轨截断省显存/提速(不损准确)

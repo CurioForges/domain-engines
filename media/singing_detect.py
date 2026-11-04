@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import Optional, Union
 
 
-from atelier_core.core import logger
+from atelier_runtime import logger
 from ..base import BaseModel, fetch_hf, load_local_first, models_dir
 
 # 目标类的 AudioSet mid(machine id)。**BEATs 微调头的输出顺序按 checkpoint['label_dict']**(官方文档:
@@ -66,7 +66,7 @@ class SingingDetectEngine(BaseModel[dict]):
       job_id、attempt、step 为可选审计字段。模型依赖与权重在实际调用时检查。
     """
 
-    HEAVY_INFERENCE = True     # 载权重上 GPU:base 闸 + 纪律测试对拍,仅 task 管线可用
+    HEAVY_INFERENCE = True     # 载权重上 GPU:base 闸 + 内核纪律检查对拍,仅管线执行上下文可用
     ENV = 'speech'
     VRAM_GB = 1.5              # BEATs 单实例峰值
 

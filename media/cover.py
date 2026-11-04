@@ -21,7 +21,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from atelier_core.core import logger
+from atelier_runtime import logger
 from ..base import BaseModel
 from ..llm.llm_base import configured_model
 
@@ -81,6 +81,10 @@ class CoverEngine(BaseModel):
       job_id、attempt、step 为可选审计字段。模型依赖与权重在实际调用时检查。
     """
 
+    HEAVY_INFERENCE = True         # 内部按需起 OCR / 视觉模型 / TextErase / 文本编码 / FireRed 多个重引擎
+    MULTI_STAGE = True             # 多阶段编排:各阶段自己占卡;不可复制、不接受批量
+    VRAM_GB = 0.0                  # 自身不载权重
+    DEPRECATED = "封面链路已由 ImageGenEngine 承担；保留为多阶段编排参考实现，新管线不要再用"
     ENV = 'hf4-media'
 
     _RECLAIM_AFTER_INFER = False   # 子引擎各自 with 生命周期内已回收

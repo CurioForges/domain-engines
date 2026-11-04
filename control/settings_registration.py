@@ -74,7 +74,7 @@ async def register_settings(sdk):
         'ingest': await _legacy(sdk, 'engines_ingest_settings'),
     }
     sections = [
-        {'id': 'general', 'label': EngineSettings.SECTION_LABEL, 'description': 'LLM 服务端点与模型选择。', 'fields': _model_fields(EngineSettings)},
+        {'id': 'general', 'label': EngineSettings.SECTION_LABEL, 'description': '模型权重目录、Hugging Face 与 Ollama 访问令牌、LLM 服务端点与模型选择。', 'fields': _model_fields(EngineSettings)},
         {'id': 'ingest', 'label': '视频采集', 'description': 'yt-dlp Cookie、格式与运行时配置。', 'fields': _ingest_fields()},
     ]
     for attempt in range(60):

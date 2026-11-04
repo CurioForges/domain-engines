@@ -18,7 +18,7 @@ from __future__ import annotations
 
 from typing import Any, Optional
 
-from atelier_core.core import logger
+from atelier_runtime import logger
 
 from ...base import BaseModel, load_local_first
 from ._common import REPO, TE_MAX_MEMORY, model_dir

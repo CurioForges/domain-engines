@@ -20,7 +20,7 @@ import time
 from pathlib import Path
 from typing import Any, Optional
 
-from atelier_core.core import logger
+from atelier_runtime import logger
 
 from ...base import BaseModel
 from ._common import (COND_RESOLUTION_MAX, DECODE_TILING_MP, NEG, OUTPUT_RESOLUTION,
@@ -84,7 +84,7 @@ class ImageGenEngine(BaseModel):
     # 本编排器**自身**也要那套依赖:它算出图尺寸时用的是官方 calculate_dimensions
     # (刻意引用官方实现以免尺寸口径分叉,见 _common),而那在主环境里不存在。
     # 所以它和三个子引擎同属 qwen21 环境,不是"只编排不碰依赖"的纯壳。
-    MODEL_PARALLEL = True
+    MULTI_STAGE = True         # 编码→去噪→解码三阶段顺序占卡;不可复制、不接受批量
     ENV = 'hf5-media'
 
     def _load_impl(self, device_id: Optional[str] = None) -> None:
@@ -151,11 +151,23 @@ class ImageGenEngine(BaseModel):
             conds = resize_conditions(pil, cond_res)
         t0 = time.monotonic()
 
+        # 阶段边界:phase=`stage:start/finish:<call_id>`，与调用同 id，前端据此把三段折进调用卡。
+        from ...execution.call_context import current as _current_call
+        op_id = _current_call() or ''
+
+        def mark(index: int, name: str, status: str) -> None:
+            logger.info('阶段 %d/3 %s·%s', index, name, '开始' if status == 'start' else '完成',
+                        layer='ENGINES', component='ImageGenEngine',
+                        phase=f'stage:{status}:{op_id}' if op_id else '')
+
         # ① 编码(整批共用一份 embeds:同一提示词 + 同一组参考图,与画幅无关)
+        mark(1, '文本编码', 'start')
         with QwenImage21TextEncodeEngine() as te:
             emb = te.infer(prompt=prompt, images=conds or None, negative=negative)
+        mark(1, '文本编码', 'finish')
 
         # ② 去噪:逐画幅(尺寸不同,不能合批);transformer 只加载一次
+        mark(2, '去噪', 'start')
         lat: dict[str, Any] = {}
         with QwenImage21DenoiseEngine(turbo=turbo) as dn:
             for i, k in enumerate(keys):
@@ -166,10 +178,12 @@ class ImageGenEngine(BaseModel):
                 # 就让四张一起坏;各自偏移则彼此独立,整批全废的概率大幅下降。
                 lat[k] = dn.infer(images=conds or None, size=sizes[k], steps=steps, cfg=cfg,
                                   seed=int(seed) + i, output_resolution=cond_res, **emb)
+        mark(2, '去噪', 'finish')
 
         # ③ 解码:逐画幅;VAE 只加载一次。**tiling 由出图尺寸显式决定**——独占整卡也不够:
         # 解码的单次大块激活在 3.69MP 时要 3.96GiB 连续显存,实测爆卡。决定放在编排层而不是
         # 埋进解码引擎,是为了让"这张图开了分块、可能有接缝"这件事在调用链上看得见。
+        mark(3, '解码', 'start')
         out_dir = Path(output_dir) if output_dir else None
         res_img: dict[str, Any] = {}
         res_out: dict[str, str] = {}
@@ -187,6 +201,7 @@ class ImageGenEngine(BaseModel):
                 res_img[k] = r["image"]
                 if op:
                     res_out[k] = str(op)
+        mark(3, '解码', 'finish')
 
         logger.info("ImageGenEngine: %s %d 画幅 %s turbo=%s 总耗时=%.1fs",
                     "编辑" if conds else "文生图", len(keys), keys, turbo, time.monotonic() - t0,

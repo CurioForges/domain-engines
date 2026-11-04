@@ -1,6 +1,6 @@
 """UI-TARS language generation, independent from the released visual worker."""
 from domains.engines.base import BaseModel
-from atelier_core.core import logger
+from atelier_runtime import logger
 
 
 def language_model_class(dtype):
@@ -22,12 +22,17 @@ def language_model_class(dtype):
                 raise RuntimeError('语言阶段缺少已完成的视觉特征')
             return self.features.to(pixel_values.device)
 
+    class GenerationHead(torch.nn.Linear):
+        def forward(self, hidden_states):
+            return super().forward(hidden_states[:, -1:, :])
+
     class LanguageStage(Qwen2_5_VLForConditionalGeneration):
         _keys_to_ignore_on_load_unexpected = [r'visual\..*', r'model\.visual\..*']
 
         def __init__(self, config):
             super().__init__(config)
             self.model.visual = EncodedVision()
+            self.lm_head = GenerationHead(self.lm_head.in_features, self.lm_head.out_features, bias=False)
 
     return LanguageStage
 

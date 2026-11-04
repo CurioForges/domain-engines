@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import os
+import math
 import re
 import tempfile
 from pathlib import Path
@@ -389,16 +390,22 @@ class FfmpegTools:
     ) -> dict:
         """将视频轨与音频轨合流（视频 stream copy，音频编码为 AAC 192k）。
 
-        音频末尾用 apad 补静音至视频时长，避免 -shortest 截掉片尾。
+        音频补静音并以探测的视频时长结束，保留完整片尾。
         progress_key/progress_total:非空则发临时进度(SSE)。
         """
+        # Infinite apad + -shortest can stall when stream-copy reaches video EOF.
+        # Use the media duration (not progress_total) to bound both filter and mux.
+        duration = FfmpegTool.get_duration(video_path, strict=True)
+        if not math.isfinite(duration) or duration <= 0:
+            raise ValueError(f"Invalid video duration for mux: {duration!r}")
+        end = format(duration, ".9f")
         return FfmpegTool.run([
             "-i", str(video_path),
             "-i", str(audio_path),
             "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
             "-map", "0:v:0", "-map", "1:a:0",
-            "-af", "apad",
-            "-shortest",
+            "-af", f"apad=whole_dur={end}",
+            "-t", end,
             "-movflags", "+faststart",
             str(output_path),
         ], progress_key=progress_key, progress_total=progress_total)

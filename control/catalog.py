@@ -18,6 +18,8 @@ class EngineDeclaration:
     cpu_only: bool = False
     vram_gb: float = 0.0
     model_parallel: bool = False
+    multi_stage: bool = False
+    deprecated: str = ""
 
     def load(self):
         from domains.engines.base import BaseModel
@@ -81,7 +83,7 @@ def discover(root=None):
             for item in node.body:
                 targets = item.targets if isinstance(item, ast.Assign) else [item.target] if isinstance(item, ast.AnnAssign) else []
                 for target in targets:
-                    if isinstance(target, ast.Name) and target.id in ('ENV', 'CPU_ONLY', 'VRAM_GB', 'MODEL_PARALLEL'):
+                    if isinstance(target, ast.Name) and target.id in ('ENV', 'CPU_ONLY', 'VRAM_GB', 'MODEL_PARALLEL', 'MULTI_STAGE', 'DEPRECATED'):
                         values[target.id] = ast.literal_eval(item.value)
             env = values.get('ENV', '')
             from domains.engines.environments.profiles import EXECUTION_PROFILES
@@ -92,6 +94,7 @@ def discover(root=None):
                 raise ValueError(f'处理器命名冲突: {handler}')
             selected[handler] = EngineDeclaration(module, node.name, handler,
                                                    ast.get_docstring(node) or '', env, bool(values.get('CPU_ONLY', False)),
-                                                   float(values.get('VRAM_GB', 0)), bool(values.get('MODEL_PARALLEL', False)))
+                                                   float(values.get('VRAM_GB', 0)), bool(values.get('MODEL_PARALLEL', False)),
+                                                   bool(values.get('MULTI_STAGE', False)), str(values.get('DEPRECATED', '')))
         if not added:
             return selected

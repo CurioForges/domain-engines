@@ -1,0 +1,100 @@
+[project]
+name = "atelier-engine-paddle-ocr-windows-x86_64"
+version = "0.1.0"
+requires-python = "==3.11.15"
+dependencies = [
+  "aiohappyeyeballs==2.7.1",
+  "aiohttp==3.14.5",
+  "aiosignal==1.4.0",
+  "aistudio-sdk==0.3.9",
+  "annotated-types==0.8.0",
+  "anyio==4.15.1",
+  "attrs==26.1.0",
+  "bce-python-sdk==0.9.79",
+  "certifi==2026.10.19",
+  "cffi==2.1.1",
+  "chardet==7.7.0",
+  "charset-normalizer==3.5.2",
+  "click==8.5.0",
+  "cloudpickle==3.1.2",
+  "colorlog==6.12.0",
+  "crc32c==2.9.post0",
+  "cryptography==50.0.2",
+  "filelock==4.2.4",
+  "frozenlist==1.8.0",
+  "fsspec==2026.9.0",
+  "future==1.0.0",
+  "h11==0.16.0",
+  "hf-xet==1.7.0",
+  "httpcore==1.0.9",
+  "httpcore2==2.16.0",
+  "httpx==0.28.1",
+  "httpx2==2.16.0",
+  "huggingface-hub==2.3.0",
+  "idna==3.20",
+  "imagesize==2.0.1",
+  "modelscope==1.40.2",
+  "modelscope-hub==0.4.6",
+  "multidict==7.1.0",
+  "networkx==3.6.1",
+  "numpy==2.3.5",
+  "opencv-contrib-python==4.10.0.84",
+  "opt-einsum==3.3.0",
+  "packaging==26.3",
+  "paddleocr==3.7.0",
+  "paddlepaddle-gpu @ https://paddle-whl.cdn.bcebos.com/stable/cu126/paddlepaddle-gpu/paddlepaddle_gpu-3.2.2-cp311-cp311-win_amd64.whl",
+  "paddlex==3.7.0",
+  "pandas==3.1.0",
+  "pillow==13.0.0",
+  "prettytable==3.18.0",
+  "propcache==0.5.4",
+  "protobuf==7.36.2",
+  "psutil==7.2.2",
+  "py-cpuinfo==9.0.0",
+  "pyclipper==1.4.0",
+  "pycparser==3.12",
+  "pycryptodome==4.1.0",
+  "pydantic==2.13.3",
+  "pydantic-core==2.46.3",
+  "pypdfium2==5.14.0",
+  "python-bidi==0.6.12",
+  "python-dateutil==3.0.0",
+  "python-dotenv==1.2.2",
+  "pyyaml==6.0.2",
+  "requests==2.34.2",
+  "ruamel-yaml==0.19.1",
+  "safetensors==0.8.0",
+  "setuptools==84.2.1",
+  "shapely==2.2.0",
+  "six==1.17.0",
+  "tqdm==4.70.1",
+  "truststore==0.10.5",
+  "typing-extensions==4.16.0",
+  "typing-inspection==0.4.4",
+  "tzdata==2026.5",
+  "ujson==6.0.0",
+  "urllib3==2.8.0",
+  "uvicorn==0.46.0",
+  "wcwidth==0.9.3",
+  "websockets==11.0.3",
+  "yarl==1.25.1",
+]
+
+[tool.uv]
+required-version = ">=0.11.8"
+package = false
+environments = ["sys_platform == 'win32' and platform_machine == 'AMD64'"]
+required-environments = ["sys_platform == 'win32' and platform_machine == 'AMD64'"]
+
+[[tool.uv.index]]
+name = "pytorch-cuda"
+url = "https://download.pytorch.org/whl/cu124"
+explicit = true
+
+[tool.atelier.environment]
+platform = "windows-x86_64"
+backend = "cuda"
+
+[tool.atelier.ffmpeg]
+url = "https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-10-26-14-25/ffmpeg-N-128100-gceb466cbcd-win64-gpl.zip"
+sha256 = "ab827dffa97ba92f1c2f0420ec8187088953cb21110c9461cc42bac18a7cb297"

@@ -1,90 +1,208 @@
-"""Build the six engine execution profiles from their complete dependency locks.
-
-Build into versioned directories. Existing environments are never cleared or removed.
-Only a successful dependency check publishes a profile in the engine registry.
-"""
+"""Build complete engine profiles into versioned, atomically published environments."""
 from __future__ import annotations
 import argparse
-import fcntl
-import hashlib
+from collections import deque
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
+import shutil
+import signal
 import subprocess
+import threading
 import time
 
-from domains.engines.control.catalog import discover
-from domains.engines.environments.profiles import EXECUTION_PROFILES, ROOT, python_for
+from domains.engines.environments.profiles import (
+    EXECUTION_PROFILES, ROOT, environment_python, python_for, project_for,
+)
 
 HERE = Path(__file__).resolve().parent
 VENVS = ROOT / '.venvs'
 REGISTRY = VENVS / 'engine-environments.json'
+PYTHON_INSTALLS = VENVS / '.python'
 
 
 def discover_envs():
+    # Discovery reads declarations, never imports a model or inference library.
+    from domains.engines.control.catalog import discover
     found = {profile: [] for profile in EXECUTION_PROFILES}
     for declaration in discover().values():
         found[declaration.env].append(declaration.name)
     return found
 
 
-def req_file(env):
-    if env not in EXECUTION_PROFILES:
-        raise ValueError(f'未知环境: {env}')
-    return HERE / f'requirements-{env}.txt'
+def _check_cancelled(cancelled):
+    if cancelled():
+        raise RuntimeError('引擎环境构建已取消；未发布未完成环境')
 
 
-def _run(command, emit, *, env=None):
-    process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env)
-    for line in process.stdout:
-        emit(line.rstrip())
-    if process.wait():
-        raise RuntimeError(f'环境构建失败，退出码 {process.returncode}；旧环境未变更')
+@contextmanager
+def _build_lock(cancelled):
+    """Serialize CLI and automatic publication across processes on both platforms."""
+    with (VENVS / '.engine-build.lock').open('a+b') as lock:
+        if os.name == 'nt':
+            import msvcrt
+            if lock.seek(0, 2) == 0:
+                lock.write(b'\0')
+                lock.flush()
+            def acquire():
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            def release():
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+            def acquire():
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            def release():
+                fcntl.flock(lock, fcntl.LOCK_UN)
+        while True:
+            _check_cancelled(cancelled)
+            try:
+                acquire()
+                break
+            except (BlockingIOError, PermissionError):
+                threading.Event().wait(0.2)
+        try:
+            yield
+        finally:
+            release()
 
 
-def build(env, force=False, emit=print):
-    req = req_file(env)
-    fingerprint = hashlib.sha256(req.read_bytes()).hexdigest()[:16]
-    VENVS.mkdir(exist_ok=True)
-    # Serialize builds, including registry publication, across CLI and on-demand callers.
-    with (VENVS / '.engine-build.lock').open('a') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        registry = json.loads(REGISTRY.read_text()) if REGISTRY.exists() else {}
-        old = registry.get(env, {})
-        if old.get('fingerprint') == fingerprint and Path(old['python']).exists() and not force:
-            emit(f'{env}: 已是当前锁对应环境')
-            return False
-        suffix = fingerprint + (f'-{time.time_ns()}' if force else '')
-        target = VENVS / '.engine-builds' / f'{env}-{suffix}'
+def _stop(process):
+    if os.name == 'nt':
+        subprocess.run([str(Path(os.environ['SystemRoot']) / 'System32/taskkill.exe'),
+                        '/PID', str(process.pid), '/T', '/F'],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+    else:
+        try:
+            os.killpg(process.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+    try:
+        process.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        if os.name == 'nt':
+            process.kill()
+        else:
+            os.killpg(process.pid, signal.SIGKILL)
+        process.wait(timeout=5)
+
+
+def _run(command, emit, *, env=None, cancelled=lambda: False, capture=False):
+    _check_cancelled(cancelled)
+    tail = deque(maxlen=20)
+    output = []
+    reader_errors = []
+    process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        text=True, encoding='utf-8', errors='replace', env=env,
+        start_new_session=os.name != 'nt')
+    def read():
+        try:
+            for line in process.stdout:
+                line = line.rstrip()
+                tail.append(line)
+                if capture:
+                    output.append(line)
+                else:
+                    emit(line)
+        except Exception as error:
+            reader_errors.append(error)
+        finally:
+            process.stdout.close()
+    reader = threading.Thread(target=read, daemon=True)
+    reader.start()
+    try:
+        while process.poll() is None:
+            _check_cancelled(cancelled)
+            if reader_errors:
+                raise reader_errors[0]
+            try:
+                process.wait(timeout=0.2)
+            except subprocess.TimeoutExpired:
+                pass
+        reader.join(timeout=5)
+        if reader.is_alive():
+            raise RuntimeError('环境构建输出未关闭')
+        if reader_errors:
+            raise reader_errors[0]
+        _check_cancelled(cancelled)
+        if process.returncode:
+            raise RuntimeError(f'环境构建失败，退出码 {process.returncode}；旧环境未变更\n'
+                               + '\n'.join(tail)[-8192:])
+        return '\n'.join(output) + ('\n' if output else '')
+    except BaseException:
+        _stop(process)
+        raise
+    finally:
+        reader.join(timeout=5)
+
+
+def build(env, force=False, emit=print, cancelled=lambda: False):
+    project = project_for(env)
+    VENVS.mkdir(parents=True, exist_ok=True)
+    with _build_lock(cancelled):
+        registry = json.loads(REGISTRY.read_text(encoding='utf-8')) if REGISTRY.exists() else {}
+        if not force:
+            try:
+                python_for(env)
+            except RuntimeError:
+                pass
+            else:
+                emit(f'{project.registry_key}: 当前锁定环境已就绪')
+                return False
+        target = VENVS / '.engine-builds' / (
+            f'{env}-{project.platform}-{project.fingerprint}-{time.time_ns()}')
         target.parent.mkdir(exist_ok=True)
-        if not (target / 'bin/python').exists():
-            _run(['uv', 'venv', '--no-config', '--python', '3.11', str(target)], emit)
+        uv_executable = shutil.which('uv')
+        if uv_executable is None:
+            raise RuntimeError('自动构建引擎环境需要 uv；请先完成项目基础环境安装')
+        uv = [uv_executable, '--cache-dir', str(VENVS / '.uv-cache')]
+        python = environment_python(target)
+        temporary_dir = VENVS / '.build-tmp'
+        temporary_dir.mkdir(exist_ok=True)
+        def run(command, **kwargs):
+            environment = {**os.environ, **kwargs.pop('env', {}),
+                'TMP': str(temporary_dir), 'TEMP': str(temporary_dir), 'TMPDIR': str(temporary_dir),
+                'UV_PYTHON_INSTALL_DIR': str(PYTHON_INSTALLS),
+                'UV_PROJECT_ENVIRONMENT': str(target), 'UV_PYTHON_DOWNLOADS': 'automatic',
+                'PYTHONUTF8': '1'}
+            return _run(command, emit, cancelled=cancelled, env=environment, **kwargs)
+        emit(f'{project.registry_key}: 自动准备 CPython {project.python_version}')
+        run([*uv, 'venv', '--managed-python', '--python', project.python_version, str(target)])
         marker = target / '.atelier-building'
         marker.write_text('Building; not available for execution.\n')
-        command = ['uv', 'pip', 'sync', '--no-config', '--index',
-                   'http://debian.lan:3257/api/packages/Carnation/pypi/simple/',
-                   '--index', 'https://pypi.org/simple', '--index-strategy', 'unsafe-best-match',
-                   '--python', str(target / 'bin/python'), str(req)]
-        _run(command, emit)
-        _run(['uv', 'pip', 'check', '--python', str(target / 'bin/python')], emit)
-        # Freeze the full resolved graph alongside the interpreter used for it.
-        freeze = subprocess.check_output(['uv', 'pip', 'freeze', '--python', str(target / 'bin/python')], text=True)
-        (target / 'resolved.txt').write_text(freeze)
-        if env == 'hf4-media':
-            _run([str(target / 'bin/python'), '-m', 'playwright', 'install', 'chromium'], emit,
-                 env={**os.environ, 'PLAYWRIGHT_BROWSERS_PATH': str(ROOT / 'data/engine-browser-assets')})
+        emit(f'{project.registry_key}: 按 uv.lock 安装完整依赖')
+        run([*uv, 'sync', '--project', str(project.directory), '--locked', '--no-dev',
+             '--no-install-project', '--managed-python', '--python', project.python_version])
+        run([*uv, 'pip', 'check', '--python', str(python)])
+        freeze = run([*uv, 'pip', 'freeze', '--python', str(python)], capture=True)
+        (target / 'resolved.txt').write_text(freeze, encoding='utf-8')
+        identity = json.loads(run([str(python), '-c',
+            'import json,sys,platform; print(json.dumps({"version":platform.python_version(),'
+            '"executable":sys.executable,"prefix":sys.prefix}))'], capture=True))
+        if identity['version'] != project.python_version or Path(identity['prefix']).resolve() != target.resolve():
+            raise RuntimeError('独立环境 Python 身份与项目声明不一致；拒绝发布')
+        tool_paths = []
+        if project.ffmpeg:
+            from .assets import prepare_ffmpeg
+            tool_paths = prepare_ffmpeg(project.ffmpeg, VENVS / '.assets',
+                                        cancelled=cancelled, emit=emit)
+        if project.browser:
+            run([str(python), '-m', 'playwright', 'install', project.browser],
+                env={'PLAYWRIGHT_BROWSERS_PATH': str(ROOT / 'data/engine-browser-assets')})
+        _check_cancelled(cancelled)
+        if project_for(env).fingerprint != project.fingerprint:
+            raise RuntimeError('构建期间项目锁文件发生变更；候选环境未发布，请重新调用')
         marker.unlink()
-        registry[env] = {'python': str(target / 'bin/python'), 'fingerprint': fingerprint,
-                         'manifest': str(req), 'built_at': time.time()}
+        registry[project.registry_key] = {'python': str(python), 'fingerprint': project.fingerprint,
+            'platform': project.platform, 'python_version': project.python_version,
+            'project': str(project.directory), 'tool_paths': tool_paths, 'built_at': time.time()}
         temporary = REGISTRY.with_suffix('.new')
-        temporary.write_text(json.dumps(registry, indent=2))
+        temporary.write_text(json.dumps(registry, indent=2), encoding='utf-8')
         os.replace(temporary, REGISTRY)
-        alias = VENVS / env
-        if not alias.exists() or alias.is_symlink():
-            next_alias = VENVS / (env + '.next')
-            next_alias.symlink_to(target, target_is_directory=True)
-            os.replace(next_alias, alias)
-        emit(f'{env}: 环境就绪 {target}')
+        emit(f'{project.registry_key}: 独立环境已就绪 {target}')
         return True
 
 
@@ -104,7 +222,7 @@ def main():
                 print(error)
                 failed = True
         return int(failed)
-    discover_envs()  # Validate all declarations before any package installation.
+    discover_envs()
     for profile in profiles:
         build(profile, args.force)
     return 0

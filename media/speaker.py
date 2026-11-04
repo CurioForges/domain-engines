@@ -10,7 +10,7 @@ from typing import Optional, Union
 
 import torch
 
-from atelier_core.core import logger
+from atelier_runtime import logger
 from ..base import BaseModel, load_local_first, models_dir
 
 

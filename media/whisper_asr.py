@@ -12,7 +12,7 @@ import re
 from pathlib import Path
 from typing import Optional, Union
 
-from atelier_core.core import logger
+from atelier_runtime import logger
 from ..base import BaseModel, load_local_first, models_dir
 
 # Whisper 幻觉黑名单:large-v3 训练数据吃了大量带版权/水印/频道署名/引流的字幕,在**音乐/器乐/无语音**
@@ -76,6 +76,7 @@ class WhisperEngine(BaseModel):
 
     ENV = 'hf4-media'
     HEAVY_INFERENCE = True   # 载权重上 GPU:仅管线上下文可用(base 闸 + 纪律测试对拍)
+    VRAM_GB = 4.0            # large-v3 fp16 权重 ~3.1G + 激活;< 单卡容量 → 批量可按卡各一份
 
     # 注:word_timestamps 用 forward hook 捕获 QK 做对齐(whisper/timing.py),**同进程多线程
     # 并发会串台**('NoneType' object is not subscriptable)。故不可线程并发——map_concurrent

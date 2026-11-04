@@ -10,7 +10,7 @@ from typing import ClassVar
 
 from pydantic import Field
 
-from atelier_core.core.contracts import Record, Setting
+from atelier_runtime.contracts import Record, Setting
 from domains.engines.config.llm_config import ollama_host
 
 DOMAIN = "engines"
@@ -19,15 +19,21 @@ DOMAIN = "engines"
 class EngineSettings(Record):
     """全局引擎运行时设置(部署事实;所有用到该资源的引擎共用)。
 
-    **多为非密钥**(端点/模型名),但 ``term_cloud_api_key`` 是**密钥例外**:为满足"前端直接
-    配置云端凭据"随 model/base_url 同处入库——store.db 因此须当密钥文件对待(与
-    ``platform_adapters.Cookies`` 同例,同一方代码/同信任边界故可接受)。前端设置页只回显、
-    不外泄该字段值。"""
+    Hugging Face Token、Ollama Token 与术语云端 API Key 为密钥字段，由 Web 统一保存，
+    仅供本域通过内核读取；HTTP 设置接口只返回是否已配置，不回显明文。"""
 
     SECTION_LABEL: ClassVar[str] = "引擎(全局)"
 
+    huggingface_token: str = Setting("", label="HUGGINGFACE_TOKEN", secret=True,
+        help="Hugging Face 访问令牌；受限模型还需在模型页面接受许可。留空沿用启动环境，保存后下一次调用生效。")
+    models_dir: str = Setting("", label="模型权重目录",
+        help="模型及下载缓存的根目录；相对路径以项目根目录为准。留空沿用 GCP_MODELS_DIR，缺省 checkpoints。保存后下一次调用生效，不移动已有权重。")
+
     # ollama 推理服务端点(全部 LLM 引擎共用);默认取库内唯一兜底源(env→localhost)
-    ollama_host: str = Setting(label="Ollama 地址", default_factory=ollama_host)
+    ollama_host: str = Setting(label="LLM 服务地址", default_factory=ollama_host,
+        help="本机回环地址且未带 /v1 时探测 Ollama 原生接口，仅此模式卸载模型。局域网、远程及 /v1 地址使用 OpenAI 兼容接口；未带 /v1 时自动补齐。")
+    ollama_token: str = Setting("", label="LLM Token（Ollama / OpenAI）", secret=True,
+        help="两种接口共用的访问令牌，以 Authorization: Bearer 发送。留空沿用启动环境 OLLAMA_API_KEY；本地无鉴权服务可留空。保存后下一次调用生效。")
     # ollama 模型名(部署事实:机器上装了哪个档位;算法选型类模型名不在此,留代码)
     llm_general_model: str = Setting("qwen3.6:27b", label="主力大模型(视频翻译·日报编排)",
                                      help="TranslationEngine + 日报 curator/director 自读")

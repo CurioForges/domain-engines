@@ -9,7 +9,7 @@ import threading
 import time
 from typing import TYPE_CHECKING, Any, Callable, Optional, Self, Sequence
 
-from atelier_core.core import logger
+from atelier_runtime import logger
 
 from .device import _gpu_free_mb
 from .envs import _SPAWN_EXEC_LOCK, _rebind_site_packages, env_paths
@@ -23,6 +23,25 @@ if TYPE_CHECKING:
 class _ConcurrentMixin:
     """BaseModel 的批量并发方法(拆自 base.py,方法体逐字未改)。"""
 
+    @classmethod
+    def batch_width(cls, ngpu: int, count: int, cap_gb: Optional[float] = None) -> int:
+        """引擎域的自动批量宽度:**每卡至多一个实例**,调用方不参与。
+
+        · CPU_ONLY → 1(按卡复制无意义,内存预算未校验前不并发);
+        · MODEL_PARALLEL,或单实例显存需求 > 单卡容量 → 1(由引擎内部接管分片);
+        · MULTI_STAGE → 1(多阶段编排:每阶段自己占卡,整体不可复制);
+        · 其余 → min(可用卡数, 项数),每张卡一个独立实例。
+
+        规则:显存声明只用于"准入"和"是否需要分片",**不用于在同一张卡上塞多个实例**;
+        需要单卡多实例的引擎由它自己在进程内解决。
+        """
+        if cls.CPU_ONLY or cls.MULTI_STAGE:
+            return 1
+        width = max(1, ngpu)
+        if ngpu and (cls.MODEL_PARALLEL or (cls.VRAM_GB > 0 and cap_gb is not None and cls.VRAM_GB > cap_gb)):
+            width = 1
+        return max(1, min(width, count))
+
     # ── 批量并发(纯进程级:每卡一独立子进程,IPC 全焊进基类,调用方无感)────────────────
     @classmethod
     def map_concurrent(
@@ -31,6 +50,7 @@ class _ConcurrentMixin:
         work: Optional[Callable[[Self, Any], Any]] = None,
         *,
         max_cards: Optional[int] = None,
+        auto_width: bool = False,
         cancelled: Callable[[], bool] = lambda: False,
         on_progress: Optional[Callable[[int, int], None]] = None,
         **init_kwargs: Any,
@@ -72,11 +92,11 @@ class _ConcurrentMixin:
             from domains.engines.execution.worker_client import WorkerSession
             from domains.engines.execution.message_data import EngineData
             from domains.engines.environments.profiles import ROOT
-            from domains.engines.execution.worker_context import SETTINGS
+            from domains.engines.execution.worker_context import SETTINGS, relay_event
             codec = EngineData(ROOT / 'data/engine-artifacts', ROOT / 'data/pipelines-artifacts')
             def event(message):
-                if message['event'] == 'log':
-                    logger.reinject(message['record'])
+                if message['event'] in ('log', 'stage'):
+                    relay_event(message)
                 elif message['event'] == 'progress' and on_progress is not None:
                     on_progress(message['done'], message['total'])
             with WorkerSession(cls.ENV, cpu_only=cls.CPU_ONLY, cancelled=cancelled, on_event=event) as session:
@@ -102,15 +122,25 @@ class _ConcurrentMixin:
             ngpu = 0
         k = ngpu if max_cards is None else min(max_cards, ngpu)
         k = max(1, k)
+
+        # auto_width:由引擎自己按声明的显存需求与硬件决定并发宽度(引擎域统一批量入口使用)。
+        # 单实例显存 > 单卡容量,或声明了跨卡模型并行 → 宽度回落到 1,由引擎内部接管分片;
+        # 否则按可用卡数铺满(不超过项数)。与显式调用时的失败语义互不影响。
+        if auto_width:
+            k = cls.batch_width(ngpu, len(items), _card_capacity_gb(ngpu))
         device_ids: list[Optional[int]] = list(range(k)) if ngpu else [None]
 
-        if cls.MODEL_PARALLEL and len(device_ids) > 1:
+        if not auto_width and cls.MULTI_STAGE and len(device_ids) > 1:
+            raise RuntimeError(f'{cls.__name__} 是多阶段编排引擎，阶段自己占卡，不能按卡复制多个实例；'
+                               '请单次调用或由管线串行多次调用')
+        if not auto_width and cls.MODEL_PARALLEL and len(device_ids) > 1:
             raise RuntimeError(f'{cls.__name__} 需要跨卡模型并行，不能按卡复制多个实例；请用顺序 batch')
 
         # 显存闸:单实例峰值显存 > 单卡容量 = 模型并行的单实例引擎(自管多卡,如 TextErase/
         # FireRedEdit)——各实例已吃掉多张卡,无法在同一批卡上 per-card 复制多实例。显式拒绝
         # 并发(铁律#4:前置条件缺失就抛清晰错,不静默兜底),令调用方走单次 infer()。
-        if ngpu and cls.VRAM_GB > 0:
+        # auto_width 路径已在上面把宽度压到 1,这里是单实例,由引擎自己接管分片。
+        if not auto_width and ngpu and cls.VRAM_GB > 0:
             import torch   # ngpu>0 已保证可导入;显式再导让静态检查确定其绑定
             cap_gb = min(
                 torch.cuda.get_device_properties(d).total_memory for d in device_ids
@@ -153,12 +183,18 @@ class _ConcurrentMixin:
                 if child_py:
                     mpctx.set_executable(child_py)
                 try:
+                    # 单卡单实例:多 worker 时把各自进程钉在唯一一张卡上(本地设备号=0);
+                    # 单 worker 不钉卡,允许引擎自己跨卡分片。
+                    pin = dev if len(device_ids) > 1 else None
                     p = mpctx.Process(
                         target=_mp_worker,
-                        args=(cls, device_ids[wid], init_kwargs, work_blob, child_conn,
-                              log_q, load_lock, child_sp),
+                        args=(cls, 0 if pin is not None else device_ids[wid], init_kwargs, work_blob,
+                              child_conn, log_q, load_lock, child_sp, pin),
                         daemon=False)
                     p.start()
+                    logger.info('批量子进程已启动 worker#%d → cuda:%s%s', wid, dev,
+                                '（单卡单实例:进程内只可见该卡）' if pin is not None else '',
+                                layer='ENGINES', component=cls.__name__)
                 finally:
                     if child_py:
                         mpctx.set_executable(prev_exe)
@@ -272,13 +308,16 @@ class _ConcurrentMixin:
             else:
                 first_error = first_error or payload
                 stopping = True
-            # 内置聚合 live 进度(SSE 实时,不落 hub_logs):所有 map_concurrent 批量自动带进度条,
-            # 调用方无需各接一遍。key 按类名稳定 → 前端原地更新同一行。on_progress 回调另留给
-            # 需驱动任务级进度的调用方(如 S05→ctx.update)。
-            logger.progress(f"批量并发 {collected}/{n}", layer="ENGINES",
-                            component=cls.__name__, key=f"mapconc:{cls.__name__}",
-                            frac=collected / n)
-            if on_progress is not None:
+            # 内置聚合 live 进度(SSE 实时,不落 hub_logs):**仅在调用方没有接 on_progress 时兜底**,
+            # 否则同一批会被报两遍(域层的 batch:<call_id> 才是权威计数)。
+            # key 按类名稳定 → 前端原地更新同一行。
+            if on_progress is None:
+                from ..execution.call_context import current as _current_call
+                _key = f"call:{_current_call()}" if _current_call() else f"mapconc:{cls.__name__}"
+                logger.progress(f"批量并发 {collected}/{n}", layer="ENGINES",
+                                component=cls.__name__, key=_key,
+                                frac=collected / n)
+            else:
                 with contextlib.suppress(Exception):
                     on_progress(collected, n)
 
@@ -373,8 +412,10 @@ class _ConcurrentMixin:
                     if st is not None:
                         _dispatch(st)
         finally:
-            logger.progress("", layer="ENGINES", component=cls.__name__,
-                            key=f"mapconc:{cls.__name__}", done=True)   # 收口清除该 live 行
+            if on_progress is None:   # 只清自己开过的那行(调用级进度由域收口)
+                from ..execution.call_context import current as _current_call
+                _key = f"call:{_current_call()}" if _current_call() else f"mapconc:{cls.__name__}"
+                logger.progress("", layer="ENGINES", component=cls.__name__, key=_key, done=True)
             live_st = [st for st in slots if st is not None]
             for st in live_st:                         # 收工哨兵
                 with contextlib.suppress(Exception):
@@ -413,9 +454,17 @@ def _mp_default_work(engine: "BaseModel", item: Any) -> Any:
     return engine.infer(item)
 
 
+def _card_capacity_gb(ngpu: int) -> Optional[float]:
+    """最小一张卡的总显存(GB);无 GPU 返回 None。"""
+    if not ngpu:
+        return None
+    import torch
+    return min(torch.cuda.get_device_properties(d).total_memory for d in range(ngpu)) / (1024 ** 3)
+
+
 def _mp_worker(cls: type, device_id: Optional[int], init_kwargs: dict,
                work_blob: bytes, conn: Any, log_q: Any, load_lock: Any,
-               site_dir: str = "") -> None:
+               site_dir: str = "", pin_device: Optional[int] = None) -> None:
     """spawn 子进程入口:独占一张卡,**逐项收父进程派的活**、跑 ``work(engine, item)``,同步回传。
 
     协议(独立 Pipe,无跨 worker 共享锁):载完发 ``("ready",…)``;收 ``(idx, item)`` → 回
@@ -427,7 +476,14 @@ def _mp_worker(cls: type, device_id: Optional[int], init_kwargs: dict,
 
     ``site_dir`` 非空 = 该引擎声明了专属依赖环境,须在反序列化前换 site-packages
     (与 _mp_rpc_worker 同理,见 _rebind_site_packages)。
+
+    ``pin_device`` 非空 = 多卡并发时把本进程**只可见**一张卡(单卡单实例的硬隔离):
+    引擎即使忽略 ``device_id`` 也落不回别的卡;此时传入的 ``device_id`` 已是本进程的本地
+    下标 0。单实例(k=1)不钉卡,允许引擎自己跨卡分片。
     """
+    if pin_device is not None:
+        import os
+        os.environ["CUDA_VISIBLE_DEVICES"] = str(pin_device)
     if site_dir:                    # 跨环境:必须在 import cloudpickle / 反序列化实例**之前**换路径,
         _rebind_site_packages(site_dir)   # 否则引擎模块的重依赖会从父环境解析(见该函数文档)
     import traceback

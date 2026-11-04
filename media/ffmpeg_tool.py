@@ -9,7 +9,7 @@ import time
 from pathlib import Path
 from typing import Callable, List, Optional, Union
 
-from atelier_core.core import logger
+from atelier_runtime import logger
 
 from ..base import BaseModel
 
@@ -52,7 +52,7 @@ class FfmpegTool:
     环境变量 ``FFMPEG_BIN_DIR``：含 ``ffmpeg`` / ``ffprobe`` 的目录；未设置则依赖系统 ``PATH``。
 
     ``run`` 的 live 进度经 ``progress_key`` 走 ``logger.progress``(临时进度→SSE);
-    不做活性介入(卡死观察归哨兵、处置归 task 域)。日志只留开始+收口(在调用方引擎)。
+    不做活性介入(卡死观察不在本工具职责内;取消沿调用方传入的 signal 传播)。日志只留开始+收口(在调用方引擎)。
     """
 
     _SPEED_MIN = 0.77  # 加速 23%

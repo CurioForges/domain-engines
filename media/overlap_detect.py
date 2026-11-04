@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Optional, Union
 
 
-from atelier_core.core import logger
+from atelier_runtime import logger
 from ..base import BaseModel, load_local_first, models_dir
 
 

@@ -1,0 +1,104 @@
+[project]
+name = "atelier-engine-hf5-media-windows-x86_64"
+version = "0.1.0"
+requires-python = "==3.11.15"
+dependencies = [
+  "accelerate==1.15.0",
+  "annotated-doc==0.0.5",
+  "annotated-types==0.8.0",
+  "anyio==4.15.1",
+  "audioread==3.1.0",
+  "certifi==2026.10.19",
+  "cffi==2.1.1",
+  "charset-normalizer==3.5.2",
+  "click==8.5.0",
+  "cloudpickle==3.1.2",
+  "decorator==5.3.1",
+  "diffusers @ git+https://github.com/huggingface/diffusers@0377f0c1b34e3ff313d41edad1bd79c2ed8bb5ec",
+  "filelock==4.2.4",
+  "fsspec==2026.9.0",
+  "gguf==0.19.0",
+  "h11==0.16.0",
+  "hf-xet==1.7.0",
+  "httpcore==1.0.9",
+  "httpx==0.28.1",
+  "huggingface-hub==1.33.0",
+  "idna==3.20",
+  "importlib-metadata==9.1.0",
+  "jinja2==3.1.6",
+  "joblib==1.6.0",
+  "lazy-loader==0.6",
+  "librosa==0.11.0",
+  "llvmlite==0.50.0",
+  "markdown-it-py==4.2.0",
+  "markupsafe==3.0.4",
+  "mdurl==0.1.2",
+  "mpmath==1.3.0",
+  "msgpack==1.2.3",
+  "narwhals==2.27.1",
+  "networkx==3.6.1",
+  "numba==0.68.0",
+  "numpy==1.26.4",
+  "packaging==26.3",
+  "peft==0.21.0",
+  "pillow==13.0.0",
+  "platformdirs==4.13.5",
+  "pooch==1.9.0",
+  "protobuf==7.36.2",
+  "psutil==7.2.2",
+  "pycparser==3.12",
+  "pydantic==2.13.3",
+  "pydantic-core==2.46.3",
+  "pygments==2.21.0",
+  "python-dotenv==1.2.2",
+  "pyyaml==6.0.3",
+  "regex==2026.9.29",
+  "requests==2.34.2",
+  "rich==15.0.0",
+  "safetensors==0.8.0",
+  "scikit-learn==1.9.1",
+  "scipy==1.17.1",
+  "sentencepiece==0.2.2",
+  "shellingham==1.5.4",
+  "soundfile==0.14.0",
+  "soxr==1.1.0",
+  "sympy==1.13.1",
+  "threadpoolctl==3.7.0",
+  "tokenizers==0.23.3",
+  "torch==2.6.0",
+  "torchaudio==2.6.0",
+  "torchvision==0.21.0",
+  "tqdm==4.70.1",
+  "transformers==5.18.0",
+  "typer==0.27.3",
+  "typing-extensions==4.16.0",
+  "typing-inspection==0.4.4",
+  "urllib3==2.8.0",
+  "uvicorn==0.46.0",
+  "websockets==11.0.3",
+  "zipp==4.1.2",
+]
+
+[tool.uv]
+required-version = ">=0.11.8"
+package = false
+environments = ["sys_platform == 'win32' and platform_machine == 'AMD64'"]
+required-environments = ["sys_platform == 'win32' and platform_machine == 'AMD64'"]
+
+[tool.uv.sources]
+"torch" = { index = "pytorch-cuda" }
+"torchaudio" = { index = "pytorch-cuda" }
+"torchvision" = { index = "pytorch-cuda" }
+
+[[tool.uv.index]]
+name = "pytorch-cuda"
+url = "https://download.pytorch.org/whl/cu124"
+explicit = true
+
+[tool.atelier.environment]
+platform = "windows-x86_64"
+backend = "cuda"
+
+[tool.atelier.ffmpeg]
+url = "https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-10-26-14-25/ffmpeg-N-128100-gceb466cbcd-win64-gpl.zip"
+sha256 = "ab827dffa97ba92f1c2f0420ec8187088953cb21110c9461cc42bac18a7cb297"

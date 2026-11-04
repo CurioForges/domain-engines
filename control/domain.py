@@ -13,12 +13,53 @@ from pathlib import Path
 
 from atelier_sdk import AtelierDomain
 from domains.engines.execution.worker_client import WorkerSession
+from domains.engines.execution.cancellation import Cancellation, ExecutionCancelled, execution_slot
 from domains.engines.control.catalog import discover
 from domains.engines.execution.message_data import EngineData
 
 
-class EngineCancelled(Exception):
-    pass
+EngineCancelled = ExecutionCancelled
+
+# 实时进度只留给**没有自己卡片**的阶段:排队、调用工具。
+# 其余阶段(preparing_environment / starting_worker / loading / inferring / executing_batch / releasing …)
+# 都有生命周期 start/finish 或批量卡承载,再发进度就会变成重复卡片。
+_STAGE_PROGRESS_VISIBLE = frozenset({'queued', 'executing_tool'})
+
+# 调用方注入的系统文本上限：它会被拼进 system，不能当成无限缓冲区。
+SYSTEM_MAX_CHARS = 8192
+
+
+def _validate_system(value):
+    """校验调用方注入的系统文本；None 表示"未注入"，沿用引擎默认任务。"""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise TypeError('system 必须是字符串')
+    if len(value) > SYSTEM_MAX_CHARS:
+        raise ValueError(f'SYSTEM_TOO_LARGE system 超过 {SYSTEM_MAX_CHARS} 字符')
+    return value
+
+
+class _Session:
+    """一个已载入模型的会话:持有 worker 与执行槽位,直到 unload 或来源域下线。"""
+
+    def __init__(self, key, declaration, worker, owner, info, owner_instance=None, system=None):
+        self.key = key
+        self.declaration = declaration
+        self.worker = worker
+        self.owner = owner
+        # 会话属于"来源域的那一代进程"：来源域重启后 instance_id 变化，旧会话必须失效，
+        # 否则旧会话会一直占着执行槽位（发布域重启后就是这样泄漏的）。
+        self.owner_instance = owner_instance
+        # 调用方注入的稳定任务文本；会话内不变，否则会打断引擎的前缀缓存。
+        self.system = system
+        self.session_id = f'{declaration.handler}:{owner}'
+        self.device = (info or {}).get('device')
+        self.pid = getattr(worker, 'worker_pid', None)
+        self.infers = 0
+        self.created_at = time.time()
+        self.slot_held = True
+        self.lock = threading.Lock()
 
 
 class EngineDomain:
@@ -27,6 +68,11 @@ class EngineDomain:
         self.engines = discover() if catalog is None else catalog
         self.execution = asyncio.Lock()
         self.active = {}
+        self.sessions: dict = {}
+        self.session_lock = asyncio.Lock()
+        # 最近一次 Kernel 域状态快照：用于判断来源域当前代际（instance_id）。
+        self.domain_state = None
+        self.loop = None
         self.ready = False
         self.stopping = False
         self.owner_epoch = None
@@ -35,7 +81,7 @@ class EngineDomain:
         self.settings_locations = {}
         self.data = EngineData(Path.cwd() / 'data' / 'engine-artifacts')
         # Existing model workers already reinject their structured logs into this logger.
-        from atelier_core.core import logger
+        from atelier_runtime import logger
         logger.detach_console()
         logging.getLogger(logger.ROOT).addHandler(self.sdk.attach_stdlib_logging())
         for name, fn in [('ping', self.ping), ('catalog', self.catalog),
@@ -46,7 +92,7 @@ class EngineDomain:
             self.register(declaration)
         self.sdk.handler('FfmpegTool')(self.media_metadata)
         for name in ('extract_audio','detect_pauses','normalize_video','ingest_video','probe_media','split_support','mux_media',
-                     'term_capabilities','translate_terms','language_name','voice_ref_metrics','extract_audio_segment',
+                     'term_capabilities','translate_terms','probe_llm','language_name','voice_ref_metrics','extract_audio_segment',
                      'score_audio_span','concat_audio','fit_audio_duration','mix_stems','measure_loudness'):
             self.sdk.handler(name)(getattr(self,name))
         for name in ('retime_video_batch','extract_video_slice','concat_videos','compress_videos'):
@@ -68,7 +114,8 @@ class EngineDomain:
         # Independent CPU metadata queue: never waits for or interrupts the model execution lock.
         async with self.source_probe_slots:
             config = await self.settings('ingest') if source.lower().startswith(('http://', 'https://')) else {}
-            cancelled = threading.Event()
+            runtime_settings = await self.settings('general')
+            cancelled = Cancellation()
             entry = {'source': msg.source_domain, 'cancel': cancelled,
                      'log_state': {'component': 'SourceProbe'}}
             call_id = msg.message_id
@@ -76,7 +123,8 @@ class EngineDomain:
                 raise ValueError('探测消息已在执行')
             self.active[call_id] = entry
             def run():
-                with WorkerSession('hf4-media', cpu_only=True, cancelled=cancelled.is_set) as worker:
+                with WorkerSession('hf4-media', cpu_only=True, cancelled=cancelled.is_set,
+                                   runtime_settings=runtime_settings) as worker:
                     return worker.request('tool', module='source_probe', operation='probe_source',
                                           kwargs={'source': source, 'config': config})
             work = asyncio.create_task(asyncio.to_thread(run))
@@ -128,38 +176,39 @@ class EngineDomain:
         """无损拼接 CFR 视频。kwargs: concat_list_path、output_path、progress_key、progress_total；返回 path。"""
         return await self._audio_tool(msg,'concat_videos',module='video_ops')
 
-    async def _audio_tool(self,msg,operation,kwargs=None,module='audio_ops'):
+    async def _audio_tool(self,msg,operation,kwargs=None,module='audio_ops',*,runtime_settings=None):
         if not self.ready or self.stopping:raise RuntimeError('引擎域未就绪或正在关闭')
         call_id=msg.data.get('call_id') or msg.message_id
         if call_id in self.active:raise ValueError('调用已在排队或执行')
-        entry={'source':msg.source_domain,'cancel':threading.Event(), 'log_state': {'component': None}}
+        entry={'source':msg.source_domain,'cancel':Cancellation(), 'log_state': {'component': operation}}
+        entry.update(message_id=msg.message_id, logical_id=getattr(msg, 'logical_id', None))
         self.active[call_id]=entry
+        status = 'failed'
         try:
-            async with self.execution:
+            await self._execution_stage(call_id, {'stage': 'queued', 'stage_at': time.time()})
+            async with execution_slot(self.execution, entry['cancel']):
                 if entry['cancel'].is_set():raise EngineCancelled('调用已取消')
+                if runtime_settings is None:
+                    runtime_settings = await self.settings('general')
+                loop = asyncio.get_running_loop()
                 def run():
-                    with WorkerSession('hf4-media', cancelled=entry['cancel'].is_set,
-                                       on_event=self._worker_event) as session:
+                    with WorkerSession('hf4-media', cancelled=entry['cancel'].is_set, call_id=call_id,
+                                       on_event=self._worker_events(call_id, loop), runtime_settings=runtime_settings) as session:
                         result = session.request('tool', module=module, operation=operation,
                             kwargs=msg.data.get('kwargs', {}) if kwargs is None else kwargs,
                             input_root=str(Path.cwd()/'data/pipelines-artifacts')
                                 if msg.source_domain == 'pipelines' else str(self.data.root))
                         session.finish()
                         return result
-                work=asyncio.create_task(asyncio.to_thread(run))
-                try:
-                    output=await asyncio.shield(work)
-                    if entry['cancel'].is_set():raise EngineCancelled('调用已取消')
-                    return output
-                except asyncio.CancelledError:
-                    entry['cancel'].set()
-                    while not work.done():
-                        try:await asyncio.shield(work)
-                        except asyncio.CancelledError:continue
-                        except Exception:break
-                    if not work.cancelled():work.exception()
-                    raise
-        finally:self.active.pop(call_id,None)
+                output = await self._run_worker(run, entry)
+                status = 'succeeded'
+                return output
+        finally:
+            try:
+                await self._execution_stage(call_id, {'stage': 'cancelled' if entry['cancel'].is_set() else status,
+                                                       'stage_at': time.time()})
+            finally:
+                self.active.pop(call_id,None)
 
     async def extract_audio(self,msg):
         """提取真实 PCM 音轨。data.kwargs: {input_path, output_path}；返回 {path}。"""
@@ -226,11 +275,19 @@ class EngineDomain:
         return result['items'][0]['data']
 
     async def llm_settings(self):
-        return await self.settings('general')
+        settings = await self.settings('general')
+        return {key: value for key, value in settings.items()
+                if key not in ('huggingface_token', 'models_dir', 'ollama_token')}
 
     async def language_name(self,msg):
         """语言码转翻译引擎使用的语言名。kwargs: code；返回字符串，不加载模型。"""
         return await self._audio_tool(msg,'language_name',module='llm_ops')
+
+    async def probe_llm(self, msg):
+        """探测未保存的 LLM 表单配置。Ephemeral data: {host, token, model, capability?: chat|embedding, mode?: inference|models}。不读取已保存 LLM 配置，不回显 Token。默认一次最小推理；models 仅查询模型列表。"""
+        from domains.engines.config.llm_probe import validate_probe
+        params = validate_probe(msg.data)
+        return await self._audio_tool(msg, 'probe_llm', params, module='llm_ops', runtime_settings={})
 
     async def term_capabilities(self,msg):
         """返回云端术语是否配置完整；不返回端点凭据。"""
@@ -255,15 +312,77 @@ class EngineDomain:
         """读取视频宽高，复用本域原 FfmpegTool；与模型调用共享串行执行锁。data: {path: 视频路径}。"""
         return await self._audio_tool(msg, 'media_metadata', {'path': msg.data['path']}, module='worker_tools')
 
+    async def _run_worker(self, run, entry):
+        """Keep ownership until the synchronous Worker and its process tree stop."""
+        work = asyncio.create_task(asyncio.to_thread(run))
+        try:
+            output = await asyncio.shield(work)
+        except asyncio.CancelledError:
+            entry['cancel'].set()
+            while not work.done():
+                try:
+                    await asyncio.shield(work)
+                except asyncio.CancelledError:
+                    continue
+                except Exception:
+                    break
+            if not work.cancelled():
+                work.exception()
+            raise
+        if entry['cancel'].is_set():
+            raise EngineCancelled('引擎调用已取消')
+        return output
+
     def _worker_event(self, event):
         if event['event'] == 'log':
-            from atelier_core.core import logger
+            from atelier_runtime import logger
             record = event['record']
             if record.get('ephemeral'):
                 self.sdk.logger.progress(record.get('message', ''),
                     **{key: record[key] for key in ('key', 'frac', 'waiting', 'done', 'layer', 'component') if key in record})
             else:
                 logger.reinject(record)
+
+    async def _execution_stage(self, call_id, event, record=None):
+        entry = self.active[call_id]
+        state = {key: event[key] for key in ('stage', 'stage_at', 'worker_pid', 'profile', 'operation') if key in event}
+        state.update(call_id=call_id, message_id=entry.get('message_id'), logical_id=entry.get('logical_id'))
+        if record is not None:
+            state.update(message_id=record['message_id'], logical_id=record['logical_id'])
+            # Keep the owning Worker PID distinct from nested vision/language Workers.
+            if 'worker_pid' in state:
+                state['stage_worker_pid'] = state.pop('worker_pid')
+            record.update(state)
+            await self.save(call_id, record)
+        entry.setdefault('log_state', {}).update(state)
+        component = entry['log_state'].get('component') or 'Worker'
+        stage = state['stage']
+        terminal = stage in ('succeeded', 'failed', 'cancelled')
+        # 一次调用只有一条实时进度行,key 统一为 call:<call_id>;阶段只写文案,不另开卡片。
+        log_state = entry['log_state']
+        if terminal or stage not in _STAGE_PROGRESS_VISIBLE:
+            if log_state.pop('progress_open', False):
+                self.sdk.logger.progress('', key=f'call:{call_id}',
+                                         waiting=False, done=True, component=component)
+        else:
+            log_state['progress_open'] = True
+            self.sdk.logger.progress(f'引擎执行阶段 {stage}', key=f'call:{call_id}',
+                                     waiting=True, component=component)
+        # Best-effort observation; durable invocation records own the authoritative snapshot.
+        try:
+            self.sdk.telemetry.emit('engines.execution', state, tags={'call_id': call_id})
+        except Exception as error:
+            self.sdk.logger.warning('执行阶段观察发送失败 type=%s', type(error).__name__, component='Worker')
+
+    def _worker_events(self, call_id, loop, record=None, on_progress=None):
+        def event(message):
+            if message['event'] == 'stage':
+                asyncio.run_coroutine_threadsafe(self._execution_stage(call_id, message, record), loop).result()
+            elif message['event'] == 'progress' and on_progress is not None:
+                on_progress(message['done'], message['total'])
+            else:
+                self._worker_event(message)
+        return event
 
     def register(self, declaration):
         async def invoke(msg):
@@ -277,6 +396,10 @@ class EngineDomain:
                 'engine_count': len(self.engines), 'inference_concurrency': 1,
                 'owner_epoch': self.owner_epoch, 'revision': self.capability_revision,
                 'active_calls': len(self.active), 'checked_at': time.time(),
+                'execution_slot_held': self.execution.locked(),
+                'sessions': [{'engine': s.declaration.handler, 'owner': s.owner, 'owner_instance': s.owner_instance,
+                              'session_id': s.session_id, 'device': s.device, 'pid': s.pid, 'infers': s.infers}
+                             for s in list(self.sessions.values())],
                 'executions': [{**entry.get('log_state', {}), 'call_id': call_id}
                                for call_id, entry in list(self.active.items())]}
 
@@ -343,9 +466,13 @@ class EngineDomain:
     async def inspect(self, msg):
         """按 job_id 查询调用审计；log_state=true 只返回批次和状态时间元数据，不返回推理载荷。查询不占推理锁。"""
         if msg.data.get('log_state') is True:
-            keys=('call_id','engine','status','batch_size','started_at','finished_at','domain_pid','completed_items')
+            keys=('call_id','message_id','logical_id','engine','status','batch_size','started_at','finished_at',
+                  'domain_pid','worker_pid','completed_items','stage','stage_at','stage_worker_pid','profile','operation')
             return {'invocations': [{key: value for key,value in record.items() if key in keys}
-                                    for record in await self.records()]}
+                                    for record in await self.records()],
+                    # 在途调用的实时计数:审计记录只在存盘点落库,不能用来显示进度。
+                    'executions': [{'call_id': call_id, **entry.get('log_state', {})}
+                                   for call_id, entry in list(self.active.items())]}
         return {'invocations': await self.records(filter={'job_id': msg.data['job_id']})}
 
     def cancel(self, msg):
@@ -359,44 +486,96 @@ class EngineDomain:
         await self.sdk.storage_insert_async(call_id, 'engines_invocations', record, upsert=True)
 
     async def invoke(self, declaration, msg):
+        """引擎入口:按 op 分派四种操作(load / infer / unload / batch)。
+
+        · load    载入模型并占用本域执行槽位,返回 session_id;
+        · infer   会话存在时复用已载模型(不卸载),否则一次性载入-推理-卸载;
+        · unload  卸载会话并释放槽位;
+        · batch   一次发一批 item,并发宽度由引擎按声明显存与硬件自行决定。
+        """
         if not self.ready or self.stopping:
             raise RuntimeError('引擎域未就绪或正在关闭')
+        if getattr(declaration, 'deprecated', ''):
+            self._warn_deprecated(declaration)
         data = msg.data
+        op = data.get('op', 'infer')
+        if op not in ('load', 'infer', 'unload', 'batch'):
+            raise ValueError(f'未知引擎操作 {op}；可用 load / infer / unload / batch')
         call_id = data.get('call_id') or msg.message_id
         if not isinstance(call_id, str):
             raise TypeError('call_id 必须为字符串')
         if call_id in self.active:
             raise ValueError('引擎调用已在排队或执行')
+        key = (msg.source_domain, declaration.handler)
+        if op == 'batch' and getattr(declaration, 'multi_stage', False):
+            raise ValueError(f'MULTI_STAGE_NO_BATCH: {declaration.handler} 在一次调用内部串多个模型阶段，'
+                             '逐项批量会把每个阶段重复载入 N 次；请把多个目标放进单次 kwargs（如 ratios），'
+                             '或由管线串行多次调用')
+        if op == 'load':
+            return await self._session_load(declaration, msg, key, call_id, data)
+        if op == 'unload':
+            return await self._session_unload(key, call_id)
+        session = self.sessions.get(key) if op == 'infer' else None
+        mode = 'batch' if op == 'batch' else ('session' if session is not None else 'infer')
+        return await self._execute(declaration, msg, call_id, data, mode=mode, session=session)
+
+    def _warn_deprecated(self, declaration):
+        """弃用引擎仍可调用，但每个引擎只告警一次，避免刷日志。"""
+        warned = getattr(self, '_deprecated_warned', None)
+        if warned is None:
+            self._deprecated_warned = warned = set()
+        if declaration.handler in warned:
+            return
+        warned.add(declaration.handler)
+        self.sdk.logger.warning('引擎 %s 已弃用：%s', declaration.handler, declaration.deprecated,
+                                component=declaration.handler, layer='ENGINES')
+
+    async def _execute(self, declaration, msg, call_id, data, *, mode, session=None):
         init, args, kwargs = data.get('init', {}), data.get('args', []), data.get('kwargs', {})
-        batch = data.get('batch')
-        execution = data.get('execution','infer')
-        collect_errors = data.get('collect_errors',False)
+        items = data.get('items')
+        collect_errors = data.get('collect_errors', False)
         progress = data.get('progress')
         if progress is not None:
             if not isinstance(progress,dict) or progress.get('target')!=f'{msg.source_domain}.engine_progress':
                 raise ValueError('进度回传目标必须属于调用来源域')
             if any(not isinstance(progress.get(k),(int,float)) or not 0<=progress[k]<=1 for k in ('start','end')):
                 raise ValueError('进度范围必须在 0..1')
-        if not isinstance(collect_errors,bool) or collect_errors and execution!='map_concurrent':
-            raise ValueError('collect_errors 仅适用于 map_concurrent')
-        if execution not in ('infer','map_concurrent'):raise ValueError('未知引擎执行方式')
-        if batch is not None:
-            if args or kwargs or not isinstance(batch,list) or not batch:
-                raise ValueError('batch 必须为非空调用列表，且不能同时提供 args/kwargs')
-            for call in batch:
-                if not isinstance(call,dict) or set(call)-{'args','kwargs'} or not isinstance(call.get('args',[]),list) or not isinstance(call.get('kwargs',{}),dict):
-                    raise ValueError('每个 batch 项必须包含 args 数组及 kwargs 对象')
+        if not isinstance(collect_errors, bool):
+            raise TypeError('collect_errors 必须是布尔值')
         if not isinstance(init, dict) or not isinstance(args, list) or not isinstance(kwargs, dict):
             raise TypeError('引擎参数形状应为 init 对象、args 数组、kwargs 对象')
-        if execution=='map_concurrent' and (not batch or any(call.get('args') for call in batch)):
-            raise ValueError('map_concurrent 需要仅 kwargs 的非空批次')
-        fingerprint = hashlib.sha256(json.dumps([declaration.handler, init, args, kwargs, batch, execution,collect_errors,progress],
+        # 会话级系统文本：load 时设定一次，infer 可省略；会话内更换会打断前缀缓存，直接拒绝。
+        if session is not None and session.system is not None:
+            if kwargs.get('system') not in (None, session.system):
+                raise ValueError('SYSTEM_CHANGED 会话内不允许更换系统提示词')
+            kwargs = {**kwargs, 'system': session.system}
+        else:
+            system = _validate_system(kwargs.get('system'))
+            if system is not None:
+                kwargs = {**kwargs, 'system': system}
+        if mode == 'batch':
+            if not isinstance(items, list) or not items:
+                raise ValueError('batch 需要非空 items 列表')
+            if args or kwargs or data.get('batch') is not None:
+                raise ValueError('batch 不能与 args/kwargs 同时提供')
+            for item in items:
+                if not isinstance(item, dict) or set(item) - {'args', 'kwargs'}:
+                    raise ValueError('每个 batch 项必须是 {args?, kwargs?}')
+                if not isinstance(item.get('args', []), list) or not isinstance(item.get('kwargs', {}), dict):
+                    raise ValueError('batch 项的 args 必须是数组、kwargs 必须是对象')
+        elif items is not None:
+            raise ValueError('只有 batch 操作接受 items')
+        fingerprint = hashlib.sha256(json.dumps([declaration.handler, mode, init, args, kwargs, items, collect_errors, progress],
                                                 sort_keys=True, allow_nan=False).encode()).hexdigest()
-        entry = {'cancel': threading.Event(), 'engine': None, 'source': msg.source_domain}
+        entry = {'cancel': Cancellation(), 'engine': None, 'source': msg.source_domain,
+                 'message_id': msg.message_id, 'logical_id': msg.logical_id,
+                 'log_state': {'component': declaration.handler}}
         self.active[call_id] = entry  # Reserve before any await, including storage I/O.
         record = None
         try:
-            settings = await self.llm_settings() if declaration.name in {
+            runtime_settings = await self.settings('general')
+            settings = {key: value for key, value in runtime_settings.items()
+                        if key not in ('huggingface_token', 'models_dir', 'ollama_token')} if declaration.name in {
                 'LLMBaseEngine', 'LLMGeneralEngine', 'TranslationEngine', 'EmbeddingEngine',
                 'CuratorEngine', 'DirectorEngine', 'NewsCollectEngine', 'CoverEngine'} else {}
             old = await self.records(record_id=call_id)
@@ -410,25 +589,45 @@ class EngineDomain:
             record.update(call_id=call_id, engine=declaration.handler, request_hash=fingerprint,
                           status='queued', message_id=msg.message_id, logical_id=msg.logical_id,
                           source_domain=msg.source_domain, queued_at=time.time(), domain_pid=os.getpid())
-            record.update(execution=execution, batch_size=len(batch) if batch is not None else 1)
+            record.update(op=mode, batch_size=len(items) if mode == 'batch' else 1)
+            record.update(stage='queued', stage_at=record['queued_at'])
             await self.save(call_id, record)
-            async with self.execution:
+            await self._execution_stage(call_id, {'stage': 'queued', 'stage_at': record['queued_at']}, record)
+            from contextlib import asynccontextmanager
+
+            @asynccontextmanager
+            async def acquire_slot():
+                # 会话模式下槽位由 load 持有,推理只借用,不重复获取。
+                if mode == 'session':
+                    yield
+                    return
+                async with execution_slot(self.execution, entry['cancel']):
+                    yield
+
+            async with acquire_slot():
                 if self.stopping:
                     raise RuntimeError('引擎域已停止推理（关闭中或资源释放失败）')
                 if entry['cancel'].is_set():
                     raise EngineCancelled('排队中的引擎调用已取消')
                 record.update(status='running', started_at=time.time(), completed_items=0)
-                entry['log_state'] = {'component': declaration.handler, 'started_at': record['started_at'], 'completed_items': 0, 'batch_size': len(batch) if batch is not None else 1}
-                if batch is not None:
-                    self.sdk.logger.info(f'批量执行开始，共 {len(batch)} 项', component=declaration.handler,
-                                         phase=f'batch:start:{call_id}')
+                entry['log_state'] = {'component': declaration.handler, 'started_at': record['started_at'], 'completed_items': 0, 'batch_size': len(items) if mode == 'batch' else 1}
+                if mode == 'batch':
+                    # 调用级生命周期:载入与执行同属一次调用,共用 call_id 做配对。
+                    self.sdk.logger.info(f'引擎调用开始 {declaration.handler}，共 {len(items)} 项',
+                                         component=declaration.handler, layer='ENGINES',
+                                         phase=f'call:start:{call_id}')
+                else:
+                    self.sdk.logger.info(f'引擎调用开始 {declaration.handler}',
+                                         component=declaration.handler, layer='ENGINES',
+                                         phase=f'call:start:{call_id}')
                 await self.save(call_id, record)
                 loop=asyncio.get_running_loop()
 
                 def on_progress(done,total):
                     record['completed_items'] = done
                     entry['log_state']['completed_items'] = done
-                    self.sdk.logger.progress(f'批量执行 {done}/{total}', key=f'batch:{call_id}',
+                    entry['log_state']['progress_open'] = True
+                    self.sdk.logger.progress(f'批量执行 {done}/{total}', key=f'call:{call_id}',
                                              frac=done/total, component=declaration.handler)
                     if progress is not None:
                         fraction=progress['start']+(progress['end']-progress['start'])*done/total
@@ -437,52 +636,36 @@ class EngineDomain:
                             'fraction':fraction,'message':f'{declaration.handler} {done}/{total}'}),loop).result(timeout=30)
 
                 def run():
-                    def event(message):
-                        if message['event'] == 'progress':
-                            on_progress(message['done'], message['total'])
-                        else:
-                            self._worker_event(message)
+                    event = self._worker_events(call_id, loop, record, on_progress)
+                    codec = self._codec()
+                    common = {'engine': declaration.name, 'init': codec.encode(init), 'settings': settings,
+                        'input_root': str(Path.cwd()/'data/pipelines-artifacts')
+                            if msg.source_domain == 'pipelines' else str(self.data.root)}
+                    if mode == 'session':
+                        # 会话模式:槽位与 worker 由 load 持有,这里只发推理,不卸载。
+                        with session.lock:
+                            session.infers += 1
+                            output = session.worker.request('infer', args=codec.encode(args), kwargs=codec.encode(kwargs))
+                        json.dumps(output, allow_nan=False)
+                        return output
                     with WorkerSession(declaration.env, cpu_only=declaration.cpu_only,
-                        cancelled=entry['cancel'].is_set, on_event=event) as session:
-                        record['worker_pid'] = session.process.pid
-                        common = {'engine': declaration.name, 'init': init, 'settings': settings,
-                            'input_root': str(Path.cwd()/'data/pipelines-artifacts')
-                                if msg.source_domain == 'pipelines' else str(self.data.root)}
-                        if execution == 'map_concurrent':
-                            output = session.request('map_concurrent', **common,
-                                items=[call.get('kwargs', {}) for call in batch], collect_errors=collect_errors)
+                        cancelled=entry['cancel'].is_set, on_event=event, call_id=call_id,
+                        runtime_settings=runtime_settings) as worker:
+                        record['worker_pid'] = worker.worker_pid
+                        if mode == 'batch':
+                            # 并发宽度由引擎按显存声明与硬件自行决定(auto_width),调用方不做选择。
+                            payload = [{'args': item.get('args', []), 'kwargs': item.get('kwargs', {})}
+                                       for item in items]
+                            output = worker.request('map_concurrent', **common,
+                                items=codec.encode(payload), collect_errors=collect_errors, auto_width=True)
                         else:
-                            session.request('open', **common)
-                            if batch is None:
-                                output = session.request('infer', args=args, kwargs=kwargs)
-                            else:
-                                output = []
-                                for call in batch:
-                                    output.append(session.request('infer', args=call.get('args', []),
-                                                                  kwargs=call.get('kwargs', {})))
-                                    on_progress(len(output), len(batch))
-                        session.finish()
+                            worker.request('open', **common)
+                            output = worker.request('infer', args=codec.encode(args), kwargs=codec.encode(kwargs))
+                        worker.finish()
                         json.dumps(output, allow_nan=False)
                         return output
 
-                work = asyncio.create_task(asyncio.to_thread(run))
-                try:
-                    output = await asyncio.shield(work)
-                except asyncio.CancelledError:
-                    entry['cancel'].set()
-                    # Cancelling an await does not stop a native worker. Hold the execution lock until it exits.
-                    while not work.done():
-                        try:
-                            await asyncio.shield(work)
-                        except asyncio.CancelledError:
-                            continue
-                        except Exception:
-                            break
-                    if not work.cancelled():
-                        work.exception()
-                    raise
-                if entry['cancel'].is_set():
-                    raise EngineCancelled('引擎调用已取消')
+                output = await self._run_worker(run, entry)
                 record.update(status='succeeded', output=output)
                 return output
         except BaseException as exc:
@@ -494,14 +677,156 @@ class EngineDomain:
             try:
                 if record is not None:
                     record['finished_at'] = time.time()
-                    if batch is not None and record.get('started_at') is not None:
+                    await self._execution_stage(call_id, {'stage': record['status'], 'stage_at': record['finished_at']}, record)
+                    if mode == 'batch' and record.get('started_at') is not None:
                         state = {'succeeded': 'finish', 'cancelled': 'cancel', 'failed': 'fail'}.get(record['status'], 'fail')
-                        self.sdk.logger.info(f'批量执行{record["status"]}，共 {len(batch)} 项',
-                                             component=declaration.handler, phase=f'batch:{state}:{call_id}')
-                        self.sdk.logger.progress('', key=f'batch:{call_id}', component=declaration.handler, done=True)
+                        label = {'finish': '完成', 'cancel': '已取消', 'fail': '失败'}[state]
+                        elapsed = record['finished_at'] - record['started_at']
+                        self.sdk.logger.info(f'引擎调用{label} {declaration.handler}，共 {len(items)} 项，耗时 {elapsed:.2f} 秒',
+                                             component=declaration.handler, layer='ENGINES',
+                                             phase=f'call:{state}:{call_id}')
+                    elif record.get('started_at') is not None:
+                        state = {'succeeded': 'finish', 'cancelled': 'cancel', 'failed': 'fail'}.get(record['status'], 'fail')
+                        label = {'finish': '完成', 'cancel': '已取消', 'fail': '失败'}[state]
+                        elapsed = record['finished_at'] - record['started_at']
+                        self.sdk.logger.info(f'引擎调用{label} {declaration.handler}，耗时 {elapsed:.2f} 秒',
+                                             component=declaration.handler, layer='ENGINES',
+                                             phase=f'call:{state}:{call_id}')
                     await self.save(call_id, record)
             finally:
                 self.active.pop(call_id, None)
+
+    # ── 会话模式(load / infer / unload)──────────────────────────────────────
+
+    def _codec(self):
+        if getattr(self, '_engine_codec', None) is None:
+            from domains.engines.environments.profiles import ROOT
+            self._engine_codec = EngineData(ROOT / 'data/engine-artifacts', ROOT / 'data/pipelines-artifacts')
+        return self._engine_codec
+
+    @staticmethod
+    def _engine_settings(declaration, runtime_settings):
+        if declaration.name in {'LLMBaseEngine', 'LLMGeneralEngine', 'TranslationEngine', 'EmbeddingEngine',
+                                'CuratorEngine', 'DirectorEngine', 'NewsCollectEngine', 'CoverEngine'}:
+            return {k: v for k, v in runtime_settings.items()
+                    if k not in ('huggingface_token', 'models_dir', 'ollama_token')}
+        return {}
+
+    def _release_slot(self):
+        try:
+            if self.execution.locked():
+                self.execution.release()
+        except RuntimeError:
+            pass
+
+    async def _session_load(self, declaration, msg, key, call_id, data):
+        """载入模型并占用执行槽位;同一来源域对同一引擎重复 load 幂等返回已有会话。"""
+        init = data.get('init', {})
+        if not isinstance(init, dict):
+            raise TypeError('init 必须是对象')
+        system = _validate_system(data.get('system'))
+        async with self.session_lock:
+            existing = self.sessions.get(key)
+            if existing is not None:
+                if system is not None and existing.system is not None and system != existing.system:
+                    raise ValueError('SYSTEM_CHANGED 会话已建立，不能更换系统提示词')
+                return {'op': 'load', 'session_id': existing.session_id, 'engine': declaration.name,
+                        'reused': True, 'device': existing.device, 'pid': existing.pid,
+                        'infers': existing.infers}
+            await self.execution.acquire()
+            worker = None
+            try:
+                runtime_settings = await self.settings('general')
+                settings = self._engine_settings(declaration, runtime_settings)
+                from domains.engines.execution.worker_context import relay_event
+                worker = WorkerSession(declaration.env, cpu_only=declaration.cpu_only,
+                    cancelled=lambda: False, on_event=relay_event, call_id=call_id)
+                codec = self._codec()
+                info = await asyncio.to_thread(worker.request, 'open', engine=declaration.name,
+                    init=codec.encode(init), settings=settings,
+                    input_root=str(Path.cwd() / 'data/pipelines-artifacts')
+                    if msg.source_domain == 'pipelines' else str(self.data.root))
+                session = _Session(key, declaration, worker, msg.source_domain, info,
+                                   await self._owner_instance(msg.source_domain), system=system)
+                self.sessions[key] = session
+                self.sdk.logger.info(
+                    f'引擎会话已载入 {declaration.handler}（来源域 {msg.source_domain}，设备 {session.device}，PID {session.pid}），占用执行槽位',
+                    component=declaration.handler, layer='ENGINES', phase=f'session:load:{call_id}')
+                return {'op': 'load', 'session_id': session.session_id, 'engine': declaration.name,
+                        'reused': False, 'device': session.device, 'pid': session.pid,
+                        'model_source': (info or {}).get('model_source'), 'infers': 0}
+            except BaseException:
+                if worker is not None:
+                    try:
+                        worker.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+                self._release_slot()
+                raise
+
+    async def _session_unload(self, key, call_id=None):
+        async with self.session_lock:
+            session = self.sessions.pop(key, None)
+        if session is None:
+            return {'op': 'unload', 'engine': key[1], 'released': True, 'session_id': None, 'infers': 0}
+        try:
+            await asyncio.to_thread(session.worker.finish)
+        finally:
+            if session.slot_held:
+                session.slot_held = False
+                self._release_slot()
+        self.sdk.logger.info(
+            f'引擎会话已卸载 {session.declaration.handler}（来源域 {session.owner}，共推理 {session.infers} 次），释放执行槽位',
+            component=session.declaration.handler, layer='ENGINES', phase=f'session:unload:{call_id or "-"}')
+        return {'op': 'unload', 'engine': session.declaration.handler, 'released': True,
+                'session_id': session.session_id, 'infers': session.infers}
+
+    def _instance_from_state(self, domain_id):
+        state = self.domain_state
+        if not isinstance(state, dict):
+            return None
+        for item in state.get('domains') or []:
+            if str(item.get('domain_id')) == domain_id:
+                value = item.get('instance_id')
+                return str(value) if isinstance(value, int) else None
+        return None
+
+    async def _owner_instance(self, domain_id):
+        """来源域当前代际（instance_id）：优先用已收到的域状态快照，缺失时回查 Runtime。"""
+        instance = self._instance_from_state(domain_id)
+        if instance is not None:
+            return instance
+        try:
+            info = await self.sdk.runtime.get_domain(domain_id, timeout=5)
+        except Exception:  # noqa: BLE001 - 取不到代际时退化为只按域判活
+            return None
+        value = (info or {}).get('instance_id')
+        return str(value) if isinstance(value, int) else None
+
+    async def _prune_sessions(self, details):
+        """来源域下线或重启（instance_id 变化）时自动卸载它占用的引擎会话。"""
+        domains = details.get('domains') if isinstance(details, dict) else None
+        if not isinstance(domains, list) or not domains:
+            return
+        live = {}
+        for item in domains:
+            if str(item.get('status', '')).lower() not in ('active', 'spawning', 'starting', 'draining', 'candidate'):
+                continue
+            value = item.get('instance_id')
+            live[str(item.get('domain_id'))] = str(value) if isinstance(value, int) else None
+        stale = []
+        for key, session in list(self.sessions.items()):
+            owner = key[0]
+            if owner not in live:
+                stale.append((key, f'来源域 {owner} 已下线'))
+            elif session.owner_instance and live[owner] and session.owner_instance != live[owner]:
+                stale.append((key, f'来源域 {owner} 已重启（旧代际 {session.owner_instance} → 新代际 {live[owner]}）'))
+        for key, reason in stale:
+            try:
+                await self._session_unload(key)
+                self.sdk.logger.info(f'自动卸载引擎会话 {key[1]}：{reason}', component=key[1], layer='ENGINES')
+            except Exception as error:  # noqa: BLE001
+                self.sdk.logger.warning(f'{reason}，自动卸载 {key[1]} 失败：{error}', component=key[1], layer='ENGINES')
 
     async def boot(self):
         from domains.engines.control.settings_registration import register_settings
@@ -509,13 +834,35 @@ class EngineDomain:
         self.settings_registration.add_done_callback(lambda task: self.sdk.logger.error('设置注册失败: %s', task.exception(), layer='ENGINES', component='Settings') if not task.cancelled() and task.exception() else None)
         for status in ('queued', 'running'):
             for record in await self.records(filter={'status': status}):
+                finished_at = time.time()
                 await self.save(record['call_id'], {**record, 'status': 'failed',
-                                'error': '引擎域实例中断', 'finished_at': time.time()})
+                                'error': '引擎域实例中断', 'finished_at': finished_at,
+                                'stage': 'failed', 'stage_at': finished_at})
         self.owner_epoch = await self._runtime_epoch()
         self.ready = True
+        self._watch_domain_state()
         self.capability_publisher = asyncio.create_task(
             self._publish_capabilities_on_start(), name='engine-capability-publisher')
         self.sdk.logger.info(f'引擎域就绪，动态注册 {len(self.engines)} 个引擎，执行并发=1', layer='ENGINES', component='Assembly')
+
+    def _watch_domain_state(self):
+        """订阅域状态快照:来源域下线时自动卸载它占用的引擎会话。"""
+        self.loop = asyncio.get_running_loop()
+
+        def on_observation(event):
+            try:
+                if not isinstance(event, dict) or event.get('message_type') != 'DomainStateSnapshot':
+                    return
+                details = event.get('details') or {}
+                self.domain_state = details
+                loop = self.loop
+                if loop is None or loop.is_closed():
+                    return
+                loop.call_soon_threadsafe(lambda: asyncio.ensure_future(self._prune_sessions(details)))
+            except Exception:  # noqa: BLE001
+                pass
+
+        self.sdk.on_observation(on_observation)
 
     def stop_work(self):
         self.stopping = True
@@ -523,6 +870,12 @@ class EngineDomain:
             self.capability_publisher.cancel()
         for entry in self.active.values():
             entry['cancel'].set()
+        for key in list(self.sessions):
+            try:
+                session = self.sessions.pop(key)
+                session.worker.close()
+            except Exception:  # noqa: BLE001
+                pass
 
     async def serve(self):
         loop = asyncio.get_running_loop()
@@ -530,7 +883,11 @@ class EngineDomain:
             self.stop_work()
             asyncio.create_task(self.sdk.shutdown())
         for sig in (signal.SIGTERM, signal.SIGINT):
-            loop.add_signal_handler(sig, stop)
+            try:
+                loop.add_signal_handler(sig, stop)
+            except NotImplementedError:
+                # Windows event loops use the standard signal callback instead.
+                signal.signal(sig, lambda signum, frame: loop.call_soon_threadsafe(stop))
         await self.sdk.run_async(on_start=self.boot, on_close=self.stop_work)
 
 

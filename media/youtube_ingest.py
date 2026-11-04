@@ -26,7 +26,7 @@ from typing import Any, Callable, Optional
 
 import yt_dlp
 
-from atelier_core.core import logger
+from atelier_runtime import logger
 from .ffmpeg_tools import FfmpegTools
 
 _COMPONENT = "YouTubeIngest"
@@ -36,7 +36,7 @@ _LAYER = "ENGINES"
 ProgressCb = Callable[[float, str], None]
 # 按需 cookie 刷新器(域注入):接 video_url,返回新鲜 Netscape cookie 文本。仅在下载走到
 # 登录兜底级时才被引擎调用——引擎只依赖这个 Callable,不 import 任何域,保持纯净可移植
-# (与 ProgressCb 同模式:cookie 的实际获取归 platform_adapters 域,引擎只认回调)。
+# (与 ProgressCb 同模式:cookie 的实际获取归调用方(daemons 经 publishers.ingest_session),引擎只认回调)。
 CookieRefresher = Callable[[str], str]
 
 
@@ -181,8 +181,8 @@ class YouTubeIngest:
     画质:**上限 1440p**(不取 4K)、目标=≤1440p 中尽可能高(无高度下限,不做配置)。下载走两遍策略阶梯,
     尽最大可能拿到 ≤1440p 最高档,拿不到才降级取绝对最高可用;合并为 ``mp4``。始终 ``quiet`` / ``no_warnings`` 防刷屏。
     其余运行时配置(cookie/pot/node 等)收敛进一个
-    :class:`IngestConfig` 由调用方(platform_adapters 域)解析后传入——引擎不读库、不碰
-    存储枢纽、不 import 任何域,始终可裸取移植(层纪律 + 可移植性的充要条件)。
+    :class:`IngestConfig` 由调用方(daemons 采集时经 publishers 会话)解析后传入——引擎不读库、不碰
+    存储、不 import 任何域,始终可裸取移植(层纪律 + 可移植性的充要条件)。
     """
 
     def __init__(self, config: IngestConfig | None = None, *,

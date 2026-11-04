@@ -18,7 +18,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Optional
 
-from atelier_core.core import logger
+from atelier_runtime import logger
 from ..base import BaseModel
 
 VAD_FRAME = 512              # silero 16kHz 帧长(样本)≈32ms

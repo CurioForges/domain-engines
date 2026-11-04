@@ -8,7 +8,7 @@ import os
 import threading
 from typing import Any, Callable, Optional
 
-from atelier_core.core import logger
+from atelier_runtime import logger
 
 from .envs import _SPAWN_EXEC_LOCK, _rebind_site_packages, env_paths
 from .gates import _current_cancel, heavy_inference_scope

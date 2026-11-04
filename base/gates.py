@@ -8,9 +8,9 @@ import threading
 from typing import Callable
 
 # ── 重推理运行时闸(三档约束的第一档:当场拒绝)─────────────────────────────────
-# 静态执法(test_import_discipline)拦"代码里写了越界 import";本闸拦"运行时真去载权重":
-# 重引擎(HEAVY_INFERENCE=True,由静态测试与"import 推理框架"的自动识别对拍,防漏标)
-# 只在管线上下文内允许 __enter__。上下文由 task 管线 runner 经 heavy_inference_scope() 打开。
+# 静态执法由内核检查器承担(`./runtime/atelier-kernel --check`,拦越界 import);本闸拦"运行时真去载权重":
+# 重引擎(HEAVY_INFERENCE=True,由引擎类的声明与"import 推理框架"的自动识别对拍,防漏标)
+# 只在管线上下文内允许 __enter__。该上下文由引擎自己的执行入口在批量子进程内打开(见 concurrent.py)。
 #
 # 语义=**进程级**"有管线在执行"(计数,支持嵌套),不是线程级:管线步内部合法地
 # 用线程池并行多卡(实录:S07 按 GPU 起 worker 进 IndexTTS,线程局部标记曾误拒
@@ -23,7 +23,7 @@ _heavy_gate_depth = 0
 
 @contextlib.contextmanager
 def heavy_inference_scope():
-    """管线执行上下文:仅 task 管线 runner 进入。进程级计数,嵌套安全。"""
+    """管线执行上下文:仅引擎执行入口在管线批次内打开。进程级计数,嵌套安全。"""
     global _heavy_gate_depth
     with _HEAVY_GATE_LOCK:
         _heavy_gate_depth += 1

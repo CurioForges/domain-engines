@@ -19,10 +19,10 @@ from __future__ import annotations
 import time
 from typing import Any, Optional
 
-from atelier_core.core import logger
+from atelier_runtime import logger
 
 from ...base import BaseModel, load_local_first
-from ._common import (LORA_FILE, OUTPUT_RESOLUTION, REPO, TR_MAX_MEMORY, TURBO_SIGMAS,
+from ._common import (LORA_FILE, LORA_REPO, OUTPUT_RESOLUTION, REPO, TR_MAX_MEMORY, TURBO_SIGMAS,
                       TURBO_STEPS, lora_dir, model_dir)
 
 
@@ -131,6 +131,9 @@ class QwenImage21DenoiseEngine(BaseModel):
         def _fetch() -> None:
             from huggingface_hub import snapshot_download
             snapshot_download(REPO, local_dir=str(model_dir()), ignore_patterns=["assets/*", "*.md"])
+            if self.turbo:
+                snapshot_download(LORA_REPO, local_dir=str(lora_dir()),
+                                  allow_patterns=[LORA_FILE, "scheduler/*"])
 
         pipe = load_local_first(_load, fetch=_fetch, desc="Qwen-Image-2.1 去噪")
         pipe.set_progress_bar_config(disable=True)

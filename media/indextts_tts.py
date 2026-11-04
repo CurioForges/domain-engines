@@ -7,7 +7,7 @@ import threading
 from pathlib import Path
 from typing import Optional
 
-from atelier_core.core import logger
+from atelier_runtime import logger
 
 from ..base import BaseModel, load_local_first
 
@@ -80,6 +80,7 @@ class IndexTTSEngine(BaseModel):
       job_id、attempt、step 为可选审计字段。模型依赖与权重在实际调用时检查。
     """
     HEAVY_INFERENCE = True   # 载权重上 GPU:仅管线上下文可用(base 闸 + 纪律测试对拍)
+    VRAM_GB = 10.0           # 实测 <10G(权重约 10.3G 磁盘,s2mel/bigvgan/wav2vec 组合加载);< 单卡容量
     # 专属依赖环境:子进程跑在 .venvs/indextts(上游 uv.lock 原样,见 requirements-indextts.txt),与主环境语音链解耦。
     # ⚠ 本模块顶层**不得 import 任何重依赖**(numpy/soundfile/torch 都算):spawn 子进程反序列化引擎类时会先 import
     # 本模块,这一步早于换 site-packages,顶层 import 的包会从**主环境**加载并钉死(实测:主环境 torch 2.5.1 抢先载入,
@@ -266,8 +267,8 @@ class IndexTTSEngine(BaseModel):
         def _load():
             if not cfg_path.exists():
                 raise FileNotFoundError(f"IndexTTS-2.5 主权重未找到: {cfg_path}")
-            # 辅助模型(w2v-bert-2.0 / campplus / bigvgan)由 infer_v2_5 的 ensure_models_available()
-            # 按文件存在性判断:本地齐则直载,缺则补下到 model_dir/hf_cache(离线时补下即抛 → 进兜底)。
+            # 辅助模型由 infer_v2_5 的统一准备入口校验实际权重并补齐，
+            # 在 GPU 模型创建前处理半成品目录；目录存在不代表模型已就绪。
             with self._quiet_wetext_loggers():
                 return IndexTTS2(
                     cfg_path=str(cfg_path),

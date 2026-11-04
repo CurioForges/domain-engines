@@ -28,7 +28,7 @@ import re
 from typing import Any
 
 from .llm_base import ollama_host
-from atelier_core.core import logger
+from atelier_runtime import logger
 from ..base import BaseModel
 
 _CATS = ("科技", "国际", "财经", "体育", "文娱", "社会", "科学", "其他")
@@ -37,7 +37,7 @@ _SYSTEM = "你是资讯简报主编。只输出 JSON,不要任何解释或 markd
 
 
 def _cfg(settings: dict | None = None) -> dict:
-    """选题参数:调用方注入(task 域设置仓),键与默认值同旧 config 读取逻辑。"""
+    """选题参数:调用方注入(管线按任务参数传入),键与默认值同旧 config 读取逻辑。"""
     c = settings or {}
     return {"pick": int(c.get("pick_count") or 7),
             "cap": int(c.get("category_cap") or 2),

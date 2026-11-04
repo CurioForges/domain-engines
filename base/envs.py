@@ -1,11 +1,11 @@
-"""已发布执行环境的路径解析；同环境进程池兼容构件。缺环境显式失败。"""
+"""执行环境按需构建与路径解析；同环境进程池兼容构件。"""
 
 from __future__ import annotations
 
 import threading
 from pathlib import Path
 
-from atelier_core.core import logger
+from atelier_runtime import logger
 
 # set_executable 是 spawn 模块的全局状态(非 per-context),跨环境 spawn 须在此锁内设置+还原
 _SPAWN_EXEC_LOCK = threading.Lock()
@@ -15,11 +15,11 @@ _ENV_BUILD_LOCK = threading.Lock()
 
 
 def _resolve_env(env: str) -> tuple[str, str] | None:
-    from domains.engines.environments.profiles import python_for
-    try:
-        py = python_for(env)
-    except RuntimeError:
-        return None
+    from domains.engines.environments.profiles import ensure_python
+    py = ensure_python(env, emit=lambda message: logger.info(message, component='Environment'))
+    windows_sites = py.parent.parent / 'Lib/site-packages'
+    if windows_sites.is_dir():
+        return str(py), str(windows_sites)
     sites = list(py.parent.parent.glob('lib/python*/site-packages'))
     return (str(py), str(sites[0])) if sites else None
 

@@ -91,6 +91,7 @@ DECODE_TILING_MP = 2.0
 # (基座 shift_terminal=0.02 会毁掉最后一步)+ LoRA scale 1.0 + 不 fuse(合并进 bf16 有损)。
 # **加步数没用**:低噪三节点是训练落点,动了每张图都明显变软;7 步也只是"marginally sharper"。
 LORA_SUBDIR = "lora_viggle_turbo"
+LORA_REPO = "Viggle/Qwen-Image-2.1-viggle-turbo"
 LORA_FILE = "Qwen-Image-2.1-viggle-turbo-v0.2.1-6step-lora-r256.safetensors"
 TURBO_STEPS = 6
 TURBO_SIGMAS = [1.0, 0.9375, 0.875, 0.75, 0.5, 0.25]
