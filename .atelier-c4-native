@@ -1,0 +1,6 @@
+# 引擎内部资产与工具，不属于跨域业务对象，豁免 C4 静态门禁。
+# 模型权重下载/校验、环境构建、探测工具、webui 示例读取均为原生 I/O。
+environments/**
+tools/**
+base/weights.py
+media/indextts/webui.py
