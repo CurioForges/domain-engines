@@ -40,6 +40,8 @@ You may execute one of the following functions:
 > Return to the browser home page.
 - PressEnter()
 > Perform an Enter key action.
+- Upload(file='path')
+> Upload a file after clicking the page's upload control. The click result lists the available files; call Upload with one of them.
 - Hover(point=(x1,y1))
 > Perform a hover action at the specified screen coordinate. This can be used to reveal additional information or options, such as tooltips, dropdown menus, etc. Valid coordinates range from the top-left corner (0, 0) to the bottom-right corner (999, 999).
 - DoubleClick(point=(x1,y1))
@@ -48,6 +50,8 @@ You may execute one of the following functions:
 > Press combination keys. Keys with comma and wrap each key in single quotes. Do not use more than 3 keys in one Hotkey action. Use `Hotkey(keys=('ctrl', 'tab'))` for the next browser tab or add `shift` for the previous tab.
 - SelectOption(index=3)
 > Choose an option from the last clicked native HTML select element. Use this only when the current user message provides an explicit native select option list. Do not use keyboard navigation hotkeys for native select dropdowns. For custom dropdowns or visible menu items in the screenshot, click the visible option directly.
+
+For file uploads, first `Click` the page's upload control. Its result contains `status: "awaiting_selection"` and the available file list. On the immediately following turn, inspect that list and call `Upload(file='...')` with one of the listed files; never guess a file that is not listed and never try to operate a native file chooser.
 
 ### Instruction
 - Today is {current_date}.

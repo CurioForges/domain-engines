@@ -64,7 +64,7 @@ def _ingest_fields():
     return result
 
 async def _legacy(sdk, category):
-    rows = await sdk.storage_query_async(category=category, limit=2)
+    rows = await sdk.storage_query(category=category, limit=2)
     if len(rows['items']) > 1: raise ValueError(category + ' 设置必须只有一条')
     return dict(rows['items'][0]['data']) if rows['items'] else {}
 

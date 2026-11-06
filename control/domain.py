@@ -269,7 +269,7 @@ class EngineDomain:
             self.settings_locations.update(result.get('locations',{}))
         location=self.settings_locations.get(section_id)
         if not location:raise RuntimeError(f'Web 未返回 {section_id} 设置的存储位置')
-        result=await self.sdk.storage_query_async(domain=location['domain'],category=location['category'],
+        result=await self.sdk.storage_query(domain=location['domain'],category=location['category'],
                                                   record_id=location['record_id'],limit=1)
         if len(result['items']) != 1:raise RuntimeError(f'Web 设置记录不存在: {section_id}')
         return result['items'][0]['data']
@@ -372,7 +372,7 @@ class EngineDomain:
         try:
             self.sdk.telemetry.emit('engines.execution', state, tags={'call_id': call_id})
         except Exception as error:
-            self.sdk.logger.warning('执行阶段观察发送失败 type=%s', type(error).__name__, component='Worker')
+            self.sdk.logger.warn(f'执行阶段观察发送失败 type={type(error).__name__}', component='Worker')
 
     def _worker_events(self, call_id, loop, record=None, on_progress=None):
         def event(message):
@@ -450,15 +450,15 @@ class EngineDomain:
                 last_error = error
                 if attempt < 19:
                     await asyncio.sleep(0.5)
-        self.sdk.logger.warning('Pipeline 能力快照启动推送失败: %s', last_error,
-                                layer='ENGINES', component='Capabilities')
+        self.sdk.logger.warn(f'Pipeline 能力快照启动推送失败: {last_error}',
+                             layer='ENGINES', component='Capabilities')
 
     def catalog(self, msg):
         """查询引擎处理器地址与源码文档注释；介绍原样传递，不在注册时拼接接口文本。"""
         return {'engines': [item.public() for item in self.engines.values()], 'inference_concurrency': 1}
 
     async def records(self, **filters):
-        data = await self.sdk.storage_query_async(category='engines_invocations', limit=2000, **filters)
+        data = await self.sdk.storage_query(category='engines_invocations', limit=2000, **filters)
         if len(data['items']) >= 2000:
             raise RuntimeError('调用审计查询超过当前窗口，请缩小查询范围')
         return [item['data'] for item in data['items']]
@@ -483,7 +483,7 @@ class EngineDomain:
         return {'cancel_requested': bool(entry)}
 
     async def save(self, call_id, record):
-        await self.sdk.storage_insert_async(call_id, 'engines_invocations', record, upsert=True)
+        await self.sdk.storage_insert(call_id, 'engines_invocations', record, upsert=True)
 
     async def invoke(self, declaration, msg):
         """引擎入口:按 op 分派四种操作(load / infer / unload / batch)。
@@ -527,8 +527,8 @@ class EngineDomain:
         if declaration.handler in warned:
             return
         warned.add(declaration.handler)
-        self.sdk.logger.warning('引擎 %s 已弃用：%s', declaration.handler, declaration.deprecated,
-                                component=declaration.handler, layer='ENGINES')
+        self.sdk.logger.warn(f'引擎 {declaration.handler} 已弃用：{declaration.deprecated}',
+                             component=declaration.handler, layer='ENGINES')
 
     async def _execute(self, declaration, msg, call_id, data, *, mode, session=None):
         init, args, kwargs = data.get('init', {}), data.get('args', []), data.get('kwargs', {})
@@ -826,12 +826,12 @@ class EngineDomain:
                 await self._session_unload(key)
                 self.sdk.logger.info(f'自动卸载引擎会话 {key[1]}：{reason}', component=key[1], layer='ENGINES')
             except Exception as error:  # noqa: BLE001
-                self.sdk.logger.warning(f'{reason}，自动卸载 {key[1]} 失败：{error}', component=key[1], layer='ENGINES')
+                self.sdk.logger.warn(f'{reason}，自动卸载 {key[1]} 失败：{error}', component=key[1], layer='ENGINES')
 
     async def boot(self):
         from domains.engines.control.settings_registration import register_settings
         self.settings_registration = asyncio.create_task(register_settings(self.sdk), name='settings-registration')
-        self.settings_registration.add_done_callback(lambda task: self.sdk.logger.error('设置注册失败: %s', task.exception(), layer='ENGINES', component='Settings') if not task.cancelled() and task.exception() else None)
+        self.settings_registration.add_done_callback(lambda task: self.sdk.logger.error(f'设置注册失败: {task.exception()}', layer='ENGINES', component='Settings') if not task.cancelled() and task.exception() else None)
         for status in ('queued', 'running'):
             for record in await self.records(filter={'status': status}):
                 finished_at = time.time()

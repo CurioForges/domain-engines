@@ -69,6 +69,8 @@ def parse_prediction(prediction):
         kind = 'long_press'; inputs['duration'] = args.get('duration', 20)
     elif name == 'selectoption':
         kind = 'select_option'; inputs['index'] = int(args['index'])
+    elif name == 'upload':
+        kind = 'upload'; inputs['file'] = str(args.get('file', ''))
     else:
         raise ValueError('UI-Venus 未接入的原生浏览器动作：' + name)
     return [{'name': name, 'arguments': args}], [{'action_type': kind,

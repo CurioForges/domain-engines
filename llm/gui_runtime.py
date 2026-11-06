@@ -32,9 +32,9 @@ def frame_messages(instruction, current, history, system, read_image=read_screen
 class Qwen35GuiEngine(BaseModel):
     """Common GPU runtime, not a standalone registered engine."""
 
-    # 生成预算上限：典型 GUI 动作在 500 token 内收尾；没有上限时模型会偶发写成几千 token 的"探索"，
-    # 单次调用从 ~1 分钟拖到 ~10 分钟。默认 1024（典型值的 2 倍），可用环境变量覆盖。
-    MAX_NEW_TOKENS = int(os.environ.get('ATELIER_GUI_MAX_NEW_TOKENS', '1024'))
+    # 生成预算上限：典型 GUI 动作在 500 token 内收尾；但真实页面上下文会写出 1000+ token 的推理，
+    # 上限太小会把 <action> 截掉导致解析失败。默认 2048，可用环境变量覆盖。
+    MAX_NEW_TOKENS = int(os.environ.get('ATELIER_GUI_MAX_NEW_TOKENS', '2048'))
 
     @abstractmethod
     def _messages_for(self, instruction, current, history, system=None):
@@ -152,7 +152,11 @@ class Qwen35GuiEngine(BaseModel):
             self._prefix = None
         prediction = self.processor.batch_decode(torch.tensor([generated], device=device),
             skip_special_tokens=True, clean_up_tokenization_spaces=False)[0]
-        calls, actions = self._parse_prediction(prediction)
+        try:
+            calls, actions = self._parse_prediction(prediction)
+        except Exception:  # noqa: BLE001 - 保留原始输出片段，便于判断是截断还是格式错误
+            self.sdk_logger_warning(f'模型输出无法解析（生成 {len(generated)} token，{len(prediction)} 字符）：尾部 {prediction[-200:]!r}')
+            raise
         return {'prediction': prediction, 'nativeToolCalls': calls, 'parsedPredictions': actions,
                 'protocol': self.PROTOCOL, 'model': self.MODEL_ID, 'revision': self.MODEL_REVISION,
                 'screenContext': {'width': image.width, 'height': image.height, 'scaleFactor': scale_factor}}
