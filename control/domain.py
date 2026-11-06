@@ -74,6 +74,7 @@ class EngineDomain:
         self.session_lock = asyncio.Lock()
         # 最近一次 Kernel 域状态快照：用于判断来源域当前代际（instance_id）。
         self.domain_state = None
+        self.pipelines_instance = None
         self.loop = None
         self.ready = False
         self.stopping = False
@@ -849,6 +850,10 @@ class EngineDomain:
                                 'stage': 'failed', 'stage_at': finished_at})
         self.owner_epoch = await self._runtime_epoch()
         self.ready = True
+        try:
+            await self.sdk.subscribe_observer()
+        except Exception as error:  # noqa: BLE001 - 观察流不可用不阻塞启动
+            self.sdk.logger.warn(f'订阅域状态事件失败，管线域重连补推不可用: {error}', layer='ENGINES', component='Capabilities')
         self._watch_domain_state()
         self.capability_publisher = asyncio.create_task(
             self._publish_capabilities_on_start(), name='engine-capability-publisher')
@@ -868,6 +873,14 @@ class EngineDomain:
                 if loop is None or loop.is_closed():
                     return
                 loop.call_soon_threadsafe(lambda: asyncio.ensure_future(self._prune_sessions(details)))
+                pipelines = next((item for item in (details.get('domains') or [])
+                                  if item.get('domain_id') == 'pipelines'), None)
+                if pipelines and str(pipelines.get('status', '')).lower() == 'active':
+                    instance = str(pipelines.get('instance_id'))
+                    if self.pipelines_instance != instance:
+                        # 消费者重连（重启/新上线）不会来问，这里补推一次能力快照。
+                        self.pipelines_instance = instance
+                        loop.call_soon_threadsafe(lambda: asyncio.ensure_future(self._publish_capabilities_on_start()))
             except Exception:  # noqa: BLE001
                 pass
 
