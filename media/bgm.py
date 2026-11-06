@@ -17,9 +17,10 @@
 
 from __future__ import annotations
 
+import logging
 from typing import Any
 
-from atelier_sdk import logger
+logger = logging.getLogger(__name__)
 
 
 class BgmEngine:
@@ -34,6 +35,5 @@ class BgmEngine:
     def infer(self, input_data: dict[str, Any] | None = None, **_ignored: Any) -> dict[str, Any]:
         """预留:目标 = 生成与成片等长的 BGM+SFX 音轨。当前返回无 BGM。"""
         dur = float((input_data or {}).get("duration") or 0.0)
-        logger.info("BgmEngine: 预留位(未生成 BGM),时长目标=%.1fs → 无垫乐", dur,
-                    layer="ENGINES", component="BgmEngine")
+        logger.info("BgmEngine: 预留位(未生成 BGM),时长目标=%.1fs → 无垫乐", dur, extra={'layer': "ENGINES", 'component': "BgmEngine"})
         return {"bgm_path": None, "duration": dur}

@@ -15,13 +15,14 @@
 """
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional, Union
 
 import numpy as np
 
-from atelier_sdk import logger
+logger = logging.getLogger(__name__)
 from ..base import BaseModel, fetch_gdrive, load_local_first, models_dir
 
 _INPUT_SR = 16000
@@ -209,8 +210,7 @@ class SpeechSegmentEngine(BaseModel[list]):
             lambda: Wav2Vec2FeatureExtractor.from_pretrained(model_name, cache_dir=cache),
             desc="XLS-R 特征提取器")
         self._model_source = str(ckpt_path)
-        logger.info("SHAS 载入:骨干=%s(留 %d 层)分类头 %d 层", model_name, keep, n_tl,
-                    layer="ENGINES", component="SpeechSegment")
+        logger.info("SHAS 载入:骨干=%s(留 %d 层)分类头 %d 层", model_name, keep, n_tl, extra={'layer': "ENGINES", 'component': "SpeechSegment"})
 
     # ── 推理:整轨 → 段 ──────────────────────────────────────────────────────────
     def _infer_impl(self, input_data: Union[str, Path, np.ndarray], *,
@@ -239,9 +239,7 @@ class SpeechSegmentEngine(BaseModel[list]):
                for s in segs if s.duration >= self._NOISE_MIN]
         out.sort()
         n_over = sum(1 for a, b in out if b - a >= max_dur)
-        logger.info("SHAS 切分:%.0fs → %d 段(max=%.0fs min=%.1fs %s,超长保留 %d 段)", y.shape[0] / _INPUT_SR,
-                    len(out), max_dur, min_dur, "非严格" if not_strict else "严格", n_over,
-                    layer="ENGINES", component="SpeechSegment")
+        logger.info("SHAS 切分:%.0fs → %d 段(max=%.0fs min=%.1fs %s,超长保留 %d 段)", y.shape[0] / _INPUT_SR, len(out), max_dur, min_dur, "非严格" if not_strict else "严格", n_over, extra={'layer': "ENGINES", 'component': "SpeechSegment"})
         return out
 
     def _frame_probs(self, y: np.ndarray) -> np.ndarray:

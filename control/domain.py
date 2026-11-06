@@ -12,6 +12,8 @@ import time
 from pathlib import Path
 
 from atelier_sdk import AtelierDomain
+
+logger = logging.getLogger(__name__)
 from domains.engines.execution.worker_client import WorkerSession
 from domains.engines.execution.cancellation import Cancellation, ExecutionCancelled, execution_slot
 from domains.engines.control.catalog import discover
@@ -64,7 +66,7 @@ class _Session:
 
 class EngineDomain:
     def __init__(self, sdk=None, catalog=None):
-        self.sdk = sdk or AtelierDomain(domain='engines')
+        self.sdk = sdk or AtelierDomain('engines')
         self.engines = discover() if catalog is None else catalog
         self.execution = asyncio.Lock()
         self.active = {}
@@ -77,13 +79,13 @@ class EngineDomain:
         self.stopping = False
         self.owner_epoch = None
         self.capability_revision = 1
+        from domains.engines.base import kernel_logging
+        from domains.engines.base.model import BaseModel
+        kernel_logging.install(self.sdk)   # 本进程 stdlib 日志 → 内核；子进程走自己的 sink
+        BaseModel.sdk = self.sdk           # 模型池/子进程中继线程用它把记录交回内核
         self.capability_publisher = None
         self.settings_locations = {}
         self.data = EngineData(Path.cwd() / 'data' / 'engine-artifacts')
-        # Existing model workers already reinject their structured logs into this logger.
-        from atelier_sdk import logger
-        logger.detach_console()
-        self.sdk.attach_stdlib_logging()   # 第三方库 → 内核；模块日志器走 domain._emit_log
         for name, fn in [('ping', self.ping), ('catalog', self.catalog),
                          ('consumer_ready', self.consumer_ready),
                          ('inspect', self.inspect), ('cancel', self.cancel)]:
@@ -335,13 +337,14 @@ class EngineDomain:
 
     def _worker_event(self, event):
         if event['event'] == 'log':
-            from atelier_sdk import logger
             record = event['record']
+            from domains.engines.base import kernel_logging
             if record.get('ephemeral'):
-                self.sdk.logger.progress(record.get('message', ''),
-                    **{key: record[key] for key in ('key', 'frac', 'waiting', 'done', 'layer', 'component') if key in record})
+                method, message, fields = kernel_logging.normalize(record)
+                fields['ephemeral'] = True
+                getattr(self.sdk.logger, 'info')(message, **fields)
             else:
-                logger.reinject(record)
+                kernel_logging.emit(self.sdk, record)
 
     async def _execution_stage(self, call_id, event, record=None):
         entry = self.active[call_id]
@@ -362,15 +365,16 @@ class EngineDomain:
         log_state = entry['log_state']
         if terminal or stage not in _STAGE_PROGRESS_VISIBLE:
             if log_state.pop('progress_open', False):
-                self.sdk.logger.progress('', key=f'call:{call_id}',
-                                         waiting=False, done=True, component=component)
+                self.sdk.logger.info('', ephemeral=True, key=f'call:{call_id}',
+                                     waiting=False, done=True, component=component)
         else:
             log_state['progress_open'] = True
-            self.sdk.logger.progress(f'引擎执行阶段 {stage}', key=f'call:{call_id}',
-                                     waiting=True, component=component)
+            self.sdk.logger.info(f'引擎执行阶段 {stage}', ephemeral=True, key=f'call:{call_id}',
+                                 waiting=True, component=component)
         # Best-effort observation; durable invocation records own the authoritative snapshot.
         try:
-            self.sdk.telemetry.emit('engines.execution', state, tags={'call_id': call_id})
+            self.sdk.logger.debug(f'引擎执行阶段 {stage}', console_only=True, component='Worker',
+                                  call_id=call_id, stage=stage)
         except Exception as error:
             self.sdk.logger.warn(f'执行阶段观察发送失败 type={type(error).__name__}', component='Worker')
 
@@ -404,7 +408,7 @@ class EngineDomain:
                                for call_id, entry in list(self.active.items())]}
 
     async def _runtime_epoch(self):
-        info = await self.sdk.runtime.get_domain('engines', timeout=5)
+        info = (await self.sdk.query_runtime(domain='engines')).get('domain')
         if not info or info.get('status') != 'Active':
             raise RuntimeError('Kernel Runtime 未确认 engines 域 Active')
         instance_id = info.get('instance_id')
@@ -426,6 +430,10 @@ class EngineDomain:
     async def _send_capabilities(self):
         if not self.ready or not self.owner_epoch:
             raise RuntimeError('engines 尚未完成能力快照初始化')
+        # 存在性只看内核元数据：管线域没在运行时不发业务消息（不产生 target_invalid）。
+        owner = (await self.sdk.query_runtime(domain='pipelines')).get('domain')
+        if not owner or owner.get('status') != 'Active':
+            return {'skipped': 'pipelines_not_running'}
         return (await self.sdk.request(
             'pipelines.engine_capability_snapshot', 'Durable',
             data=self._capability_snapshot(), timeout=10,
@@ -627,8 +635,9 @@ class EngineDomain:
                     record['completed_items'] = done
                     entry['log_state']['completed_items'] = done
                     entry['log_state']['progress_open'] = True
-                    self.sdk.logger.progress(f'批量执行 {done}/{total}', key=f'call:{call_id}',
-                                             frac=done/total, component=declaration.handler)
+                    self.sdk.logger.info(f'批量执行 {done}/{total}', ephemeral=True,
+                                         key=f'call:{call_id}', frac=done/total,
+                                         component=declaration.handler)
                     if progress is not None:
                         fraction=progress['start']+(progress['end']-progress['start'])*done/total
                         asyncio.run_coroutine_threadsafe(self.sdk.request(progress['target'],'Volatile',data={
@@ -797,7 +806,7 @@ class EngineDomain:
         if instance is not None:
             return instance
         try:
-            info = await self.sdk.runtime.get_domain(domain_id, timeout=5)
+            info = (await self.sdk.query_runtime(domain=domain_id)).get('domain')
         except Exception:  # noqa: BLE001 - 取不到代际时退化为只按域判活
             return None
         value = (info or {}).get('instance_id')

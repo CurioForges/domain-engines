@@ -1,6 +1,7 @@
 """Single protocol boundary for chat, vision, embeddings and local model lifecycle."""
 from __future__ import annotations
 
+import logging
 import base64
 import ipaddress
 import mimetypes
@@ -12,7 +13,7 @@ from pathlib import Path
 import time
 from urllib.parse import urlsplit, urlunsplit
 
-from atelier_sdk import logger
+logger = logging.getLogger(__name__)
 
 
 def endpoint(host):
@@ -117,8 +118,7 @@ class LLMClient:
                                       event_hooks={'request': [self._request_timeout],
                                                    'response': [self._remember_headers]}), timeout=timeout, max_retries=0)
         self.base_url = base if self.native else compatible
-        logger.info('LLM 接口 protocol=%s endpoint=%s local_unload=%s', self.protocol, self.base_url,
-                    self.native, layer='ENGINES', component='LLMClient')
+        logger.info('LLM 接口 protocol=%s endpoint=%s local_unload=%s', self.protocol, self.base_url, self.native, extra={'layer': 'ENGINES', 'component': 'LLMClient'})
 
     def prepare(self, model, *, embedding=False):
         if not self.native:
@@ -224,9 +224,7 @@ class LLMClient:
                         status = getattr(error, 'status_code', None)
                         if status is None:
                             status = getattr(getattr(error, 'response', None), 'status_code', None)
-                        logger.warning('LLM 重试 protocol=%s next_attempt=%s/%s reason=%s status=%s wait=%.2fs',
-                            self.protocol, attempt + 2, self._retry_attempts, type(error).__name__, status, delay,
-                            layer='ENGINES', component='LLMClient')
+                        logger.warning('LLM 重试 protocol=%s next_attempt=%s/%s reason=%s status=%s wait=%.2fs', self.protocol, attempt + 2, self._retry_attempts, type(error).__name__, status, delay, extra={'layer': 'ENGINES', 'component': 'LLMClient'})
                         self._wait_retry(delay)
                         break
         finally:
@@ -313,10 +311,9 @@ class LLMClient:
                            for name in running for candidate in names):
                     return
                 time.sleep(0.5)
-            logger.warning('Ollama 卸载等待超时 model=%s', model or 'all', layer='ENGINES', component='LLMClient')
+            logger.warning('Ollama 卸载等待超时 model=%s', model or 'all', extra={'layer': 'ENGINES', 'component': 'LLMClient'})
         except Exception as error:
-            logger.warning('Ollama 卸载失败 type=%s status=%s', type(error).__name__,
-                           getattr(error, 'status_code', None), layer='ENGINES', component='LLMClient')
+            logger.warning('Ollama 卸载失败 type=%s status=%s', type(error).__name__, getattr(error, 'status_code', None), extra={'layer': 'ENGINES', 'component': 'LLMClient'})
 
     def close(self, model):
         try:

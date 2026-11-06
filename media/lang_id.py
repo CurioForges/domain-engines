@@ -12,10 +12,11 @@
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 from typing import Optional, Union
 
-from atelier_sdk import logger
+logger = logging.getLogger(__name__)
 from ..base import BaseModel, load_local_first, models_dir
 
 
@@ -76,8 +77,7 @@ class LangIdEngine(BaseModel):
 
         def _fetch() -> None:
             # HF 仓 gated,改经 NeMo from_pretrained 走 NGC(公开)拉取后另存为规范 .nemo。
-            logger.info("AmberNet LID 经 NeMo from_pretrained(NGC)下载…",
-                        layer="ENGINES", component="LangId")
+            logger.info("AmberNet LID 经 NeMo from_pretrained(NGC)下载…", extra={'layer': "ENGINES", 'component': "LangId"})
             nemo_path.parent.mkdir(parents=True, exist_ok=True)
             EncDecSpeakerLabelModel.from_pretrained("langid_ambernet").save_to(str(nemo_path))
 

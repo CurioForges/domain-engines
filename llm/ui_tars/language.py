@@ -1,6 +1,7 @@
 """UI-TARS language generation, independent from the released visual worker."""
+import logging
 from domains.engines.base import BaseModel
-from atelier_sdk import logger
+logger = logging.getLogger(__name__)
 
 
 def language_model_class(dtype):
@@ -68,7 +69,7 @@ class UITarsLanguageEngine(BaseModel):
         if any(device in ('cpu', 'disk') for device in mapping.values()):
             raise RuntimeError('UI-TARS语言阶段均衡分片无法放入GPU，拒绝CPU/disk推理')
         del empty
-        logger.info('语言阶段均衡分片 %s', mapping, layer='ENGINES', component=type(self).__name__)
+        logger.info('语言阶段均衡分片 %s', mapping, extra={'layer': 'ENGINES', 'component': type(self).__name__})
         self.model = cls.from_pretrained(str(snapshot), torch_dtype=dtype, device_map=mapping,
                                         attn_implementation='sdpa', local_files_only=True,
                                         use_safetensors=True,
@@ -92,9 +93,7 @@ class UITarsLanguageEngine(BaseModel):
         free = {device: torch.cuda.mem_get_info(device)[0] for device in kv_bytes}
         input_tokens = inputs['input_ids'].shape[1]
         max_new_tokens = generation_budget(config.max_position_embeddings, input_tokens, kv_bytes, free)
-        logger.info('自动生成预算：输入=%s，上下文=%s，最大输出=%s',
-                    input_tokens, config.max_position_embeddings, max_new_tokens,
-                    layer='ENGINES', component=type(self).__name__)
+        logger.info('自动生成预算：输入=%s，上下文=%s，最大输出=%s', input_tokens, config.max_position_embeddings, max_new_tokens, extra={'layer': 'ENGINES', 'component': type(self).__name__})
         self.model.model.visual.features = features
         device = self.model.get_input_embeddings().weight.device
         inputs = {key: value.to(device) for key, value in inputs.items()}

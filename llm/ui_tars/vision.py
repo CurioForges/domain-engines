@@ -1,6 +1,8 @@
 """UI-TARS visual encoding, with its own BaseModel worker lifecycle."""
+import logging
 import json
 from domains.engines.base import BaseModel
+logger = logging.getLogger(__name__)
 
 
 class UITarsVisionEngine(BaseModel):
@@ -45,10 +47,8 @@ class UITarsVisionEngine(BaseModel):
 
     def _infer_impl(self, pixel_values, image_grid_thw):
         import torch
-        from atelier_sdk import logger
         sizes = image_grid_thw.prod(dim=-1).tolist()
-        logger.info('逐图视觉编码：保留全部 %s 张截图及原始顺序', len(sizes),
-                    layer='ENGINES', component=type(self).__name__)
+        logger.info('逐图视觉编码：保留全部 %s 张截图及原始顺序', len(sizes), extra={'layer': 'ENGINES', 'component': type(self).__name__})
         features = []
         with torch.inference_mode():
             for pixels, grid in zip(pixel_values.split(sizes), image_grid_thw.split(1)):

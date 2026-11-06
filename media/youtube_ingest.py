@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import logging
 import contextlib
 import json
 import os
@@ -26,7 +27,7 @@ from typing import Any, Callable, Optional
 
 import yt_dlp
 
-from atelier_sdk import logger
+logger = logging.getLogger(__name__)
 from .ffmpeg_tools import FfmpegTools
 
 _COMPONENT = "YouTubeIngest"
@@ -79,37 +80,31 @@ class _YtDlpLogger:
             return  # PO Token 提示是已知无害噪音
         if "Failed to download m3u8" in msg:
             return  # HLS 清单超时是已知无害噪音,yt-dlp 会回退 DASH
-        logger.warning("yt-dlp: %s", msg, layer=_LAYER, component=_COMPONENT)
+        logger.warning("yt-dlp: %s", msg, extra={'layer': _LAYER, 'component': _COMPONENT})
 
     def error(self, msg: str) -> None:
-        logger.error("yt-dlp: %s", msg, layer=_LAYER, component=_COMPONENT)
+        logger.error("yt-dlp: %s", msg, extra={'layer': _LAYER, 'component': _COMPONENT})
 
 
 def _log_ytdlp_cookie_troubleshoot(exc: BaseException) -> None:
     """已知 Cookie 相关错误时给出可操作的下一步提示。"""
     msg = str(exc).lower()
     if "dpapi" in msg or "failed to decrypt" in msg:
-        logger.warning(
-            "yt-dlp 无法解密 Chrome Cookie(Windows DPAPI)。常见原因:用管理员身份运行了"
+        logger.warning("yt-dlp 无法解密 Chrome Cookie(Windows DPAPI)。常见原因:用管理员身份运行了"
             "终端/服务、或与登录 Chrome 的 Windows 用户不一致。请改用 cookie_file:导出 "
             "Netscape 格式 cookies.txt,或在与平时使用 Chrome 相同的非管理员终端里运行。"
-            "详见 https://github.com/yt-dlp/yt-dlp/issues/10927",
-            layer=_LAYER, component=_COMPONENT)
+            "详见 https://github.com/yt-dlp/yt-dlp/issues/10927", extra={'layer': _LAYER, 'component': _COMPONENT})
     elif "could not copy" in msg and "cookie" in msg:
-        logger.warning(
-            "yt-dlp 无法复制浏览器 Cookie 库(通常因 Chrome 正在运行占用文件)。"
-            "请完全退出 Chrome 后重试,或改用 cookie_file。",
-            layer=_LAYER, component=_COMPONENT)
+        logger.warning("yt-dlp 无法复制浏览器 Cookie 库(通常因 Chrome 正在运行占用文件)。"
+            "请完全退出 Chrome 后重试,或改用 cookie_file。", extra={'layer': _LAYER, 'component': _COMPONENT})
 
 
 def _log_ytdlp_format_troubleshoot(exc: BaseException) -> None:
     if "requested format is not available" not in str(exc).lower():
         return
-    logger.warning(
-        "yt-dlp 报告「没有可用格式」(可能源本身无 1080p,或策略阶梯全被拒):"
+    logger.warning("yt-dlp 报告「没有可用格式」(可能源本身无 1080p,或策略阶梯全被拒):"
         "请检查 Cookie / JS 运行时(EJS) / PO Token;"
-        "见 https://github.com/yt-dlp/yt-dlp/wiki/EJS 与 PO-Token-Guide。",
-        layer=_LAYER, component=_COMPONENT)
+        "见 https://github.com/yt-dlp/yt-dlp/wiki/EJS 与 PO-Token-Guide。", extra={'layer': _LAYER, 'component': _COMPONENT})
 
 
 def _pick_thumbnail_url(thumbnails: list[Any] | None) -> str | None:
@@ -295,8 +290,7 @@ class YouTubeIngest:
                 total_disp = self._fmt_bytes(total) if total > 0 else "?"
                 msg = (f"下载中 {frac * 100:5.1f}% {self._fmt_bytes(downloaded)}/{total_disp} "
                        f"速度 {self._fmt_speed(d.get('speed'))}")
-                logger.progress(msg, layer=_LAYER, component=self._component,
-                                key=key, frac=min(frac, 0.999))
+                logger.info(msg, extra={'ephemeral': True, 'layer': _LAYER, 'component': self._component, 'key': key, 'frac': min(frac, 0.999)})
                 if progress is not None:
                     with contextlib.suppress(Exception):
                         progress(min(frac, 0.999), msg)
@@ -362,13 +356,11 @@ class YouTubeIngest:
             return run({**self._base_opts(no_cookies=True, player_client=player_client), **extra})
         fresh: str | None = None
         if self._cfg.cookie_refresher is not None:
-            logger.info("走登录兜底级 → 按需刷新 cookie url=%s", url,
-                        layer=_LAYER, component=self._component)
+            logger.info("走登录兜底级 → 按需刷新 cookie url=%s", url, extra={'layer': _LAYER, 'component': self._component})
             try:
                 fresh = self._cfg.cookie_refresher(url) or None
             except Exception as exc:  # noqa: BLE001
-                logger.warning("按需刷新 cookie 失败,沿用库中已有 err=%s", exc,
-                               layer=_LAYER, component=self._component)
+                logger.warning("按需刷新 cookie 失败,沿用库中已有 err=%s", exc, extra={'layer': _LAYER, 'component': self._component})
         with self._cookie_session(fresh) as ck:
             return run({**self._base_opts(cookie_override=ck, player_client=player_client), **extra})
 
@@ -376,7 +368,7 @@ class YouTubeIngest:
         """仅拉元数据,不下载音视频。返回常用字段见 :class:`YouTubeVideoMetadata`(详尽键见 ``raw``)。
 
         走与下载同一套策略阶梯(匿名默认 → 匿名广撒网 → 登录默认),逐级试到提取成功。"""
-        logger.debug("yt-dlp extract_info url=%s", url, layer=_LAYER, component=self._component)
+        logger.debug("yt-dlp extract_info url=%s", url, extra={'layer': _LAYER, 'component': self._component})
 
         def _extract(opts: dict[str, Any]) -> Any:
             with yt_dlp.YoutubeDL(opts) as ydl:  # type: ignore[arg-type]
@@ -396,8 +388,7 @@ class YouTubeIngest:
                 last_exc = RuntimeError("yt-dlp returned non-dict info")
             except Exception as exc:
                 last_exc = exc
-                logger.info("提取策略未命中 [%s] err=%s", _strat_name(no_cookies, pc), exc,
-                            layer=_LAYER, component=self._component)
+                logger.info("提取策略未命中 [%s] err=%s", _strat_name(no_cookies, pc), exc, extra={'layer': _LAYER, 'component': self._component})
         if last_exc is not None:
             _log_ytdlp_cookie_troubleshoot(last_exc)
             _log_ytdlp_format_troubleshoot(last_exc)
@@ -426,8 +417,7 @@ class YouTubeIngest:
         prog_key = out.name           # 临时进度行的稳定 key(前端按它原地刷新);= video_id.mp4
         t0 = time.time()
         op_id = uuid.uuid4().hex
-        logger.info("yt-dlp 开始下载 %s 目标=≤1440p 最高", out.name,
-                    layer=_LAYER, component=self._component, phase=f"download:start:{op_id}")
+        logger.info("yt-dlp 开始下载 %s 目标=≤1440p 最高", out.name, extra={'layer': _LAYER, 'component': self._component, 'phase': f"download:start:{op_id}"})
 
         def _dl_for(fs: str):
             def _run(opts: dict[str, Any]) -> None:
@@ -448,21 +438,14 @@ class YouTubeIngest:
                         self._run_session(no_cookies, pc, {}, _dl_for(fs), url)
                     except Exception as exc:
                         last_exc = exc
-                        logger.info("下载策略未命中 [%s%s] err=%s", _strat_name(no_cookies, pc),
-                                    "" if strict else "·降级", exc,
-                                    layer=_LAYER, component=self._component)
+                        logger.info("下载策略未命中 [%s%s] err=%s", _strat_name(no_cookies, pc), "" if strict else "·降级", exc, extra={'layer': _LAYER, 'component': self._component})
                         continue
                     resolved = self._resolve_output(out)
                     quality = self._probe_media_quality(resolved)
                     size_disp = self._fmt_bytes(resolved.stat().st_size) if resolved.exists() else "?"
                     if not strict:
-                        logger.warning("未取到 ≤1440p 可合并格式,降级取绝对最高可用 file=%s quality=%s",
-                                       resolved.name, quality,
-                                       layer=_LAYER, component=self._component)
-                    logger.info("yt-dlp 下载完成 file=%s size=%s quality=%s 策略=%s 耗时=%.1fs",
-                                resolved.name, size_disp, quality, _strat_name(no_cookies, pc),
-                                time.time() - t0,
-                                layer=_LAYER, component=self._component, phase=f"download:finish:{op_id}")
+                        logger.warning("未取到 ≤1440p 可合并格式,降级取绝对最高可用 file=%s quality=%s", resolved.name, quality, extra={'layer': _LAYER, 'component': self._component})
+                    logger.info("yt-dlp 下载完成 file=%s size=%s quality=%s 策略=%s 耗时=%.1fs", resolved.name, size_disp, quality, _strat_name(no_cookies, pc), time.time() - t0, extra={'layer': _LAYER, 'component': self._component, 'phase': f"download:finish:{op_id}"})
                     return resolved
             if last_exc is not None:
                 _log_ytdlp_cookie_troubleshoot(last_exc)
@@ -470,12 +453,11 @@ class YouTubeIngest:
                 raise last_exc
             raise RuntimeError("yt-dlp 下载失败:无可用策略")
         except BaseException:
-            logger.error("yt-dlp 下载中断或失败", layer=_LAYER, component=self._component,
-                         phase=f"download:fail:{op_id}")
+            logger.error("yt-dlp 下载中断或失败", extra={'layer': _LAYER, 'component': self._component, 'phase': f"download:fail:{op_id}"})
             raise
         finally:
             # 无论成败,清掉前端那条 live 进度行(黑匣子只留 start/finish 两条持久行)
-            logger.progress("", layer=_LAYER, component=self._component, key=prog_key, done=True)
+            logger.info("", extra={'ephemeral': True, 'layer': _LAYER, 'component': self._component, 'key': prog_key, 'done': True})
 
     @staticmethod
     def _resolve_output(out: Path) -> Path:
@@ -514,18 +496,14 @@ class YouTubeIngest:
                 FfmpegTools.convert_image(raw, out)  # 统一转真实 JPEG(webp/avif→jpg)
                 with contextlib.suppress(Exception):
                     raw.unlink()
-                logger.info("封面下载完成 file=%s (第%d次)", out.name, attempt,
-                            layer=_LAYER, component=self._component)
+                logger.info("封面下载完成 file=%s (第%d次)", out.name, attempt, extra={'layer': _LAYER, 'component': self._component})
                 return out
             except Exception as exc:
                 if attempt < retries:
-                    logger.warning("缩略图下载失败(第%d/%d次),%ds 后重试 err=%s",
-                                   attempt, retries, 3 * attempt, exc,
-                                   layer=_LAYER, component=self._component)
+                    logger.warning("缩略图下载失败(第%d/%d次),%ds 后重试 err=%s", attempt, retries, 3 * attempt, exc, extra={'layer': _LAYER, 'component': self._component})
                     time.sleep(3 * attempt)
                 else:
-                    logger.warning("缩略图下载失败(已试%d次),交调用方截帧兜底 err=%s",
-                                   retries, exc, layer=_LAYER, component=self._component)
+                    logger.warning("缩略图下载失败(已试%d次),交调用方截帧兜底 err=%s", retries, exc, extra={'layer': _LAYER, 'component': self._component})
         with contextlib.suppress(Exception):
             raw.unlink()
         return None

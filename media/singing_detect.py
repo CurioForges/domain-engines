@@ -23,11 +23,12 @@
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 from typing import Optional, Union
 
 
-from atelier_sdk import logger
+logger = logging.getLogger(__name__)
 from ..base import BaseModel, fetch_hf, load_local_first, models_dir
 
 # 目标类的 AudioSet mid(machine id)。**BEATs 微调头的输出顺序按 checkpoint['label_dict']**(官方文档:

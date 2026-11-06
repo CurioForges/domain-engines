@@ -16,9 +16,10 @@
 """
 from __future__ import annotations
 
+import logging
 from typing import Any, Optional, Union
 
-from atelier_sdk import logger
+logger = logging.getLogger(__name__)
 from ..base import BaseModel, load_local_first
 
 _DEFAULT_MODEL = "sat-12l-sm"
@@ -79,8 +80,7 @@ class SentenceSegmentEngine(BaseModel):
             sat.half().to(dev)                     # 官方 README 推荐 GPU 用法
         self.model = sat
         self._model_source = f"segment-any-text/{self.model_name}"
-        logger.info("SentenceSegmentEngine 就绪 model=%s dev=%s", self.model_name, dev,
-                    layer="ENGINES", component="SentenceSegment")
+        logger.info("SentenceSegmentEngine 就绪 model=%s dev=%s", self.model_name, dev, extra={'layer': "ENGINES", 'component': "SentenceSegment"})
 
     # ── 推理 ──────────────────────────────────────────────────────────────────
     def _infer_impl(  # type: ignore[override]

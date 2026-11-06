@@ -3,9 +3,10 @@
 推理期间不产 INFO 行(基类 infer:start/finish 配对卡片承载计时),周期进度降
 DEBUG(5s 节流)仅收尾一行 INFO 汇总;权重路径改 CWD 相对 checkpoints/rife/。)
 """
+import logging
 from ..base import BaseModel, models_dir
 from .ffmpeg_tool import FfmpegTool
-from atelier_sdk import logger
+logger = logging.getLogger(__name__)
 from typing import Any, Optional, Union
 from pathlib import Path
 import torch
@@ -156,12 +157,7 @@ class RifeEngine(BaseModel):
         # Triton 重编译（WSL2 下会死锁或大幅降速）。
         if self._warmup_video is not None and torch.cuda.is_available() and hasattr(torch, "compile"):
             self._precompile_workers()
-        logger.info(
-            "RIFE worker slots: %s active=%s devices=%s",
-            len(self._worker_slots), self._active_workers,
-            [s.device for s in self._worker_slots[: self._active_workers]],
-            layer="ENGINES", component="RifeEngine",
-        )
+        logger.info("RIFE worker slots: %s active=%s devices=%s", len(self._worker_slots), self._active_workers, [s.device for s in self._worker_slots[: self._active_workers]], extra={'layer': "ENGINES", 'component': "RifeEngine"})
 
     def _infer_impl(
         self,
@@ -193,10 +189,7 @@ class RifeEngine(BaseModel):
 
         if local_orig_dur <= 0:
             shutil.copy2(str(local_in), str(local_out))
-            logger.warning(
-                "RifeEngine: 源文件时长为 0，跳过插帧直接复制 path=%s", local_in,
-                layer="ENGINES", component="RifeEngine",
-            )
+            logger.warning("RifeEngine: 源文件时长为 0，跳过插帧直接复制 path=%s", local_in, extra={'layer': "ENGINES", 'component': "RifeEngine"})
             return {
                 "output": str(local_out),
                 "original_duration": 0.0,
@@ -384,8 +377,7 @@ class RifeEngine(BaseModel):
                     _guarded_put(local_frame_queue, frame)
             except Exception as exc:  # noqa: BLE001 — 临终遗言:死亡必须可见
                 local_errors.append(exc)
-                logger.error("RIFE 读帧线程死亡(流水线将显式失败,不再静默):%s", exc,
-                             layer="ENGINES", component="RifeEngine")
+                logger.error("RIFE 读帧线程死亡(流水线将显式失败,不再静默):%s", exc, extra={'layer': "ENGINES", 'component': "RifeEngine"})
             finally:
                 local_cap.release()
                 with contextlib.suppress(Exception):
@@ -450,8 +442,7 @@ class RifeEngine(BaseModel):
                     raise RuntimeError(f"ffmpeg pipe encode failed (code={local_ret}): {local_stderr}")
             except Exception as exc:  # noqa: BLE001 — 临终遗言:死亡必须可见
                 local_errors.append(exc)
-                logger.error("RIFE 写出线程死亡(流水线将显式失败,不再静默):%s", exc,
-                             layer="ENGINES", component="RifeEngine")
+                logger.error("RIFE 写出线程死亡(流水线将显式失败,不再静默):%s", exc, extra={'layer': "ENGINES", 'component': "RifeEngine"})
                 if local_ffmpeg_proc is not None:
                     try:
                         local_ffmpeg_proc.kill()
@@ -542,10 +533,9 @@ class RifeEngine(BaseModel):
             # 与其他重型引擎同规:推理期间不产 INFO 行(卡片交给基类 infer:start/finish 配对)。
             # 周期进度走 **logger.progress**(SSE 实时扇出:不落 hub_logs、不进控制台;前端按
             # key 原地刷同一行 + frac 进度条),done=force 收尾清行;仅收尾再补一条 INFO 汇总入库。
-            logger.progress(_msg, layer="ENGINES", component="RifeEngine",
-                            key="rife_interp", frac=local_pct / 100.0, done=force)
+            logger.info(_msg, extra={'ephemeral': True, 'layer': "ENGINES", 'component': "RifeEngine", 'key': "rife_interp", 'frac': local_pct / 100.0, 'done': force})
             if force:
-                logger.info("%s", _msg, layer="ENGINES", component="RifeEngine")
+                logger.info("%s", _msg, extra={'layer': "ENGINES", 'component': "RifeEngine"})
 
         def _refresh_worker_scale() -> None:
             nonlocal local_max_pending
@@ -604,8 +594,7 @@ class RifeEngine(BaseModel):
             local_writer.join(timeout=30.0)        # 限时:线程泄漏警告一声,绝不卡收尾
             for t, nm in ((local_reader, "读帧"), (local_writer, "写出")):
                 if t.is_alive():
-                    logger.warning("RIFE %s线程未在限时内退出(daemon,随进程回收)", nm,
-                                   layer="ENGINES", component="RifeEngine")
+                    logger.warning("RIFE %s线程未在限时内退出(daemon,随进程回收)", nm, extra={'layer': "ENGINES", 'component': "RifeEngine"})
             _report_progress(force=True)
 
         if local_errors:
@@ -673,11 +662,7 @@ class RifeEngine(BaseModel):
             _limit = _dynamo.config.cache_size_limit
             _current = _dynamo.utils.counters["frames"].get("ok", 0)
             if _current >= max(1, _limit - 2):
-                logger.debug(
-                    "Dynamo cache 接近上限 (%d/%d)，清理后重编译",
-                    _current, _limit,
-                    layer="ENGINES", component="RifeEngine",
-                )
+                logger.debug("Dynamo cache 接近上限 (%d/%d)，清理后重编译", _current, _limit, extra={'layer': "ENGINES", 'component': "RifeEngine"})
                 _dynamo.reset()
             m = self._model_cls()
             m.load_state_dict(self._model_state_cpu)

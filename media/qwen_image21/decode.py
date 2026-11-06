@@ -14,11 +14,12 @@ postprocess)。这里是整套拆分里最容易出暗伤的地方:``latents_mea
 """
 from __future__ import annotations
 
+import logging
 import time
 from pathlib import Path
 from typing import Any, Optional
 
-from atelier_sdk import logger
+logger = logging.getLogger(__name__)
 
 from ...base import BaseModel, load_local_first
 from ._common import REPO, flatten_rgba, model_dir
@@ -85,8 +86,7 @@ class QwenImage21DecodeEngine(BaseModel):
 
         self.model = load_local_first(_load, fetch=_fetch, desc="Qwen-Image-2.1 VAE")
         self._model_source = f"{model_dir()}/vae(bf16)"
-        logger.info("QwenImage21DecodeEngine: 就绪 独占=%s(不开 tiling,无接缝)", dev,
-                    layer="ENGINES", component="QwenImage21DecodeEngine")
+        logger.info("QwenImage21DecodeEngine: 就绪 独占=%s(不开 tiling,无接缝)", dev, extra={'layer': "ENGINES", 'component': "QwenImage21DecodeEngine"})
 
     def _infer_impl(self, latents: Any, size: tuple[int, int],  # type: ignore[override]
                     output: str | Path | None = None,
@@ -131,7 +131,5 @@ class QwenImage21DecodeEngine(BaseModel):
             else:
                 pil.save(op)
             res["output"] = op
-        logger.info("QwenImage21DecodeEngine: 解码 %dx%d tiling=%s 耗时=%.1fs%s", w, h, tiling,
-                    time.monotonic() - t0, f" → {Path(output).name}" if output else "",
-                    layer="ENGINES", component="QwenImage21DecodeEngine")
+        logger.info("QwenImage21DecodeEngine: 解码 %dx%d tiling=%s 耗时=%.1fs%s", w, h, tiling, time.monotonic() - t0, f" → {Path(output).name}" if output else "", extra={'layer': "ENGINES", 'component': "QwenImage21DecodeEngine"})
         return res

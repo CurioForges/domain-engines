@@ -8,12 +8,13 @@
 """
 from __future__ import annotations
 
+import logging
 import json
 import re
 import time
 from typing import Any
 
-from atelier_sdk import logger
+logger = logging.getLogger(__name__)
 
 # 小批:云端多为**推理模型**(思维链单独计费/耗时),词多了非线性膨胀 → 又慢又易撞额度。小批控住。
 _BATCH = 15
@@ -75,13 +76,10 @@ class CloudTermTranslator:
             try:
                 out.update(self._call(items[i:i + _BATCH], target_language, domain_desc))
             except RateLimitError:                    # SDK 重试后仍限流/额度触顶 → 短路整轮,不砸墙
-                logger.warning("云端术语翻译:限流/额度触顶(SDK 重试后仍失败),跳过剩余 %d 批",
-                               (len(items) - i + _BATCH - 1) // _BATCH,
-                               layer="ENGINES", component="CloudTermTranslator")
+                logger.warning("云端术语翻译:限流/额度触顶(SDK 重试后仍失败),跳过剩余 %d 批", (len(items) - i + _BATCH - 1) // _BATCH, extra={'layer': "ENGINES", 'component': "CloudTermTranslator"})
                 break
             except Exception as exc:   # noqa: BLE001 — 其它单批错误降级跳过,不中断整轮
-                logger.warning("云端术语翻译失败(降级跳过本批)err=%s", exc,
-                               layer="ENGINES", component="CloudTermTranslator")
+                logger.warning("云端术语翻译失败(降级跳过本批)err=%s", exc, extra={'layer': "ENGINES", 'component': "CloudTermTranslator"})
         return out
 
     def _call(self, chunk: list[dict], target_language: str, domain_desc: str) -> dict[str, dict]:

@@ -18,12 +18,13 @@
 
 from __future__ import annotations
 
+import logging
 import time
 from pathlib import Path
 from typing import Any, Optional
 
 from ..base import BaseModel, load_local_first
-from atelier_sdk import logger
+logger = logging.getLogger(__name__)
 
 
 class TextEraseEngine(BaseModel):
@@ -163,9 +164,7 @@ class TextEraseEngine(BaseModel):
             ctypes.CDLL("libc.so.6").malloc_trim(0)
         except Exception:  # noqa: BLE001
             pass
-        logger.info("TextEraseEngine: 就绪 DiT=%s TE/VAE=%s 步=%d cfg=%.1f",
-                    self._DIT_DEVICE, self._TE_DEVICE, self._STEPS, self._CFG,
-                    layer="ENGINES", component="TextEraseEngine")
+        logger.info("TextEraseEngine: 就绪 DiT=%s TE/VAE=%s 步=%d cfg=%.1f", self._DIT_DEVICE, self._TE_DEVICE, self._STEPS, self._CFG, extra={'layer': "ENGINES", 'component': "TextEraseEngine"})
 
     # ── 推理(图必需)───────────────────────────────────────────────────────────
     def _infer_impl(  # type: ignore[override]
@@ -211,8 +210,5 @@ class TextEraseEngine(BaseModel):
             img.save(out_path, "JPEG", quality=95) if out_path.suffix.lower() in (".jpg", ".jpeg") \
                 else img.save(out_path)
             result["output"] = out_path
-        logger.info("TextEraseEngine: 抹字完成 %dx%d 步=%d 耗时=%.1fs%s",
-                    out_size[0], out_size[1], ssteps, time.monotonic() - t0,
-                    f" → {Path(output).name}" if output else "",
-                    layer="ENGINES", component="TextEraseEngine")
+        logger.info("TextEraseEngine: 抹字完成 %dx%d 步=%d 耗时=%.1fs%s", out_size[0], out_size[1], ssteps, time.monotonic() - t0, f" → {Path(output).name}" if output else "", extra={'layer': "ENGINES", 'component': "TextEraseEngine"})
         return result

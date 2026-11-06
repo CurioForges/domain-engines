@@ -9,11 +9,12 @@ QwenImageEditPlusPipeline._get_qwen_prompt_embeds(模板/条件图 resize 与管
 """
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 from typing import Any, Optional
 
 from ...base import BaseModel, load_local_first
-from atelier_sdk import logger
+logger = logging.getLogger(__name__)
 from ._common import BASE_REPO
 
 # 与 QwenImageEditPlusPipeline.__init__ 逐字一致(管线版本升级时需对齐)
@@ -80,8 +81,7 @@ class QwenImageTextEncodeEngine(BaseModel):
         # 本地优先:缓存齐则离线直载;缺/残才联网 snapshot_download 补齐后重载
         base, self.model, self.processor = load_local_first(_load, desc="Qwen-Image 文本编码器")
         self._model_source = f"{base}/text_encoder(bf16)"
-        logger.info("QwenImageTextEncodeEngine: 就绪(bf16 全精度,device_map=auto 跨卡)",
-                    layer="ENGINES", component="QwenImageTextEncodeEngine")
+        logger.info("QwenImageTextEncodeEngine: 就绪(bf16 全精度,device_map=auto 跨卡)", extra={'layer': "ENGINES", 'component': "QwenImageTextEncodeEngine"})
 
     def _encode(self, prompt: str, cond_img: Any) -> tuple[Any, Any]:
         """一条 prompt + 条件图 → (prompt_embeds, mask),在模型设备上。复刻 _get_qwen_prompt_embeds。"""

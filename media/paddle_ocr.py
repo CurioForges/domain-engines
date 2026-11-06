@@ -12,11 +12,12 @@ PP-OCRv6 是统一多语种识别模型（简中/繁中/英文/日文/拼音等�
 """
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 from typing import Optional, Union
 
 from ..base import BaseModel, load_local_first, models_dir
-from atelier_sdk import logger
+logger = logging.getLogger(__name__)
 
 
 class PaddleOCREngine(BaseModel):

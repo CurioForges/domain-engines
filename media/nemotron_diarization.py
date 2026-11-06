@@ -10,10 +10,11 @@
 """
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 from typing import Optional, Union
 
-from atelier_sdk import logger
+logger = logging.getLogger(__name__)
 from ..base import BaseModel, load_local_first, models_dir
 
 
@@ -88,6 +89,5 @@ class Nemotron3DiarizationEngine(BaseModel):
         segs = self.processor.extract_speaker_dict(logits, inputs.get("attention_mask"))[0]
         probs = torch.sigmoid(logits[0].float()).cpu().numpy()
         segments = sorted((float(s["Start"]), float(s["End"]), int(s["Speaker"])) for s in segs)
-        logger.info("Nemotron3Diarization %s:%.0fs → %d 帧 × %d 人,说话段 %d", p.name, len(y) / sr,
-                    probs.shape[0], probs.shape[1], len(segments), layer="ENGINES", component="Nemotron3DiarizationEngine")
+        logger.info("Nemotron3Diarization %s:%.0fs → %d 帧 × %d 人,说话段 %d", p.name, len(y) / sr, probs.shape[0], probs.shape[1], len(segments), extra={'layer': "ENGINES", 'component': "Nemotron3DiarizationEngine"})
         return {"frame_sec": self._FRAME_SEC, "probs": probs, "segments": segments}

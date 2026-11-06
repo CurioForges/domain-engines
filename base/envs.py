@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import logging
 import threading
 from pathlib import Path
 
-from atelier_sdk import logger
+logger = logging.getLogger(__name__)
 
 # set_executable 是 spawn 模块的全局状态(非 per-context),跨环境 spawn 须在此锁内设置+还原
 _SPAWN_EXEC_LOCK = threading.Lock()
@@ -16,7 +17,7 @@ _ENV_BUILD_LOCK = threading.Lock()
 
 def _resolve_env(env: str) -> tuple[str, str] | None:
     from domains.engines.environments.profiles import ensure_python
-    py = ensure_python(env, emit=lambda message: logger.info(message, component='Environment'))
+    py = ensure_python(env, emit=lambda message: logger.info(message, extra={'component': 'Environment'}))
     windows_sites = py.parent.parent / 'Lib/site-packages'
     if windows_sites.is_dir():
         return str(py), str(windows_sites)

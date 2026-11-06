@@ -9,12 +9,13 @@ import threading
 import time
 from typing import TYPE_CHECKING, Any, Callable, Optional, Self, Sequence
 
-from atelier_sdk import logger
+logger = logging.getLogger(__name__)
 
 from .device import _gpu_free_mb
 from .envs import _SPAWN_EXEC_LOCK, _rebind_site_packages, env_paths
 from .gates import heavy_inference_scope
-from .ipc import _MpQueueLogHandler
+from .ipc import _MpQueueLogHandler, install_queue_logging
+from .kernel_logging import emit as emit_log
 
 if TYPE_CHECKING:
     from .model import BaseModel
@@ -192,9 +193,7 @@ class _ConcurrentMixin:
                               child_conn, log_q, load_lock, child_sp, pin),
                         daemon=False)
                     p.start()
-                    logger.info('批量子进程已启动 worker#%d → cuda:%s%s', wid, dev,
-                                '（单卡单实例:进程内只可见该卡）' if pin is not None else '',
-                                layer='ENGINES', component=cls.__name__)
+                    logger.info('批量子进程已启动 worker#%d → cuda:%s%s', wid, dev, '（单卡单实例:进程内只可见该卡）' if pin is not None else '', extra={'layer': 'ENGINES', 'component': cls.__name__})
                 finally:
                     if child_py:
                         mpctx.set_executable(prev_exe)
@@ -218,7 +217,7 @@ class _ConcurrentMixin:
                 got_any = True
                 if rec is not None:
                     with contextlib.suppress(Exception):
-                        logger.reinject(rec)
+                        emit_log(cls.sdk, rec)
 
         def _drain_once() -> bool:
             with log_lock:
@@ -314,9 +313,10 @@ class _ConcurrentMixin:
             if on_progress is None:
                 from ..execution.call_context import current as _current_call
                 _key = f"call:{_current_call()}" if _current_call() else f"mapconc:{cls.__name__}"
-                logger.progress(f"批量并发 {collected}/{n}", layer="ENGINES",
-                                component=cls.__name__, key=_key,
-                                frac=collected / n)
+                logger.info(f"批量并发 {collected}/{n}",
+                            extra={'ephemeral': True, 'layer': 'ENGINES',
+                                   'component': cls.__name__, 'key': _key,
+                                   'frac': collected / n})
             else:
                 with contextlib.suppress(Exception):
                     on_progress(collected, n)
@@ -340,16 +340,12 @@ class _ConcurrentMixin:
             state, why = _card_state(w)
             if state == "ok":
                 slots[w] = _spawn(w)               # 硬件在 + 显存够 → 重启该卡
-                logger.warning("map_concurrent(%s): %s猝死 exitcode=%s,%s;%s → 重启该卡",
-                               cls.__name__, where, ec, what, why, layer="ENGINES", component=cls.__name__)
+                logger.warning("map_concurrent(%s): %s猝死 exitcode=%s,%s;%s → 重启该卡", cls.__name__, where, ec, what, why, extra={'layer': "ENGINES", 'component': cls.__name__})
             elif state == "low":
                 waiting[w] = time.monotonic()      # 显存暂不够 → 等显存,主循环轮询
-                logger.warning("map_concurrent(%s): %s猝死 exitcode=%s,%s;%s → 等显存(每%.0fs轮询)",
-                               cls.__name__, where, ec, what, why, _VRAM_POLL_S,
-                               layer="ENGINES", component=cls.__name__)
+                logger.warning("map_concurrent(%s): %s猝死 exitcode=%s,%s;%s → 等显存(每%.0fs轮询)", cls.__name__, where, ec, what, why, _VRAM_POLL_S, extra={'layer': "ENGINES", 'component': cls.__name__})
             else:
-                logger.error("map_concurrent(%s): %s猝死 exitcode=%s,%s;%s → 该卡下线",
-                             cls.__name__, where, ec, what, why, layer="ENGINES", component=cls.__name__)
+                logger.error("map_concurrent(%s): %s猝死 exitcode=%s,%s;%s → 该卡下线", cls.__name__, where, ec, what, why, extra={'layer': "ENGINES", 'component': cls.__name__})
 
         def _poll_waiting() -> None:
             """等显存的卡:队列有待派项才查;够了重启,卡没了下线,仍不够则每 _WAIT_LOG_S 打一行。"""
@@ -361,17 +357,13 @@ class _ConcurrentMixin:
                 if state == "ok":
                     del waiting[w]
                     slots[w] = _spawn(w)
-                    logger.warning("map_concurrent(%s): %s 显存已够(%s)→ 重启该卡接活",
-                                   cls.__name__, where, why, layer="ENGINES", component=cls.__name__)
+                    logger.warning("map_concurrent(%s): %s 显存已够(%s)→ 重启该卡接活", cls.__name__, where, why, extra={'layer': "ENGINES", 'component': cls.__name__})
                 elif state == "gone":
                     del waiting[w]
-                    logger.error("map_concurrent(%s): %s 等显存期间%s → 该卡下线",
-                                 cls.__name__, where, why, layer="ENGINES", component=cls.__name__)
+                    logger.error("map_concurrent(%s): %s 等显存期间%s → 该卡下线", cls.__name__, where, why, extra={'layer': "ENGINES", 'component': cls.__name__})
                 elif time.monotonic() - waiting[w] >= _WAIT_LOG_S:
                     waiting[w] = time.monotonic()
-                    logger.warning("map_concurrent(%s): %s 仍在等显存:%s,待派 %d 项",
-                                   cls.__name__, where, why, len(pending),
-                                   layer="ENGINES", component=cls.__name__)
+                    logger.warning("map_concurrent(%s): %s 仍在等显存:%s,待派 %d 项", cls.__name__, where, why, len(pending), extra={'layer': "ENGINES", 'component': cls.__name__})
 
         last_poll = 0.0
         try:
@@ -415,7 +407,8 @@ class _ConcurrentMixin:
             if on_progress is None:   # 只清自己开过的那行(调用级进度由域收口)
                 from ..execution.call_context import current as _current_call
                 _key = f"call:{_current_call()}" if _current_call() else f"mapconc:{cls.__name__}"
-                logger.progress("", layer="ENGINES", component=cls.__name__, key=_key, done=True)
+                logger.info("", extra={'ephemeral': True, 'layer': 'ENGINES',
+                            'component': cls.__name__, 'key': _key, 'done': True})
             live_st = [st for st in slots if st is not None]
             for st in live_st:                         # 收工哨兵
                 with contextlib.suppress(Exception):
@@ -492,9 +485,7 @@ def _mp_worker(cls: type, device_id: Optional[int], init_kwargs: dict,
 
     # 日志:摘子进程控制台(父进程 reinject 会再进控制台/库/流,别双份),记录走 SDK sink
     with contextlib.suppress(Exception):
-        logger.detach_console()
-    logger.attach_worker_sink(log_q.put, identity=cls.__name__, forward_stdlib=True)
-    logging.getLogger().setLevel(logging.INFO)
+        install_queue_logging(log_q, identity=cls.__name__)
 
     work = cloudpickle.loads(work_blob)
     wf = work if work is not None else _mp_default_work

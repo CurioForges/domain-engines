@@ -20,6 +20,7 @@
 
 from __future__ import annotations
 
+import logging
 import types
 from pathlib import Path
 from typing import Optional
@@ -27,7 +28,7 @@ from typing import Optional
 import numpy as np
 import torch
 
-from atelier_sdk import logger
+logger = logging.getLogger(__name__)
 from ..base import BaseModel, load_local_first, models_dir
 
 
@@ -66,8 +67,7 @@ def _decode_one(model, device, inputs: np.ndarray, args) -> list[np.ndarray]:
             out[:, cur + give:cur + win - give] = o[:, give:-give]
         prev, cur = o, cur + stride
     if n_fix:
-        logger.info("SS 分块解码 %.1fs:块间通道对调纠正 %d 处", t / args.sampling_rate, n_fix,
-                    layer="ENGINES", component="SpeechSeparationEngine")
+        logger.info("SS 分块解码 %.1fs:块间通道对调纠正 %d 处", t / args.sampling_rate, n_fix, extra={'layer': "ENGINES", 'component': "SpeechSeparationEngine"})
     return [out[i] / (np.sqrt(np.mean(out[i] ** 2)) + 1e-12) * rms_in for i in range(args.num_spks)]
 
 
@@ -155,8 +155,7 @@ class SpeechSeparationEngine(BaseModel):
                 replacement = _local.with_name(_local.name + '.next')
                 os.symlink(_shared, replacement)
                 os.replace(replacement, _local)
-                logger.info('修复失效的权重链接 %s: %s → %s', _local, old_target, _shared,
-                            layer='ENGINES', component='SpeechSeparationEngine')
+                logger.info('修复失效的权重链接 %s: %s → %s', _local, old_target, _shared, extra={'layer': 'ENGINES', 'component': 'SpeechSeparationEngine'})
             elif not _local.exists():
                 os.symlink(_shared, _local)
             elif _local.resolve() != _shared:

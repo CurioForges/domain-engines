@@ -15,10 +15,11 @@
 """
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 from typing import Any, Optional
 
-from atelier_sdk import logger
+logger = logging.getLogger(__name__)
 from ..base import BaseModel
 
 VAD_FRAME = 512              # silero 16kHz 帧长(样本)≈32ms
@@ -91,8 +92,7 @@ class SileroVadEngine(BaseModel):
         # 无需持久。**失败直接抛**:空列表只表示"跑完了、没有人声",不能拿它兜失败(否则调用方会把失败当没人声或反之)。
         try:
             from silero_vad import read_audio, get_speech_timestamps as _get_ts  # type: ignore[import]
-            logger.progress("VAD 分析中: %s" % Path(audio_path).name,
-                            layer="ENGINES", component="VAD", key="vad")
+            logger.info("VAD 分析中: %s" % Path(audio_path).name, extra={'ephemeral': True, 'layer': "ENGINES", 'component': "VAD", 'key': "vad"})
             wav = read_audio(str(audio_path), sampling_rate=sampling_rate)
             # min_silence_duration_ms=300(silero 默认仅 100):默认 100ms 停顿就切一刀,把连贯语句/唱腔
             # 剁成一堆 1-2s 碎段(实测某样本 588 段、中位 2.3s、<2s 占 40%)——碎段既拖累唱说判别(clip 级
@@ -101,13 +101,11 @@ class SileroVadEngine(BaseModel):
             ts = _get_ts(wav, self.model, sampling_rate=sampling_rate, return_seconds=True,
                          min_silence_duration_ms=300)
             intervals = [(float(t["start"]), float(t["end"])) for t in ts]
-            logger.progress(
-                "VAD 完成: %d 段人声 总时长 %.1fs" % (
-                    len(intervals), sum(e - s for s, e in intervals)),
-                layer="ENGINES", component="VAD", key="vad", frac=1.0, done=True)
+            logger.info("VAD 完成: %d 段人声 总时长 %.1fs" % (
+                    len(intervals), sum(e - s for s, e in intervals)), extra={'ephemeral': True, 'layer': "ENGINES", 'component': "VAD", 'key': "vad", 'frac': 1.0, 'done': True})
             return intervals
         except Exception as exc:
-            logger.progress("", layer="ENGINES", component="VAD", key="vad", done=True)   # 清 live 行
+            logger.info("", extra={'ephemeral': True, 'layer': "ENGINES", 'component': "VAD", 'key': "vad", 'done': True})   # 清 live 行
             raise RuntimeError(f"silero-vad 推理失败:{audio_path}") from exc
 
     def _frame_probs(self, wav: Any, sampling_rate: int) -> tuple[Any, float]:

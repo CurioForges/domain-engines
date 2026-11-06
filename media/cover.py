@@ -15,13 +15,14 @@
 
 from __future__ import annotations
 
+import logging
 import json
 import re
 import time
 from pathlib import Path
 from typing import Any
 
-from atelier_sdk import logger
+logger = logging.getLogger(__name__)
 from ..base import BaseModel
 from ..llm.llm_base import configured_model
 
@@ -125,8 +126,7 @@ class CoverEngine(BaseModel):
             with LLMGeneralEngine(model=self._vision) as vlm:
                 return str(vlm.infer(prompt=prompt, images=[b64]) or "").strip()
         except Exception as exc:  # noqa: BLE001
-            logger.warning("CoverEngine: 画面风格提取失败,风格锚点将仅据主题 err=%s", exc,
-                           layer="ENGINES", component="CoverEngine")
+            logger.warning("CoverEngine: 画面风格提取失败,风格锚点将仅据主题 err=%s", exc, extra={'layer': "ENGINES", 'component': "CoverEngine"})
             return ""
         return ""
 
@@ -157,8 +157,7 @@ class CoverEngine(BaseModel):
             return {"main": main, "sub": str(d.get("sub", "")).strip(),
                     "aux": str(d.get("aux", "")).strip(), "style": str(d.get("style", "")).strip()}
         except Exception as exc:  # noqa: BLE001
-            logger.warning("CoverEngine: 标题生成失败,回退原文 err=%s", exc,
-                           layer="ENGINES", component="CoverEngine")
+            logger.warning("CoverEngine: 标题生成失败,回退原文 err=%s", exc, extra={'layer': "ENGINES", 'component': "CoverEngine"})
             return default
 
     # ── ②' Kontext 抹字得干净底(供 FireRed 只排版、不再兼擦字)────────────────────
@@ -172,12 +171,10 @@ class CoverEngine(BaseModel):
         try:
             with TextEraseEngine() as te:
                 plate = te.infer(input_data=str(raw))["image"]
-                logger.info("CoverEngine: 抹字得干净底 %dx%d", plate.width, plate.height,
-                            layer="ENGINES", component="CoverEngine")
+                logger.info("CoverEngine: 抹字得干净底 %dx%d", plate.width, plate.height, extra={'layer': "ENGINES", 'component': "CoverEngine"})
                 return plate
         except Exception as exc:  # noqa: BLE001
-            logger.warning("CoverEngine: 抹字失败,回退原图(FireRed 兼擦字)err=%s", exc,
-                           layer="ENGINES", component="CoverEngine")
+            logger.warning("CoverEngine: 抹字失败,回退原图(FireRed 兼擦字)err=%s", exc, extra={'layer': "ENGINES", 'component': "CoverEngine"})
             return None
 
     # ── ③ FireRed 指令:重构 + 自由排版主/副/辅(erased=已抹字干净底则不再要求擦原文)──
@@ -350,9 +347,7 @@ class CoverEngine(BaseModel):
         cover_text = self._extract(raw)                   # ① OCR 提取原文案
         visual = self._describe_cover(raw)                # ①' 视觉模型描述原图画面风格
         title = self._gen_title(cover_text, context, visual)  # ② 27b 据「文案+主题+画面」生成主/副/辅 + 风格锚点
-        logger.info("CoverEngine: 文案=%s 画面=%s → 主=%s 副=%s 辅=%s 风格=%s", cover_text, visual[:60],
-                    title["main"], title["sub"], title["aux"], title["style"],
-                    layer="ENGINES", component="CoverEngine")
+        logger.info("CoverEngine: 文案=%s 画面=%s → 主=%s 副=%s 辅=%s 风格=%s", cover_text, visual[:60], title["main"], title["sub"], title["aux"], title["style"], extra={'layer': "ENGINES", 'component': "CoverEngine"})
 
         # ②' 抹字:Kontext 抹掉原文字得干净底,FireRed 后续只排中文标题(不再兼擦字);失败回退原图
         plate = self._erase_text(raw)
@@ -413,19 +408,14 @@ class CoverEngine(BaseModel):
                 score = sum(_Q_WEIGHTS[k] for k, ok in d.items() if ok)
                 detail = " ".join(f"{k}{'✓' if ok else '✗'}" for k, ok in d.items())
                 if score >= _Q_PASS:
-                    logger.info("CoverEngine: 质量评分 %s=%.2f 通过(seed=%d %s)", key, score, seed,
-                                detail, layer="ENGINES", component="CoverEngine")
+                    logger.info("CoverEngine: 质量评分 %s=%.2f 通过(seed=%d %s)", key, score, seed, detail, extra={'layer': "ENGINES", 'component': "CoverEngine"})
                 else:
-                    logger.info("CoverEngine: 质量评分 %s=%.2f 未过(seed=%d %s)%s", key, score, seed,
-                                detail, "(保留当前)" if keep else "→ 重试",
-                                layer="ENGINES", component="CoverEngine")
+                    logger.info("CoverEngine: 质量评分 %s=%.2f 未过(seed=%d %s)%s", key, score, seed, detail, "(保留当前)" if keep else "→ 重试", extra={'layer': "ENGINES", 'component': "CoverEngine"})
             if skip_retry:
-                logger.info("CoverEngine: 本轮 %d 比例全部质检未过 → 判系统性问题、重试无效,跳过重试(保留当前)",
-                            len(bad), layer="ENGINES", component="CoverEngine")
+                logger.info("CoverEngine: 本轮 %d 比例全部质检未过 → 判系统性问题、重试无效,跳过重试(保留当前)", len(bad), extra={'layer': "ENGINES", 'component': "CoverEngine"})
                 break
             pending = {key: pending[key] for key in bad}
 
         zh_title = " ".join(t for t in (title["main"], title["sub"]) if t).strip()
-        logger.info("CoverEngine: 完成 4 比例 标题=%s 总耗时=%.1fs", zh_title or "(无)",
-                    time.monotonic() - t0, layer="ENGINES", component="CoverEngine")
+        logger.info("CoverEngine: 完成 4 比例 标题=%s 总耗时=%.1fs", zh_title or "(无)", time.monotonic() - t0, extra={'layer': "ENGINES", 'component': "CoverEngine"})
         return {"outputs": outputs, "output": outputs["16:9"], "title": zh_title}

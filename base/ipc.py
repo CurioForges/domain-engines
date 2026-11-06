@@ -1,30 +1,60 @@
-"""子进程 → 主进程日志中继(单次推理子进程与批量 worker 共用)。须 top-level 才可被 spawn 子进程 import。"""
+"""子进程 → 主进程的日志中继（单次推理子进程与批量 worker 共用）。
+
+规则：子进程只把**可序列化、字段受限**的记录压成 dict 交出去；主进程收到后再统一走
+``kernel_logging.emit`` 做一次规范化，才交给 ``sdk.logger``。这样即使子进程拿到了奇怪的
+对象或自定义级别，也不会把非法记录写进内核。
+"""
 
 from __future__ import annotations
 
 import logging
-from typing import Any
+from typing import Any, Callable
 
 
-class _MpQueueLogHandler(logging.Handler):
-    """子进程日志 handler:把记录压成 dict 投进 mp 队列,主进程排空后 ``logger.reinject``。
-    只转普通记录,跳过 ``console_only``(心跳刷屏行,不该落库/入流)。"""
+class _ForwardingHandler(logging.Handler):
+    """把记录压成 dict 交给 sink（mp 队列或 IPC send）。"""
 
-    def __init__(self, q: Any) -> None:
+    def __init__(self, sink: Callable[[dict], None], *, identity: str = "") -> None:
         super().__init__()
-        self._q = q
+        self._sink = sink
+        self._identity = identity
 
     def emit(self, record: logging.LogRecord) -> None:
         if getattr(record, "console_only", False):
             return
         try:
-            self._q.put({
-                "ts": record.created,
-                "level": record.levelname,
-                "layer": getattr(record, "layer", "") or "",
-                "component": getattr(record, "component", "") or "",
-                "message": record.getMessage(),
-                "phase": getattr(record, "phase", "") or "",
-            })
-        except Exception:  # noqa: BLE001
+            from .kernel_logging import record_to_payload
+
+            self._sink(record_to_payload(record, identity=self._identity))
+        except Exception:  # noqa: BLE001 - 日志转发失败不能影响子进程业务
             pass
+
+
+class _MpQueueLogHandler(_ForwardingHandler):
+    """mp 队列版本：子进程写队列，主进程排空后 emit。"""
+
+    def __init__(self, q: Any, *, identity: str = "") -> None:
+        super().__init__(q.put, identity=identity)
+
+
+def install_sink(sink: Callable[[dict], None], *, identity: str = "", level: int = logging.INFO) -> logging.Logger:
+    """子进程：接管 root logger，把记录转发给 sink（替代 0.2 的 attach_worker_sink）。"""
+    root = logging.getLogger()
+    for handler in list(root.handlers):
+        root.removeHandler(handler)
+    root.addHandler(_ForwardingHandler(sink, identity=identity))
+    if root.level == logging.NOTSET or root.level > level:
+        root.setLevel(level)
+    return root
+
+
+def install_queue_logging(q: Any, *, identity: str = "", level: int = logging.INFO) -> logging.Logger:
+    """子进程：用 mp 队列作为 sink。"""
+    return install_sink(q.put, identity=identity, level=level)
+
+
+def set_identity(identity: str) -> None:
+    """引擎类解析出来后更新日志身份（替代 0.2 的 logger.set_identity）。"""
+    for handler in list(logging.getLogger().handlers):
+        if isinstance(handler, _ForwardingHandler):
+            handler._identity = identity

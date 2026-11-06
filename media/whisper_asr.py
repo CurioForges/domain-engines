@@ -8,11 +8,12 @@
 
 from __future__ import annotations
 
+import logging
 import re
 from pathlib import Path
 from typing import Optional, Union
 
-from atelier_sdk import logger
+logger = logging.getLogger(__name__)
 from ..base import BaseModel, load_local_first, models_dir
 
 # Whisper 幻觉黑名单:large-v3 训练数据吃了大量带版权/水印/频道署名/引流的字幕,在**音乐/器乐/无语音**
@@ -168,7 +169,7 @@ class WhisperEngine(BaseModel):
         if lang is not None:
             from whisper.tokenizer import LANGUAGES, TO_LANGUAGE_CODE
             if lang not in LANGUAGES and lang not in TO_LANGUAGE_CODE:
-                logger.warning("WhisperEngine 语种码 %r 不被支持 → 退回自动检测", language, layer="ENGINES")
+                logger.warning("WhisperEngine 语种码 %r 不被支持 → 退回自动检测", language, extra={'layer': "ENGINES"})
                 lang = None
 
         def _run(prompt: Optional[str], clips: Union[str, list[float]] = "0") -> dict:
@@ -186,7 +187,7 @@ class WhisperEngine(BaseModel):
         result = _run(initial_prompt)
         prompt = initial_prompt
         if initial_prompt and any(self._is_hallucinated(s) for s in result.get("segments", [])):
-            logger.warning("WhisperEngine 检出幻觉段 → 去 prompt 重试", layer="ENGINES")
+            logger.warning("WhisperEngine 检出幻觉段 → 去 prompt 重试", extra={'layer': "ENGINES"})
             prompt = None
             result = _run(None)
         raw_segs = list(result.get("segments", []))
@@ -197,8 +198,7 @@ class WhisperEngine(BaseModel):
             miss = self._missed_spans(raw_segs, voiced)
             if not miss:
                 break
-            logger.warning("WhisperEngine 漏转自检 第%d轮:有声无词 %s → 重转", rnd,
-                           [(round(a, 2), round(b, 2)) for a, b in miss], layer="ENGINES")
+            logger.warning("WhisperEngine 漏转自检 第%d轮:有声无词 %s → 重转", rnd, [(round(a, 2), round(b, 2)) for a, b in miss], extra={'layer': "ENGINES"})
             got = [s for s in _run(prompt, [t for ab in miss for t in ab]).get("segments", [])
                    if str(s.get("text", "")).strip()]
             if not got:
@@ -207,8 +207,7 @@ class WhisperEngine(BaseModel):
         else:
             miss = self._missed_spans(raw_segs, voiced)
         if miss:   # 显式留痕:补转后仍有声无词(可能是非语音人声/笑声/器乐残留),交下游判断
-            logger.warning("WhisperEngine 补转后仍有声无词 %s",
-                           [(round(a, 2), round(b, 2)) for a, b in miss], layer="ENGINES")
+            logger.warning("WhisperEngine 补转后仍有声无词 %s", [(round(a, 2), round(b, 2)) for a, b in miss], extra={'layer': "ENGINES"})
 
         n_drop = 0
         segments: list[dict] = []
@@ -236,7 +235,7 @@ class WhisperEngine(BaseModel):
             })
 
         if n_drop:
-            logger.warning("WhisperEngine 过滤幻觉段 %d(版权署名/退化重复)", n_drop, layer="ENGINES")
+            logger.warning("WhisperEngine 过滤幻觉段 %d(版权署名/退化重复)", n_drop, extra={'layer': "ENGINES"})
         return {
             "text":     " ".join(s["text"] for s in segments).strip(),
             "segments": segments,

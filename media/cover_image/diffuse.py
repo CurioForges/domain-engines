@@ -14,13 +14,14 @@ TE,transformer(Q4 GGUF ~13G)+ vae + Lightning 适配器 **全常驻单卡**(~14.
 """
 from __future__ import annotations
 
+import logging
 import os
 import time
 from pathlib import Path
 from typing import Any, Optional
 
 from ...base import BaseModel, fetch_hf, load_local_first
-from atelier_sdk import logger
+logger = logging.getLogger(__name__)
 from ._common import (BASE_REPO, CFG_REPO, GGUF_FILE, GGUF_REPO, LIGHT_FILE,
                       LORA_ZOO, firered_dir)
 
@@ -123,9 +124,7 @@ class FireRedDiffuseEngine(BaseModel):
         gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
-        logger.info("FireRedDiffuseEngine: 就绪 单卡常驻=%s(无 TE)cfg=%.1f 步=%d",
-                    dev, self._CFG, self._STEPS,
-                    layer="ENGINES", component="FireRedDiffuseEngine")
+        logger.info("FireRedDiffuseEngine: 就绪 单卡常驻=%s(无 TE)cfg=%.1f 步=%d", dev, self._CFG, self._STEPS, extra={'layer': "ENGINES", 'component': "FireRedDiffuseEngine"})
 
     def _infer_impl(  # type: ignore[override]
         self,
@@ -177,8 +176,5 @@ class FireRedDiffuseEngine(BaseModel):
             out_img.save(op, "JPEG", quality=95) if op.suffix.lower() in (".jpg", ".jpeg") \
                 else out_img.save(op)
             result["output"] = op
-        logger.info("FireRedDiffuseEngine: 出图 %dx%d 步=%d cfg=%.1f Lightning 耗时=%.1fs%s",
-                    w, h, ssteps, scfg, time.monotonic() - t0,
-                    f" → {Path(output).name}" if output else "",
-                    layer="ENGINES", component="FireRedDiffuseEngine")
+        logger.info("FireRedDiffuseEngine: 出图 %dx%d 步=%d cfg=%.1f Lightning 耗时=%.1fs%s", w, h, ssteps, scfg, time.monotonic() - t0, f" → {Path(output).name}" if output else "", extra={'layer': "ENGINES", 'component': "FireRedDiffuseEngine"})
         return result

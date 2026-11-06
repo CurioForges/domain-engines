@@ -16,10 +16,11 @@ VAE 编码、latent 打包、时间步、CFG、去噪循环)**全部走官方代
 """
 from __future__ import annotations
 
+import logging
 import time
 from typing import Any, Optional
 
-from atelier_sdk import logger
+logger = logging.getLogger(__name__)
 
 from ...base import BaseModel, load_local_first
 from ._common import (LORA_FILE, LORA_REPO, OUTPUT_RESOLUTION, REPO, TR_MAX_MEMORY, TURBO_SIGMAS,
@@ -86,8 +87,7 @@ class QwenImage21DenoiseEngine(BaseModel):
         # 明着记一条日志。(基类补多卡声明后此处应改为由基类表达,见模块文档串。)
         if device_id is not None and device_id != 0:
             logger.warning("QwenImage21DenoiseEngine: 忽略 device_id=%s——本引擎跨卡分片,"
-                           "执行设备固定 cuda:0", device_id,
-                           layer="ENGINES", component="QwenImage21DenoiseEngine")
+                           "执行设备固定 cuda:0", device_id, extra={'layer': "ENGINES", 'component': "QwenImage21DenoiseEngine"})
         self.device = "cuda:0"
 
     def _load_impl(self, device_id: Optional[str] = None) -> None:
@@ -141,9 +141,7 @@ class QwenImage21DenoiseEngine(BaseModel):
         self._model_source = f"{model_dir()}/transformer(bf16)"
         shards = getattr(pipe.transformer, "hf_device_map", {}) or {}
         from collections import Counter
-        logger.info("QwenImage21DenoiseEngine: 就绪 transformer 分片=%s vae=cuda:0 turbo=%s(无 TE,不解码)",
-                    dict(Counter(shards.values())) or "单卡", self.turbo,
-                    layer="ENGINES", component="QwenImage21DenoiseEngine")
+        logger.info("QwenImage21DenoiseEngine: 就绪 transformer 分片=%s vae=cuda:0 turbo=%s(无 TE,不解码)", dict(Counter(shards.values())) or "单卡", self.turbo, extra={'layer': "ENGINES", 'component': "QwenImage21DenoiseEngine"})
 
     def _infer_impl(  # type: ignore[override]
         self,
@@ -199,8 +197,7 @@ class QwenImage21DenoiseEngine(BaseModel):
             if self.turbo:
                 if (steps, cfg) != (TURBO_STEPS, 1.0):
                     logger.warning("QwenImage21DenoiseEngine: turbo 锁定 步=%d cfg=1.0,"
-                                   "忽略传入的 步=%d cfg=%.1f", TURBO_STEPS, steps, cfg,
-                                   layer="ENGINES", component="QwenImage21DenoiseEngine")
+                                   "忽略传入的 步=%d cfg=%.1f", TURBO_STEPS, steps, cfg, extra={'layer': "ENGINES", 'component': "QwenImage21DenoiseEngine"})
                 steps, cfg = TURBO_STEPS, 1.0
             kw: dict[str, Any] = {"output_type": "latent", "return_dict": False,
                                   "num_inference_steps": int(steps), "true_cfg_scale": float(cfg),
@@ -224,7 +221,5 @@ class QwenImage21DenoiseEngine(BaseModel):
 
         latents = out[0] if isinstance(out, tuple) else out
         w, h = (size if size is not None else (output_resolution, output_resolution))
-        logger.info("QwenImage21DenoiseEngine: 出潜变量 %dx%d 步=%d cfg=%.1f %s 耗时=%.1fs",
-                    w, h, steps, cfg, "编辑" if images else "文生图", time.monotonic() - t0,
-                    layer="ENGINES", component="QwenImage21DenoiseEngine")
+        logger.info("QwenImage21DenoiseEngine: 出潜变量 %dx%d 步=%d cfg=%.1f %s 耗时=%.1fs", w, h, steps, cfg, "编辑" if images else "文生图", time.monotonic() - t0, extra={'layer': "ENGINES", 'component': "QwenImage21DenoiseEngine"})
         return {"latents": latents.cpu(), "size": (w, h)}

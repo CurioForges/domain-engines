@@ -6,12 +6,13 @@ video 管线重叠区续接(units.overlap_stitch)以此为输入,已在真实任
 """
 from __future__ import annotations
 
+import logging
 import os
 from pathlib import Path
 from typing import Optional, Union
 
 
-from atelier_sdk import logger
+logger = logging.getLogger(__name__)
 from ..base import BaseModel, load_local_first, models_dir
 
 
@@ -100,6 +101,5 @@ class OverlapDetectEngine(BaseModel):
         y = librosa.load(str(p), sr=self._SAMPLE_RATE, mono=True)[0]
         tl = self.model({"waveform": torch.from_numpy(y)[None], "sample_rate": self._SAMPLE_RATE}).get_timeline().support()
         overlaps = [(float(s.start), float(s.end)) for s in tl]
-        logger.info("OSD %s:重叠 %d 处 共 %.1fs", p.name, len(overlaps), sum(b - a for a, b in overlaps),
-                    layer="ENGINES", component="OverlapDetectEngine")
+        logger.info("OSD %s:重叠 %d 处 共 %.1fs", p.name, len(overlaps), sum(b - a for a, b in overlaps), extra={'layer': "ENGINES", 'component': "OverlapDetectEngine"})
         return {"overlaps": overlaps, "duration": len(y) / self._SAMPLE_RATE}

@@ -1,0 +1,195 @@
+"""引擎域的日志出口：stdlib logging ⟷ 内核 ``sdk.logger``。
+
+引擎域内部（含子进程）一律用 stdlib logging 记录；这里在**域边界**把记录规范成内核
+LogRecord 能接受的字段，再交给 ``sdk.logger``。规范化是强制的：级别名、时间戳、文本字段
+的类型与长度、``frac`` 范围都在这里收口，因此从子进程队列回灌的记录也一定是合法记录。
+"""
+from __future__ import annotations
+
+import contextvars
+import logging
+import math
+from typing import Any
+
+_LEVEL_METHOD = {
+    "DEBUG": "debug",
+    "INFO": "info",
+    "WARNING": "warn",
+    "WARN": "warn",
+    "ERROR": "error",
+    "CRITICAL": "error",
+    "FATAL": "error",
+}
+_TEXT_LIMIT = 4096
+_MESSAGE_LIMIT = 16000
+_phase_var: contextvars.ContextVar[str] = contextvars.ContextVar("atelier_engine_phase", default="")
+
+
+class phase_scope:
+    """在作用域内给所有记录附加 ``phase`` 字段（替代 0.2 的 push_scope/pop_scope）。
+
+    既支持 ``with phase_scope("load", op_id):``，也支持手工 ``enter()/exit()``，
+    以便留在原有的 try/finally 结构里。
+    """
+
+    def __init__(self, kind: str, op_id: str = "") -> None:
+        value = f"{kind}:{op_id}" if op_id else str(kind)
+        self._value = value[:128]
+        self._token: contextvars.Token | None = None
+
+    def enter(self) -> "phase_scope":
+        self._token = _phase_var.set(self._value)
+        return self
+
+    def exit(self) -> None:
+        if self._token is not None:
+            _phase_var.reset(self._token)
+            self._token = None
+
+    def __enter__(self) -> "phase_scope":
+        return self.enter()
+
+    def __exit__(self, *exc: Any) -> None:
+        self.exit()
+
+
+def _text(value: Any, limit: int = _TEXT_LIMIT) -> str:
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        try:
+            value = str(value)
+        except Exception:  # noqa: BLE001 - 任意对象的 __str__ 都可能失败
+            return ""
+    return value.strip()[:limit]
+
+
+def _number(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    number = float(value)
+    return number if math.isfinite(number) else None
+
+
+def level_method(payload: dict) -> str:
+    """标准级别名 → sdk.logger 方法；自定义级别按数值区间归并。"""
+    raw = _text(payload.get("level"), 32).upper()
+    method = _LEVEL_METHOD.get(raw)
+    if method is not None:
+        return method
+    levelno = _number(payload.get("levelno"))
+    if levelno is None:
+        return "info"
+    if levelno >= 40:
+        return "error"
+    if levelno >= 30:
+        return "warn"
+    if levelno >= 20:
+        return "info"
+    return "debug"
+
+
+def normalize(payload: Any) -> tuple[str, str, dict]:
+    """任意来源的记录 → (logger 方法, 消息, 只含内核认识字段的 kwargs)。"""
+    if not isinstance(payload, dict):
+        payload = {"message": "" if payload is None else payload}
+
+    method = level_method(payload)
+    message = _text(payload.get("message"), _MESSAGE_LIMIT)
+    fields: dict[str, Any] = {}
+
+    layer = _text(payload.get("layer"), 64)
+    if layer:
+        fields["layer"] = layer
+    component = _text(payload.get("component"), 64)
+    if component:
+        fields["component"] = component
+    phase = _text(payload.get("phase"), 128)
+    if phase:
+        fields["phase"] = phase
+
+    ts = _number(payload.get("ts"))
+    if ts is not None and ts > 0:
+        fields["ts"] = ts
+
+    if payload.get("console_only") is True:
+        fields["console_only"] = True
+
+    if payload.get("ephemeral") is True:
+        fields["ephemeral"] = True
+        key = _text(payload.get("key"), 128)
+        if key:
+            fields["key"] = key
+        frac = _number(payload.get("frac"))
+        if frac is not None:
+            fields["frac"] = max(0.0, min(1.0, frac))
+        if payload.get("waiting") is True:
+            fields["waiting"] = True
+        if payload.get("done") is True:
+            fields["done"] = True
+        state = _text(payload.get("state"), 32)
+        if state:
+            fields["state"] = state
+
+    if not message and not fields.get("ephemeral"):
+        message = "(空日志)"
+    return method, message, fields
+
+
+def emit(sdk: Any, payload: Any) -> None:
+    """把一条记录交给内核；任何异常都不允许影响调用方（日志不能反噬业务）。"""
+    try:
+        method, message, fields = normalize(payload)
+        getattr(sdk.logger, method)(message, **fields)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+class KernelLogHandler(logging.Handler):
+    """主进程用的桥：把本进程的 stdlib 记录转成内核日志。"""
+
+    def __init__(self, sdk: Any) -> None:
+        super().__init__(level=logging.NOTSET)
+        self._sdk = sdk
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            payload = record_to_payload(record)
+            emit(self._sdk, payload)
+        except Exception:  # noqa: BLE001 - 日志失败只走 logging 自身的错误处理
+            self.handleError(record)
+
+
+def record_to_payload(record: logging.LogRecord, *, identity: str = "") -> dict:
+    """stdlib 记录 → 可序列化、字段受限的载荷（子进程转发与主进程桥共用）。"""
+    payload: dict[str, Any] = {
+        "ts": float(record.created),
+        "level": record.levelname,
+        "levelno": record.levelno,
+        "message": record.getMessage(),
+        "layer": getattr(record, "layer", "") or "",
+        "component": getattr(record, "component", "") or identity,
+        "phase": getattr(record, "phase", "") or _phase_var.get(),
+    }
+    if getattr(record, "console_only", False):
+        payload["console_only"] = True
+    if getattr(record, "ephemeral", False):
+        payload["ephemeral"] = True
+        for key in ("key", "frac", "waiting", "done", "state"):
+            if hasattr(record, key):
+                value = getattr(record, key)
+                if isinstance(value, (str, int, float, bool)) and value is not None:
+                    payload[key] = value
+    return payload
+
+
+def install(sdk: Any, *, level: int = logging.INFO) -> logging.Logger:
+    """主进程：接管 root logger（去掉控制台 handler，避免与内核终端输出重复）。"""
+    root = logging.getLogger()
+    for handler in list(root.handlers):
+        if isinstance(handler, (KernelLogHandler, logging.StreamHandler)):
+            root.removeHandler(handler)
+    root.addHandler(KernelLogHandler(sdk))
+    if root.level == logging.NOTSET or root.level > level:
+        root.setLevel(level)
+    return root

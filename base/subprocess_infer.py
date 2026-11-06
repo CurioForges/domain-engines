@@ -8,11 +8,12 @@ import os
 import threading
 from typing import Any, Callable, Optional
 
-from atelier_sdk import logger
+logger = logging.getLogger(__name__)
 
 from .envs import _SPAWN_EXEC_LOCK, _rebind_site_packages, env_paths
 from .gates import _current_cancel, heavy_inference_scope
-from .ipc import _MpQueueLogHandler
+from .ipc import _MpQueueLogHandler, install_queue_logging
+from .kernel_logging import emit as emit_log
 
 
 class _SubprocessInferMixin:
@@ -66,8 +67,7 @@ class _SubprocessInferMixin:
                 if child_py:
                     mpctx.set_executable(prev_exe)
         if child_py:
-            logger.info("%s: 子进程走专属环境 ENV=%s %s", type(self).__name__, self.ENV, child_py,
-                        layer="ENGINES", component=type(self).__name__)
+            logger.info("%s: 子进程走专属环境 ENV=%s %s", type(self).__name__, self.ENV, child_py, extra={'layer': "ENGINES", 'component': type(self).__name__})
         self._sp_proc = proc
         self._sp_req_q, self._sp_res_q, self._sp_log_q = req_q, res_q, log_q
         # 单 worker 顺序处理:同实例多线程并发 infer 时,请求→响应须成对不交叉(否则结果错配)。
@@ -86,13 +86,13 @@ class _SubprocessInferMixin:
                 if rec is None:
                     break
                 with contextlib.suppress(Exception):
-                    logger.reinject(rec)
+                    emit_log(self.sdk, rec)
             with contextlib.suppress(Exception):
                 while True:
                     rec = log_q.get_nowait()
                     if rec is None:
                         break
-                    logger.reinject(rec)
+                    emit_log(self.sdk, rec)
 
         self._sp_log_thread = threading.Thread(target=_drain, daemon=True)
         self._sp_log_thread.start()
@@ -205,14 +205,13 @@ def _mp_rpc_worker(self_blob: bytes, req_q: Any, res_q: Any,
 
     # 日志:摘子进程控制台(父进程 reinject 再进控制台/库/流,别双份),记录走 SDK sink
     with contextlib.suppress(Exception):
-        logger.detach_console()
-    logger.attach_worker_sink(log_q.put, forward_stdlib=True)
-    logging.getLogger().setLevel(logging.INFO)
+        install_queue_logging(log_q)
 
     engine = None
     try:
         engine = cloudpickle.loads(self_blob)
-        logger.set_identity(type(engine).__name__)
+        from .ipc import set_identity
+        set_identity(type(engine).__name__)
         engine._in_worker = True                 # 双保险:进程内路径,不嵌套 spawn
         # 父进程本在管线上下文内(重引擎闸已开)→ 子进程内也开闸放行
         with heavy_inference_scope():

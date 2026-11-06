@@ -7,7 +7,7 @@ import threading
 from pathlib import Path
 from typing import Optional
 
-from atelier_sdk import logger
+logger = logging.getLogger(__name__)
 
 from ..base import BaseModel, load_local_first
 
@@ -28,11 +28,9 @@ def _ensure_unidic_dict() -> None:
         return  # 词典已就绪
     import subprocess  # noqa: PLC0415
     import sys  # noqa: PLC0415
-    logger.info("unidic 词典缺失,自动补下(约 526MB,一次性;日语 G2P 依赖)…",
-                layer="ENGINES", component="IndexTTS")
+    logger.info("unidic 词典缺失,自动补下(约 526MB,一次性;日语 G2P 依赖)…", extra={'layer': "ENGINES", 'component': "IndexTTS"})
     subprocess.run([sys.executable, "-m", "unidic", "download"], check=True)
-    logger.info("unidic 词典补下完成 → %s", unidic.DICDIR,
-                layer="ENGINES", component="IndexTTS")
+    logger.info("unidic 词典补下完成 → %s", unidic.DICDIR, extra={'layer': "ENGINES", 'component': "IndexTTS"})
 
 
 class IndexTTSEngine(BaseModel):
@@ -190,10 +188,9 @@ class IndexTTSEngine(BaseModel):
                 if b < dur:
                     out[-fade:] *= ramp[::-1]
             sf.write(str(path), out, sr)
-            logger.info("IndexTTS 裁首尾静音:%.2fs → %.2fs(首 %.2fs / 尾 %.2fs)",
-                        dur, b - a, a, dur - b, layer="ENGINES")
+            logger.info("IndexTTS 裁首尾静音:%.2fs → %.2fs(首 %.2fs / 尾 %.2fs)", dur, b - a, a, dur - b, extra={'layer': "ENGINES"})
         except Exception as exc:  # noqa: BLE001 — 裁切失败不影响合成产物
-            logger.warning("IndexTTS 裁首尾静音失败(跳过)err=%s", exc, layer="ENGINES")
+            logger.warning("IndexTTS 裁首尾静音失败(跳过)err=%s", exc, extra={'layer': "ENGINES"})
 
     @staticmethod
     @contextlib.contextmanager
@@ -280,8 +277,7 @@ class IndexTTSEngine(BaseModel):
         def _fetch() -> None:
             # 主权重走 ModelScope(避 HF LFS stall;已有文件跳过);辅助模型由随后联网重载时自动补下
             from modelscope import snapshot_download  # noqa: PLC0415
-            logger.info("IndexTTS-2.5 主权重经 ModelScope 下载 → %s", model_dir,
-                        layer="ENGINES", component="IndexTTS")
+            logger.info("IndexTTS-2.5 主权重经 ModelScope 下载 → %s", model_dir, extra={'layer': "ENGINES", 'component': "IndexTTS"})
             snapshot_download("IndexTeam/IndexTTS-2.5", local_dir=str(model_dir))
 
         self.model = load_local_first(_load, fetch=_fetch, desc="IndexTTS-2.5")
@@ -332,7 +328,7 @@ class IndexTTSEngine(BaseModel):
         # **合成时施加,非事后变速** → 音质优于 ffmpeg atempo。有效区间 0.5–2.0,越界夹住并告警。
         df = float(duration_factor)
         if not 0.5 <= df <= 2.0:
-            logger.warning("IndexTTS duration_factor=%.3f 越界 → 夹到 [0.5,2.0]", df, layer="ENGINES")
+            logger.warning("IndexTTS duration_factor=%.3f 越界 → 夹到 [0.5,2.0]", df, extra={'layer': "ENGINES"})
             df = min(2.0, max(0.5, df))
         # seed:给定则设随机种(语速修正的跑飞段重掷、结果复现用);None=引擎自然随机(默认行为不变)。
         if seed is not None:
@@ -365,15 +361,12 @@ class IndexTTSEngine(BaseModel):
             new_df = df if drop_emo else max(0.5, df * (rate / self._TTS_MIN_RATE))
             if not drop_emo and new_df >= df - 1e-3:   # 已在下限 0.5,压不动了 —— 硬约束,不是失败
                 logger.info("IndexTTS 语速 %.2f 音节/秒 低于目标 %.1f,但 duration_factor 已达下限 "
-                            "0.5,无法再压(文本 %d 字)", rate, self._TTS_MIN_RATE, len(text),
-                            layer="ENGINES")
+                            "0.5,无法再压(文本 %d 字)", rate, self._TTS_MIN_RATE, len(text), extra={'layer': "ENGINES"})
                 break
             cand = output_path.with_suffix(".rate.wav")
             cand_dur = self._synth_guarded(plain, new_df, cand)
             cand_rate = self._measure_rate(cand)
-            logger.info("IndexTTS 语速修正(%s):%.2f → %.2f 音节/秒(目标 %.1f)df %.3f→%.3f 文本 %d 字",
-                        "丢情绪参考" if drop_emo else "丢情绪参考 + 收紧 df", rate, cand_rate,
-                        self._TTS_MIN_RATE, df, new_df, len(text), layer="ENGINES")
+            logger.info("IndexTTS 语速修正(%s):%.2f → %.2f 音节/秒(目标 %.1f)df %.3f→%.3f 文本 %d 字", "丢情绪参考" if drop_emo else "丢情绪参考 + 收紧 df", rate, cand_rate, self._TTS_MIN_RATE, df, new_df, len(text), extra={'layer': "ENGINES"})
             if cand_rate > rate:             # 只在**确实变快**时采纳,否则保留原take(重合成有随机性)
                 cand.replace(output_path)
                 best_dur, rate, df = cand_dur, cand_rate, new_df
@@ -389,8 +382,7 @@ class IndexTTSEngine(BaseModel):
             ratio = rate / self._TTS_MIN_RATE
             if ratio < self._TTS_TEMPO_FLOOR:
                 logger.warning("IndexTTS 语速 %.2f 需压到 %.2f× 才达标,超出事后变速下限 %.2f → "
-                               "只压到下限(文本 %d 字)", rate, ratio, self._TTS_TEMPO_FLOOR,
-                               len(text), layer="ENGINES")
+                               "只压到下限(文本 %d 字)", rate, ratio, self._TTS_TEMPO_FLOOR, len(text), extra={'layer': "ENGINES"})
                 ratio = self._TTS_TEMPO_FLOOR
             best_dur = self._fit_duration(output_path, best_dur * ratio, rate)
 
@@ -411,12 +403,11 @@ class IndexTTSEngine(BaseModel):
             FfmpegTools.fit_audio_duration(path, tmp, target_dur)
             tmp.replace(path)
             after = self._measure_rate(path)
-            logger.info("IndexTTS 事后变速:%.2f → %.2f 音节/秒(目标 %.1f)时长 →%.2fs",
-                        rate_before, after, self._TTS_MIN_RATE, target_dur, layer="ENGINES")
+            logger.info("IndexTTS 事后变速:%.2f → %.2f 音节/秒(目标 %.1f)时长 →%.2fs", rate_before, after, self._TTS_MIN_RATE, target_dur, extra={'layer': "ENGINES"})
             return float(target_dur)
         except Exception as exc:  # noqa: BLE001
             tmp.unlink(missing_ok=True)
-            logger.warning("IndexTTS 事后变速失败,保留原产出:%s", exc, layer="ENGINES")
+            logger.warning("IndexTTS 事后变速失败,保留原产出:%s", exc, extra={'layer': "ENGINES"})
             return float(sf.info(str(path)).duration)
 
     def _synth_guarded(self, synth: dict, df: float, out_path: Path) -> float:
@@ -449,9 +440,7 @@ class IndexTTSEngine(BaseModel):
                 tmp.unlink(missing_ok=True)
             if dur <= cap:
                 break
-            logger.warning("IndexTTS 跑飞:文本 %d 字 期望≈%.1fs 实 %.1fs(>门 %.1fs)→ 重试 %d/%d",
-                           len(synth["text"]), self._expected_dur(synth["text"]), dur, cap,
-                           attempt + 1, self._TTS_MAX_RETRY, layer="ENGINES")
+            logger.warning("IndexTTS 跑飞:文本 %d 字 期望≈%.1fs 实 %.1fs(>门 %.1fs)→ 重试 %d/%d", len(synth["text"]), self._expected_dur(synth["text"]), dur, cap, attempt + 1, self._TTS_MAX_RETRY, extra={'layer': "ENGINES"})
         return float(best or 0.0)
 
     @staticmethod
@@ -461,7 +450,7 @@ class IndexTTSEngine(BaseModel):
         try:
             return float(analyze_file(path).articulation_rate)
         except Exception as exc:  # noqa: BLE001 — 自检失败不该让合成失败,降级为"不修正"
-            logger.warning("IndexTTS 语速自检失败,跳过修正:%s", exc, layer="ENGINES")
+            logger.warning("IndexTTS 语速自检失败,跳过修正:%s", exc, extra={'layer': "ENGINES"})
             return 0.0
 
     def _release_resources(self) -> None:

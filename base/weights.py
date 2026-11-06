@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import contextlib
 import os
 import sys
@@ -10,7 +11,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Iterator, Optional, TypeVar
 
-from atelier_sdk import logger
+logger = logging.getLogger(__name__)
 
 from .device import reclaim_memory
 
@@ -29,14 +30,13 @@ def fetch_gdrive(file_id: str, dest: Path, *, desc: str = "") -> None:
     dest = Path(dest)
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp = dest.with_suffix(dest.suffix + ".part")
-    logger.info("自动下载权重(GDrive)%s → %s", desc or file_id, dest,
-                layer="ENGINES", component="ModelFetch")
+    logger.info("自动下载权重(GDrive)%s → %s", desc or file_id, dest, extra={'layer': "ENGINES", 'component': "ModelFetch"})
     gdown.download(id=file_id, output=str(tmp), quiet=False)
     if not tmp.exists() or tmp.stat().st_size == 0:
         tmp.unlink(missing_ok=True)
         raise RuntimeError(f"GDrive 权重下载失败: {desc or file_id}")
     tmp.rename(dest)
-    logger.info("权重下载完成 → %s", dest, layer="ENGINES", component="ModelFetch")
+    logger.info("权重下载完成 → %s", dest, extra={'layer': "ENGINES", 'component': "ModelFetch"})
 
 
 def fetch_hf(repo_id: str, filename: str, dest_dir: Path, *, desc: str = "") -> Path:
@@ -44,8 +44,7 @@ def fetch_hf(repo_id: str, filename: str, dest_dir: Path, *, desc: str = "") -> 
     gated 仓(如 pyannote/FLUX)需环境有 HUGGINGFACE_TOKEN 且已在 HF 接受许可。"""
     from huggingface_hub import hf_hub_download
     Path(dest_dir).mkdir(parents=True, exist_ok=True)
-    logger.info("自动下载权重(HF)%s %s/%s", desc, repo_id, filename,
-                layer="ENGINES", component="ModelFetch")
+    logger.info("自动下载权重(HF)%s %s/%s", desc, repo_id, filename, extra={'layer': "ENGINES", 'component': "ModelFetch"})
     return Path(hf_hub_download(repo_id=repo_id, filename=filename, local_dir=str(dest_dir)))
 
 
@@ -79,8 +78,7 @@ def fetch_http_segmented(url: str, dest: Path, sha256: str, *, size: Optional[in
              else {"total": total, "segs": [[i * seg, min((i + 1) * seg, total), i * seg] for i in range(connections)]})
     if state["total"] != total:
         raise RuntimeError(f"远端大小变了({state['total']} → {total}),删掉 {part} 与 {state_f} 后重下")
-    logger.info("自动下载权重(分段 ×%d)%s %.1fG → %s", len(state["segs"]), desc or url, total / 1e9, dest,
-                layer="ENGINES", component="ModelFetch")
+    logger.info("自动下载权重(分段 ×%d)%s %.1fG → %s", len(state["segs"]), desc or url, total / 1e9, dest, extra={'layer': "ENGINES", 'component': "ModelFetch"})
     fd = os.open(part, os.O_RDWR | os.O_CREAT)
     os.ftruncate(fd, total)
     lock = threading.Lock()
@@ -102,8 +100,7 @@ def fetch_http_segmented(url: str, dest: Path, sha256: str, *, size: Optional[in
                             state["segs"][i][2] = pos
                 return
             except Exception as e:  # noqa: BLE001 —— 网络抖动:从断点重连,20 次仍败才算失败
-                logger.warning("分段 %d 第 %d 次中断:%s", i, attempt, str(e)[:120],
-                               layer="ENGINES", component="ModelFetch")
+                logger.warning("分段 %d 第 %d 次中断:%s", i, attempt, str(e)[:120], extra={'layer': "ENGINES", 'component': "ModelFetch"})
                 time.sleep(5)
         errors.append(f"分段 {i} 重试 20 次仍失败")
 
@@ -126,7 +123,7 @@ def fetch_http_segmented(url: str, dest: Path, sha256: str, *, size: Optional[in
         raise RuntimeError(f"sha256 不符 {desc or url}:{h.hexdigest()} ≠ {sha256}(保留 {part} 供排查)")
     part.rename(dest)
     state_f.unlink()
-    logger.info("权重下载并校验通过 → %s", dest, layer="ENGINES", component="ModelFetch")
+    logger.info("权重下载并校验通过 → %s", dest, extra={'layer': "ENGINES", 'component': "ModelFetch"})
     return dest
 
 
@@ -209,8 +206,7 @@ def load_local_first(load: Callable[[], _T], *, fetch: Optional[Callable[[], Any
             return load()
     except Exception as exc:  # noqa: BLE001 — 本地缺/残/坏 → 兜底下载
         local_err = repr(exc)
-        logger.warning("本地载入失败,兜底下载后重载 %s: %s", desc, local_err,
-                       layer="ENGINES", component="ModelFetch")
+        logger.warning("本地载入失败,兜底下载后重载 %s: %s", desc, local_err, extra={'layer': "ENGINES", 'component': "ModelFetch"})
     # 兜底必须在 except 块**之外**:异常 traceback 引用失败那次的栈帧,帧里可能是已上卡的半成品
     # (如扩散管线先 .to(cuda) 再挂 LoRA 失败)——块内兜底会带着这块显存重载而 OOM。出块即释放,再回收。
     reclaim_memory()

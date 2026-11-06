@@ -7,6 +7,8 @@ import json
 import logging
 import os
 from pathlib import Path
+
+logger = logging.getLogger(__name__)
 import signal
 import sys
 import socket
@@ -37,12 +39,9 @@ def main():
     from domains.engines.execution import worker_context
     worker_context.EVENT_SINK = send
 
-    # 日志：worker 子进程角色。所有模块统一用 logger.info(...)；
-    # SDK 判断该发往父进程，identity 在解析出引擎类后设置为引擎名。
-    from atelier_sdk import logger
-    logger.detach_console()
-    logger.attach_worker_sink(lambda record: send({'event': 'log', 'record': record}),
-                              forward_stdlib=True)   # 第三方库日志同走这条链路
+    from domains.engines.base.ipc import install_sink
+    install_sink(lambda payload: send({'event': 'log', 'record': payload}), identity='worker')
+    # 日志已由上方 install_sink 接管
 
     from domains.engines.config.runtime_settings import initialize_model_libraries
     initialize_model_libraries()
@@ -100,7 +99,8 @@ def main():
                             raise RuntimeError('执行进程已有引擎')
                         prepare(request.get('settings', {}))
                         cls = resolve(request['engine'])
-                        logger.set_identity(cls.__name__)
+                        from domains.engines.base.ipc import set_identity
+                        set_identity(cls.__name__)
                         logger.info('执行进程就绪 engine=%s pid=%s', cls.__name__, os.getpid())
                         # Input authority is selected by the parent from the message sender.
                         codec.input_root = Path(request.get('input_root') or codec.root).resolve()

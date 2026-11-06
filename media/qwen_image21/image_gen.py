@@ -16,11 +16,12 @@
 """
 from __future__ import annotations
 
+import logging
 import time
 from pathlib import Path
 from typing import Any, Optional
 
-from atelier_sdk import logger
+logger = logging.getLogger(__name__)
 
 from ...base import BaseModel
 from ._common import (COND_RESOLUTION_MAX, DECODE_TILING_MP, NEG, OUTPUT_RESOLUTION,
@@ -129,12 +130,10 @@ class ImageGenEngine(BaseModel):
             # turbo 的步数/sigmas/cfg 由 LoRA 训练配置锁死,不可调(动低噪节点会让每张图明显变软,
             # 开 CFG 官方明说无用)。**在此就地解析**而不是让下游默默改写 —— 否则入口日志会打出
             # 调用方传的 40 步、出口打 6 步,同一次推理两行日志自相矛盾。
-            logger.info("ImageGenEngine: turbo 锁定 步=%d cfg=1.0(忽略传入的 步=%d cfg=%.1f)",
-                        TURBO_STEPS, steps, cfg, layer="ENGINES", component="ImageGenEngine")
+            logger.info("ImageGenEngine: turbo 锁定 步=%d cfg=1.0(忽略传入的 步=%d cfg=%.1f)", TURBO_STEPS, steps, cfg, extra={'layer': "ENGINES", 'component': "ImageGenEngine"})
             steps, cfg = TURBO_STEPS, 1.0
         if turbo and negative:
-            logger.info("ImageGenEngine: turbo 不做 CFG,负面提示词不生效,已忽略",
-                        layer="ENGINES", component="ImageGenEngine")
+            logger.info("ImageGenEngine: turbo 不做 CFG,负面提示词不生效,已忽略", extra={'layer': "ENGINES", 'component': "ImageGenEngine"})
             negative = None
         keys = list(ratios or ["16:9"])
         sizes = {k: target_size(k, output_resolution) for k in keys}
@@ -156,9 +155,7 @@ class ImageGenEngine(BaseModel):
         op_id = _current_call() or ''
 
         def mark(index: int, name: str, status: str) -> None:
-            logger.info('阶段 %d/3 %s·%s', index, name, '开始' if status == 'start' else '完成',
-                        layer='ENGINES', component='ImageGenEngine',
-                        phase=f'stage:{status}:{op_id}' if op_id else '')
+            logger.info('阶段 %d/3 %s·%s', index, name, '开始' if status == 'start' else '完成', extra={'layer': 'ENGINES', 'component': 'ImageGenEngine', 'phase': f'stage:{status}:{op_id}' if op_id else ''})
 
         # ① 编码(整批共用一份 embeds:同一提示词 + 同一组参考图,与画幅无关)
         mark(1, '文本编码', 'start')
@@ -194,8 +191,7 @@ class ImageGenEngine(BaseModel):
                 tiling = (w_k * h_k / 1e6) > DECODE_TILING_MP
                 if tiling:
                     logger.info("ImageGenEngine: %s 出图 %dx%d(%.2fMP)超过 %.1fMP,解码开分块"
-                                "(可能有接缝)", k, w_k, h_k, w_k * h_k / 1e6, DECODE_TILING_MP,
-                                layer="ENGINES", component="ImageGenEngine")
+                                "(可能有接缝)", k, w_k, h_k, w_k * h_k / 1e6, DECODE_TILING_MP, extra={'layer': "ENGINES", 'component': "ImageGenEngine"})
                 r = vd.infer(latents=lat[k]["latents"], size=lat[k]["size"], output=op,
                              tiling=tiling)
                 res_img[k] = r["image"]
@@ -203,7 +199,5 @@ class ImageGenEngine(BaseModel):
                     res_out[k] = str(op)
         mark(3, '解码', 'finish')
 
-        logger.info("ImageGenEngine: %s %d 画幅 %s turbo=%s 总耗时=%.1fs",
-                    "编辑" if conds else "文生图", len(keys), keys, turbo, time.monotonic() - t0,
-                    layer="ENGINES", component="ImageGenEngine")
+        logger.info("ImageGenEngine: %s %d 画幅 %s turbo=%s 总耗时=%.1fs", "编辑" if conds else "文生图", len(keys), keys, turbo, time.monotonic() - t0, extra={'layer': "ENGINES", 'component': "ImageGenEngine"})
         return {"images": res_img, "outputs": res_out}

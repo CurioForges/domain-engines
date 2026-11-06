@@ -1,8 +1,9 @@
 """(自 src/engines/translation_engine.py 移植,业务逻辑零改动,仅换 logger/base import。)"""
+import logging
 from domains.engines.control.capabilities import TRANSLATION_LANGUAGES
 from typing import Any
 from .llm_base import LLMBaseEngine
-from atelier_sdk import logger
+logger = logging.getLogger(__name__)
 import regex
 
 
@@ -422,13 +423,7 @@ class TranslationEngine(LLMBaseEngine):
             suspicious = "".join(
                 dict.fromkeys((local_reasons.get("mixed_script", []) + local_reasons.get("invalid_tokens", [])))
             )[:30]
-            logger.warning(
-                "翻译结果不合规，触发重试 target=%s suspicious=%s",
-                self._target_language,
-                suspicious or "<unknown>",
-                layer="ENGINES",
-                component="TranslationEngine",
-            )
+            logger.warning("翻译结果不合规，触发重试 target=%s suspicious=%s", self._target_language, suspicious or "<unknown>", extra={'layer': "ENGINES", 'component': "TranslationEngine"})
             local_retry += 1
             local_retry_messages = self._build_retry_messages(text, local_reasons)
             local_result = super()._infer_impl(local_retry_messages)
@@ -436,22 +431,11 @@ class TranslationEngine(LLMBaseEngine):
             local_reasons = self._collect_invalid_reasons(local_result)
 
         if local_reasons:
-            logger.warning(
-                "翻译结果重试后仍不合规，执行字符清洗 target=%s",
-                self._target_language,
-                layer="ENGINES",
-                component="TranslationEngine",
-            )
+            logger.warning("翻译结果重试后仍不合规，执行字符清洗 target=%s", self._target_language, extra={'layer': "ENGINES", 'component': "TranslationEngine"})
             local_result = self._sanitize_output(local_result)
             post_reasons = self._collect_invalid_reasons(local_result)
             if post_reasons:
-                logger.warning(
-                    "字符清洗后仍存在异常 target=%s remain=%s",
-                    self._target_language,
-                    "".join(dict.fromkeys((post_reasons.get("mixed_script", []) + post_reasons.get("invalid_tokens", []))))[:30],
-                    layer="ENGINES",
-                    component="TranslationEngine",
-                )
+                logger.warning("字符清洗后仍存在异常 target=%s remain=%s", self._target_language, "".join(dict.fromkeys((post_reasons.get("mixed_script", []) + post_reasons.get("invalid_tokens", []))))[:30], extra={'layer': "ENGINES", 'component': "TranslationEngine"})
 
         # 安全网：即使模型回显说话人标记，也不让它进入译文 / 历史 / 下游 TTS
         local_result = self._strip_speaker_prefix(local_result)

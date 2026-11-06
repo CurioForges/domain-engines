@@ -16,9 +16,10 @@
 """
 from __future__ import annotations
 
+import logging
 from typing import Any, Optional
 
-from atelier_sdk import logger
+logger = logging.getLogger(__name__)
 
 from ...base import BaseModel, load_local_first
 from ._common import REPO, TE_MAX_MEMORY, model_dir
@@ -96,8 +97,7 @@ class QwenImage21TextEncodeEngine(BaseModel):
 
         self.model = load_local_first(_load, fetch=_fetch, desc="Qwen-Image-2.1 文本编码器")
         self._model_source = f"{model_dir()}/text_encoder(bf16)"
-        logger.info("QwenImage21TextEncodeEngine: 就绪(bf16,device_map=auto 跨双卡)",
-                    layer="ENGINES", component="QwenImage21TextEncodeEngine")
+        logger.info("QwenImage21TextEncodeEngine: 就绪(bf16,device_map=auto 跨双卡)", extra={'layer': "ENGINES", 'component': "QwenImage21TextEncodeEngine"})
 
     def _infer_impl(self, prompt: str, images: Optional[list] = None,
                     negative: Optional[str] = None) -> dict[str, Any]:

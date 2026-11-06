@@ -19,6 +19,7 @@
 
 from __future__ import annotations
 
+import logging
 import asyncio
 import hashlib
 import re
@@ -30,7 +31,7 @@ from typing import Any, Callable
 from urllib.parse import quote, urlsplit, urlunsplit
 
 from domains.engines.llm.llm_base import ollama_host
-from atelier_sdk import logger
+logger = logging.getLogger(__name__)
 from domains.engines.base import BaseModel
 
 _TITLE_SIM = 0.6   # 跨源同题聚类阈值(difflib 兜底用,字符相似)
@@ -248,8 +249,7 @@ class NewsCollectEngine(BaseModel):
             try:
                 fn()
             except Exception as exc:  # noqa: BLE001
-                logger.warning("NewsCollect: 热榜 %s 拉取失败 err=%s", name, exc,
-                               layer="ENGINES", component="NewsCollectEngine")
+                logger.warning("NewsCollect: 热榜 %s 拉取失败 err=%s", name, exc, extra={'layer': "ENGINES", 'component': "NewsCollectEngine"})
         return out
 
     # ── 腿②:RSS(标准库解析)──────────────────────────────────────────────────
@@ -261,8 +261,7 @@ class NewsCollectEngine(BaseModel):
             resp.raise_for_status()
             root = ET.fromstring(resp.content)
         except Exception as exc:  # noqa: BLE001
-            logger.warning("NewsCollect: RSS 拉取失败 %s err=%s", feed_url, exc,
-                           layer="ENGINES", component="NewsCollectEngine")
+            logger.warning("NewsCollect: RSS 拉取失败 %s err=%s", feed_url, exc, extra={'layer': "ENGINES", 'component': "NewsCollectEngine"})
             return out
         ns = "{http://www.w3.org/2005/Atom}"
         site = urlsplit(feed_url).netloc
@@ -350,8 +349,7 @@ class NewsCollectEngine(BaseModel):
                 vecs = emb.infer(titles)
             return vecs if getattr(vecs, "size", 0) else None
         except Exception as exc:  # noqa: BLE001
-            logger.warning("NewsCollect: 向量 embed 失败,退回字符相似聚类 err=%s", exc,
-                           layer="ENGINES", component="NewsCollectEngine")
+            logger.warning("NewsCollect: 向量 embed 失败,退回字符相似聚类 err=%s", exc, extra={'layer': "ENGINES", 'component': "NewsCollectEngine"})
             return None
 
     @classmethod
@@ -439,12 +437,9 @@ class NewsCollectEngine(BaseModel):
         if healthy:
             dropped = [e for e in candidates if e not in healthy]
             if dropped:
-                logger.info("SearXNG 引擎探活:可用=%s 本轮剔除=%s",
-                            healthy, dropped, layer="ENGINES",
-                            component="NewsCollectEngine")
+                logger.info("SearXNG 引擎探活:可用=%s 本轮剔除=%s", healthy, dropped, extra={'layer': "ENGINES", 'component': "NewsCollectEngine"})
             return healthy
-        logger.warning("SearXNG 引擎探活:候选全挂,按配置直用(富化可能空转)%s",
-                       candidates, layer="ENGINES", component="NewsCollectEngine")
+        logger.warning("SearXNG 引擎探活:候选全挂,按配置直用(富化可能空转)%s", candidates, extra={'layer': "ENGINES", 'component': "NewsCollectEngine"})
         return list(candidates)
 
     # ── 筛选级加工(任务执行时对候选池纯计算,不落库)────────────────────────────
@@ -608,8 +603,7 @@ class NewsCollectEngine(BaseModel):
         stats = {"raw": len(raw), "banned_out": len(raw) - len(passed),
                  "unique_url": len(uniq), "clustered": len(clustered),
                  "elapsed_sec": round(time.monotonic() - t0, 1)}
-        logger.info("NewsCollect: 采集完成(待落库)%s", stats,
-                    layer="ENGINES", component="NewsCollectEngine")
+        logger.info("NewsCollect: 采集完成(待落库)%s", stats, extra={'layer': "ENGINES", 'component': "NewsCollectEngine"})
         # JSON message boundary: calculations above keep datetime; the existing
         # daemons pool already accepts epoch seconds and stores that representation.
         wire_items = []

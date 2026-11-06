@@ -4,13 +4,14 @@
 """
 from __future__ import annotations
 
+import logging
 import os
 from pathlib import Path
 from typing import Optional, Union
 
 import torch
 
-from atelier_sdk import logger
+logger = logging.getLogger(__name__)
 from ..base import BaseModel, load_local_first, models_dir
 
 
@@ -185,17 +186,10 @@ class SpeakerEngine(BaseModel):
             if filtered:
                 removed = len(local_segments) - len(filtered)
                 if removed:
-                    logger.info(
-                        "VAD 过滤 %d/%d 非人声 diar 段",
-                        removed, len(local_segments),
-                        layer="ENGINES", component="SpeakerEngine",
-                    )
+                    logger.info("VAD 过滤 %d/%d 非人声 diar 段", removed, len(local_segments), extra={'layer': "ENGINES", 'component': "SpeakerEngine"})
                 local_segments = filtered
             else:
-                logger.warning(
-                    "VAD 过滤后无剩余段，保留原始 diar",
-                    layer="ENGINES", component="SpeakerEngine",
-                )
+                logger.warning("VAD 过滤后无剩余段，保留原始 diar", extra={'layer': "ENGINES", 'component': "SpeakerEngine"})
 
         return {
             "segments": local_segments,

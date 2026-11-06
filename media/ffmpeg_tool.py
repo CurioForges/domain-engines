@@ -1,5 +1,6 @@
 """FFmpeg 工具引擎(自 src/engines/ffmpeg_tool.py 移植:逻辑逐行一致;
 进度心跳从刷新槽降为 console_only 整行,收口行原样入库)。"""
+import logging
 import json
 import os
 import re
@@ -9,7 +10,7 @@ import time
 from pathlib import Path
 from typing import Callable, List, Optional, Union
 
-from atelier_sdk import logger
+logger = logging.getLogger(__name__)
 
 from ..base import BaseModel
 
@@ -221,9 +222,7 @@ class FfmpegTool:
                         frac = (max(0.0, min(1.0, done_sec / progress_total))
                                 if (progress_total > 0 and done_sec is not None) else None)
                         pct = f"{frac * 100:.0f}% " if frac is not None else ""
-                        logger.progress(f"处理中 {pct}{progress_state.get('line', '')}".strip(),
-                                        layer="ENGINES", component="FfmpegTool",
-                                        key=progress_key, frac=frac)
+                        logger.info(f"处理中 {pct}{progress_state.get('line', '')}".strip(), extra={'ephemeral': True, 'layer': "ENGINES", 'component': "FfmpegTool", 'key': progress_key, 'frac': frac})
 
         stdout_reader = threading.Thread(target=_read_stdout_progress, daemon=True)
         stdout_reader.start()
@@ -234,8 +233,7 @@ class FfmpegTool:
 
         if progress_key:   # 进程结束:清掉前端那条 live 进度行
             try:
-                logger.progress("", layer="ENGINES", component="FfmpegTool",
-                                key=progress_key, done=True)
+                logger.info("", extra={'ephemeral': True, 'layer': "ENGINES", 'component': "FfmpegTool", 'key': progress_key, 'done': True})
             except Exception:
                 pass
 
@@ -631,11 +629,7 @@ class FfmpegTool:
         duration = FfmpegTool.get_duration(inp, strict=True)
         mid = duration / 2.0
 
-        logger.info(
-            "双卡并行压缩 总时长 %.1fs 分割点 %.1fs  GPU0=[0, %.1fs)  GPU1=[%.1fs, end)",
-            duration, mid, mid, mid,
-            layer="ENGINES", component="FfmpegTool",
-        )
+        logger.info("双卡并行压缩 总时长 %.1fs 分割点 %.1fs  GPU0=[0, %.1fs)  GPU1=[%.1fs, end)", duration, mid, mid, mid, extra={'layer': "ENGINES", 'component': "FfmpegTool"})
 
         stem = output_path.stem
         tmp0 = output_path.parent / f"{stem}._part0.mp4"
@@ -655,8 +649,7 @@ class FfmpegTool:
                 done = halves[0] + halves[1]
             frac = max(0.0, min(1.0, done / duration)) if duration > 0 else None
             pct = f"{frac * 100:.0f}% " if frac is not None else ""
-            logger.progress(f"处理中 {pct}双卡压缩", layer="ENGINES",
-                            component="FfmpegTool", key=progress_key, frac=frac)
+            logger.info(f"处理中 {pct}双卡压缩", extra={'ephemeral': True, 'layer': "ENGINES", 'component': "FfmpegTool", 'key': progress_key, 'frac': frac})
 
         def _progress_cb(idx: int) -> Callable[[float], None]:
             def _cb(done_sec: float) -> None:
@@ -684,11 +677,7 @@ class FfmpegTool:
                 )
                 elapsed = _time.perf_counter() - t0
                 size_mb = out.stat().st_size / 1_048_576 if out.exists() else 0
-                logger.info(
-                    "GPU%d 编码完成 耗时 %.1fs  输出 %.1f MB",
-                    idx, elapsed, size_mb,
-                    layer="ENGINES", component="FfmpegTool",
-                )
+                logger.info("GPU%d 编码完成 耗时 %.1fs  输出 %.1f MB", idx, elapsed, size_mb, extra={'layer': "ENGINES", 'component': "FfmpegTool"})
                 results[idx] = result
             except BaseException as exc:
                 errors[idx] = exc
@@ -705,18 +694,14 @@ class FfmpegTool:
         t1_thread.join()
 
         if progress_key:   # 两半都收尾(成功/失败),清掉聚合进度行(concat 很快,不再报)
-            logger.progress("", layer="ENGINES", component="FfmpegTool",
-                            key=progress_key, done=True)
+            logger.info("", extra={'ephemeral': True, 'layer': "ENGINES", 'component': "FfmpegTool", 'key': progress_key, 'done': True})
 
         if errors[0] or errors[1]:
             for tmp in (tmp0, tmp1):
                 tmp.unlink(missing_ok=True)
             raise (errors[0] or errors[1])  # type: ignore[misc]
 
-        logger.info(
-            "双卡编码均完成，合并两段 stream copy...",
-            layer="ENGINES", component="FfmpegTool",
-        )
+        logger.info("双卡编码均完成，合并两段 stream copy...", extra={'layer': "ENGINES", 'component': "FfmpegTool"})
         concat_txt.write_text(
             f"file '{tmp0.resolve().as_posix()}'\nfile '{tmp1.resolve().as_posix()}'\n",
             encoding="utf-8",
@@ -736,11 +721,7 @@ class FfmpegTool:
 
         total = _time.perf_counter() - t_start
         out_mb = output_path.stat().st_size / 1_048_576 if output_path.exists() else 0
-        logger.info(
-            "双卡压缩完成 总耗时 %.1fs  最终输出 %.1f MB",
-            total, out_mb,
-            layer="ENGINES", component="FfmpegTool",
-        )
+        logger.info("双卡压缩完成 总耗时 %.1fs  最终输出 %.1f MB", total, out_mb, extra={'layer': "ENGINES", 'component': "FfmpegTool"})
         return results[0] or {}
 
     def _check_gpu_available(self) -> bool:

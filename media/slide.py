@@ -28,6 +28,7 @@
 
 from __future__ import annotations
 
+import logging
 import html as _html
 import re
 import shutil
@@ -36,7 +37,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
-from atelier_sdk import logger
+logger = logging.getLogger(__name__)
 
 from ..base import BaseModel
 
@@ -559,7 +560,5 @@ class SlideEngine(BaseModel):
             raise RuntimeError(f"片段合成失败: {r.stderr.decode(errors='ignore')[-400:]}")
 
         next_phase = (beat0 + dur) % _LOOP_SEC
-        logger.info("SlideEngine: 片段完成 %s kind=%s 时长=%.1fs 耗时=%.1fs",
-                    out_path.name, input_data.get("kind") or "auto", dur, time.monotonic() - t0,
-                    layer="ENGINES", component="SlideEngine")
+        logger.info("SlideEngine: 片段完成 %s kind=%s 时长=%.1fs 耗时=%.1fs", out_path.name, input_data.get("kind") or "auto", dur, time.monotonic() - t0, extra={'layer': "ENGINES", 'component': "SlideEngine"})
         return {"card": card_png, "output": out_path, "duration": dur, "next_phase": next_phase}

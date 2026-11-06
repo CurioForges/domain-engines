@@ -22,12 +22,13 @@
 
 from __future__ import annotations
 
+import logging
 import json
 import re
 from typing import Any
 
 from .llm_base import ollama_host
-from atelier_sdk import logger
+logger = logging.getLogger(__name__)
 from ..base import BaseModel
 
 _KIND_SET = {"headline", "item", "stat", "quote"}
@@ -162,8 +163,7 @@ class DirectorEngine(BaseModel):
                                 str(input_data.get("llm_general_model") or "")) as llm:
                 raw = str(llm.infer(system=_SYSTEM, prompt=self._prompt(items, episode)) or "")
         except Exception as exc:  # noqa: BLE001
-            logger.warning("DirectorEngine: LLM 编排失败,走兜底 err=%s", exc,
-                           layer="ENGINES", component="DirectorEngine")
+            logger.warning("DirectorEngine: LLM 编排失败,走兜底 err=%s", exc, extra={'layer': "ENGINES", 'component': "DirectorEngine"})
         plan = _safe_json(raw)
 
         # 逐条对齐校验:kind 白名单、按 i 匹配素材、缺失即兜底;stat 的 data 只信素材 numbers
@@ -229,6 +229,5 @@ class DirectorEngine(BaseModel):
                      "subtitle": outro_line, "points": sources[:8]},
         })
 
-        logger.info("DirectorEngine: 编排完成 条目=%d 片段=%d 卡型=%s", n, len(segments),
-                    [seg["spec"]["kind"] for seg in segments], layer="ENGINES", component="DirectorEngine")
+        logger.info("DirectorEngine: 编排完成 条目=%d 片段=%d 卡型=%s", n, len(segments), [seg["spec"]["kind"] for seg in segments], extra={'layer': "ENGINES", 'component': "DirectorEngine"})
         return {"segments": segments}

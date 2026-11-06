@@ -23,12 +23,13 @@
 
 from __future__ import annotations
 
+import logging
 import json
 import re
 from typing import Any
 
 from .llm_base import ollama_host
-from atelier_sdk import logger
+logger = logging.getLogger(__name__)
 from ..base import BaseModel
 
 _CATS = ("科技", "国际", "财经", "体育", "文娱", "社会", "科学", "其他")
@@ -139,8 +140,7 @@ class CuratorEngine(BaseModel):
             banned = _safe_json(out).get("banned") or []
             return {int(b) for b in banned if isinstance(b, (int, float, str)) and str(b).isdigit()}
         except Exception as exc:  # noqa: BLE001
-            logger.warning("Curator: 海外合规判失败,保守全弃 err=%s", exc,
-                           layer="ENGINES", component="CuratorEngine")
+            logger.warning("Curator: 海外合规判失败,保守全弃 err=%s", exc, extra={'layer': "ENGINES", 'component': "CuratorEngine"})
             return {i for i, _ in intl}   # 审不了就全弃海外(宁缺毋滥)
 
     # ── ②③④⑤ 选题主决策 ─────────────────────────────────────────────────────
@@ -267,9 +267,6 @@ class CuratorEngine(BaseModel):
         cats = {c["category"]: sum(1 for x in chosen if x["category"] == c["category"])
                 for c in chosen}
         n_intl = sum(1 for x in chosen if x.get("intl"))
-        logger.info("Curator: 合规预筛剔除海外候选 %d 条 → 选题完成 选中=%d(国内%d/海外%d)品类=%s 头条=%s",
-                    len(banned), len(chosen), len(chosen) - n_intl, n_intl, cats,
-                    chosen[0]["title"][:24] if chosen else "-",
-                    layer="ENGINES", component="CuratorEngine")
+        logger.info("Curator: 合规预筛剔除海外候选 %d 条 → 选题完成 选中=%d(国内%d/海外%d)品类=%s 头条=%s", len(banned), len(chosen), len(chosen) - n_intl, n_intl, cats, chosen[0]["title"][:24] if chosen else "-", extra={'layer': "ENGINES", 'component': "CuratorEngine"})
         return {"items": chosen, "dropped_intl": len(banned),
                 "categories": cats, "balance": {"dom": len(chosen) - n_intl, "intl": n_intl}}

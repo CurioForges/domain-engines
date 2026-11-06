@@ -1,10 +1,12 @@
 """Shared Qwen3.5 GUI loading and inference; native protocols stay with each engine."""
+import logging
 import os
 from abc import abstractmethod
 
 from domains.engines.base import BaseModel, load_local_first, models_dir
 from .ui_tars.engine import read_screenshot
 from .ui_tars.stage_common import generation_budget, memory_budget
+logger = logging.getLogger(__name__)
 
 
 def frame_messages(instruction, current, history, system, read_image=read_screenshot,
@@ -162,12 +164,10 @@ class Qwen35GuiEngine(BaseModel):
                 'screenContext': {'width': image.width, 'height': image.height, 'scaleFactor': scale_factor}}
 
     def sdk_logger_warning(self, message):
-        from atelier_sdk import logger
-        logger.warning(message, layer='ENGINES', component=type(self).__name__)
+        logger.warning(message, extra={'layer': 'ENGINES', 'component': type(self).__name__})
 
     def sdk_logger_info(self, message):
-        from atelier_sdk import logger
-        logger.info(message, layer='ENGINES', component=type(self).__name__)
+        logger.info(message, extra={'layer': 'ENGINES', 'component': type(self).__name__})
 
     def _eos_ids(self):
         value = getattr(self.model.generation_config, 'eos_token_id', None)
