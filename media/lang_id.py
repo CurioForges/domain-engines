@@ -53,7 +53,7 @@ class LangIdEngine(BaseModel):
       job_id、attempt、step 为可选审计字段。模型依赖与权重在实际调用时检查。
     """
 
-    HEAVY_INFERENCE = True   # 载权重上 GPU:仅管线上下文可用(base 闸 + 纪律测试对拍)
+    HEAVY_INFERENCE = True   # 载权重上 GPU:任意域可调用(执行槽串行)
     VRAM_GB = 2.0            # AmberNet 权重 0.11G + 特征缓冲;< 单卡容量 → 批量可按卡各一份
     ENV = 'speech'
 

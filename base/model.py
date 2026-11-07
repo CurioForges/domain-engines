@@ -21,7 +21,6 @@ from . import quiet as _quiet_mod   # 别名:infer() 有同名参数 quiet,直�
 from .concurrent import _ConcurrentMixin
 from .kernel_logging import phase_scope
 from .device import best_device, reclaim_memory
-from .gates import _heavy_gate_open
 from .quiet import _install_output_proxies, _SuppressTransformersNoise, _ThreadLocalStderr, _ThreadLocalStdout
 from .subprocess_infer import _SubprocessInferMixin
 from .weights import models_dir
@@ -305,12 +304,6 @@ class BaseModel(_SubprocessInferMixin, _ConcurrentMixin, Generic[_R], abc.ABC):
     def __enter__(self) -> Self:
         if self._is_loaded:
             return self
-        if (self.HEAVY_INFERENCE and not _heavy_gate_open()
-                and os.environ.get("GCP_ALLOW_HEAVY_OUTSIDE_PIPELINE") != "1"):
-            raise RuntimeError(
-                f"{type(self).__name__} 是重推理引擎(载权重上 GPU),只准在管线"
-                "执行上下文内使用(heavy_inference_scope)——域服务/handler 直调会与运行中"
-                "的任务抢显卡。手工排障可显式设 GCP_ALLOW_HEAVY_OUTSIDE_PIPELINE=1 放行")
         if self.ENV and (not self._in_worker or os.environ.get('ATELIER_ENGINE_PROFILE') != self.ENV):
             from domains.engines.execution.worker_client import WorkerSession
             from domains.engines.execution.worker_context import SETTINGS, relay_event

@@ -1,4 +1,4 @@
-"""运行时闸:重推理闸(heavy_inference_scope,只准管线上下文载 GPU 权重)+ 环境取消探针(cancellation_scope)。"""
+"""运行时辅助:重推理作用域(历史保留,调度语义已改为任意域可调用)+ 环境取消探针(cancellation_scope)。"""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ from typing import Callable
 # 用线程池并行多卡(实录:S07 按 GPU 起 worker 进 IndexTTS,线程局部标记曾误拒
 # 池线程、打死合法任务)。代价如实声明:管线执行期间,其他线程若违规调重引擎,
 # 运行时闸不拦(静态执法仍拦其代码);无管线在跑时(违规最常见时刻)照拒。
-# 逃生门:GCP_ALLOW_HEAVY_OUTSIDE_PIPELINE=1(手工排障/脚本场景,显式开启)。
+# 历史逃生门(已无限制;保留环境变量兼容旧脚本)。
 _HEAVY_GATE_LOCK = threading.Lock()
 _heavy_gate_depth = 0
 

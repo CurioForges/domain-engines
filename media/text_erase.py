@@ -66,7 +66,7 @@ class TextEraseEngine(BaseModel):
 
     MODEL_PARALLEL = True
     ENV = 'flux-nunchaku'
-    HEAVY_INFERENCE = True   # 载权重上 GPU:仅管线上下文可用(base 闸 + 纪律测试对拍)
+    HEAVY_INFERENCE = True   # 载权重上 GPU:任意域可调用(执行槽串行)
     VRAM_GB = 20.0           # int4 transformer(cuda:0)+ T5/CLIP/vae(cuda:1):单实例峰值跨双卡合计
                              # > 单卡 16G → 模型并行·自管双卡,map_concurrent 拒绝并发(仅单实例 infer)
 

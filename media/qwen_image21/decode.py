@@ -26,7 +26,7 @@ from ._common import REPO, flatten_rgba, model_dir
 
 
 class QwenImage21DecodeEngine(BaseModel):
-    """VAE 解码:潜变量 → 图。仅管线上下文可用。
+    """VAE 解码:潜变量 → 图。任意域可调用(执行槽串行)。
     
     接口地址：engines.QwenImage21DecodeEngine
     

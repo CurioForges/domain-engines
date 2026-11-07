@@ -611,6 +611,8 @@ class EngineDomain:
 
     async def inspect(self, msg):
         """按 job_id 查询调用审计；log_state=true 只返回批次和状态时间元数据，不返回推理载荷。查询不占推理锁。"""
+        if msg.data.get('log_state') is not True and 'job_id' not in msg.data:
+            raise ValueError('inspect 需要 job_id，或显式传 log_state=true 查询全部调用')
         if msg.data.get('log_state') is True:
             keys=('call_id','message_id','logical_id','engine','status','batch_size','started_at','finished_at',
                   'domain_pid','worker_pid','completed_items','stage','stage_at','stage_worker_pid','profile','operation')

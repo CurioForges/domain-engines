@@ -70,3 +70,15 @@
 - 幂等指纹包含 `op`、`init`、`args`、`kwargs`、`items`；相同 `call_id` 换参数会报冲突。
 - `ping` 暴露 `execution_slot_held` 与当前 `sessions`，可直接观察会话占用。
 - 会话模式让"一次任务多次推理"只付一次载入；批量模式让"一批独立任务"铺满硬件。二者互补，不可混用。
+
+## 调用来源与重推理策略
+
+- 引擎域对**所有域**开放：任何域都可以调用 `engines.<Engine>` 的 `load / infer / unload / batch`，不再限制“仅管线上下文”。
+- 执行槽位仍是域内唯二串行点：`load` 会话会持续占用槽位直到 `unload`；非会话 `infer` / `batch` 在调用期间占用。
+- `HEAVY_INFERENCE` 只用于载入前的显存准入检查与观察语义，不再作为调用来源限制；`GCP_ALLOW_HEAVY_OUTSIDE_PIPELINE` 仅保留兼容。
+
+## spaCy 依赖与语种模型自动补全
+
+- `SplitPredictorEngine.supports()` / `engines.split_support` 会在缺包、缺模型时自动补全：spaCy 缺失则 pip 安装；对应 sm 模型从官方发布下载 wheel，解压到 `<models_dir>/spacy/`。
+- 中文/日文模型额外补装分词依赖（`spacy-pkuseg` / `sudachipy` + `sudachidict_core`）。
+- 下载失败（离线、网络异常）时 `supported=false`，管线沿用既有降级路径跳过语法切分，不阻断任务。

@@ -38,7 +38,7 @@ _TARGET_MIDS = {"speech": "/m/09x0r", "singing": "/m/015lz1", "choir": "/m/0l14j
 
 
 class SingingDetectEngine(BaseModel[dict]):
-    """BEATs iter3+ 音频打标:一段音频 → 官方四标签概率(判定在算法层)。仅管线上下文可用(重推理闸)。
+    """BEATs iter3+ 音频打标:一段音频 → 官方四标签概率(判定在算法层)。任意域可调用(执行槽串行)。
     
     接口地址：engines.SingingDetectEngine
     

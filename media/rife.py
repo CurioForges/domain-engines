@@ -75,7 +75,7 @@ class RifeEngine(BaseModel):
     """
 
     ENV = 'hf4-media'
-    HEAVY_INFERENCE = True   # 载权重上 GPU:仅管线上下文可用(base 闸 + 纪律测试对拍)
+    HEAVY_INFERENCE = True   # 载权重上 GPU:任意域可调用(执行槽串行)
     MODEL_PARALLEL = True    # 不可并发:单实例接管所有显卡(自带 24-worker 多卡池),批量宽度固定 1
     VRAM_GB = 6.0            # 跨卡合计估算(单卡 flownet+帧缓冲约 3G×2);MODEL_PARALLEL 下按所有卡合计校验
     SUBPROCESS_INFER = False # 留进程内:自带 24-worker 多卡子进程池,再套一层 spawn 会子进程嵌套 spawn

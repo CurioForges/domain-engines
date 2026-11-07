@@ -77,7 +77,7 @@ class IndexTTSEngine(BaseModel):
       call_id 可选，用于业务调用去重与取消；不传时采用内核 message_id。
       job_id、attempt、step 为可选审计字段。模型依赖与权重在实际调用时检查。
     """
-    HEAVY_INFERENCE = True   # 载权重上 GPU:仅管线上下文可用(base 闸 + 纪律测试对拍)
+    HEAVY_INFERENCE = True   # 载权重上 GPU:任意域可调用(执行槽串行)
     VRAM_GB = 10.0           # 实测 <10G(权重约 10.3G 磁盘,s2mel/bigvgan/wav2vec 组合加载);< 单卡容量
     # 专属依赖环境:子进程跑在 .venvs/indextts(上游 uv.lock 原样,见 requirements-indextts.txt),与主环境语音链解耦。
     # ⚠ 本模块顶层**不得 import 任何重依赖**(numpy/soundfile/torch 都算):spawn 子进程反序列化引擎类时会先 import

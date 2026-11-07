@@ -28,7 +28,7 @@ from ._common import (LORA_FILE, LORA_REPO, OUTPUT_RESOLUTION, REPO, TR_MAX_MEMO
 
 
 class QwenImage21DenoiseEngine(BaseModel):
-    """transformer + VAE(仅编码用)→ 潜变量。仅管线上下文可用。
+    """transformer + VAE(仅编码用)→ 潜变量。任意域可调用(执行槽串行)。
     
     接口地址：engines.QwenImage21DenoiseEngine
     

@@ -26,7 +26,7 @@ from ._common import REPO, TE_MAX_MEMORY, model_dir
 
 
 class QwenImage21TextEncodeEngine(BaseModel):
-    """Qwen3-VL 文本编码(bf16)→ prompt_embeds / mask / image_pad_mask(CPU)。仅管线上下文可用。
+    """Qwen3-VL 文本编码(bf16)→ prompt_embeds / mask / image_pad_mask(CPU)。任意域可调用(执行槽串行)。
     
     接口地址：engines.QwenImage21TextEncodeEngine
     

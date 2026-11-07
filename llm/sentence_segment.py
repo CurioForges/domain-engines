@@ -59,7 +59,7 @@ class SentenceSegmentEngine(BaseModel):
 
     ENV = 'hf4-media'
 
-    HEAVY_INFERENCE = True     # 载权重上 GPU(12l ~1.1G fp32,半精度运行):仅管线上下文可用(base 闸)
+    HEAVY_INFERENCE = True     # 载权重上 GPU(12l ~1.1G fp32,半精度运行):任意域可调用(执行槽串行)
     VRAM_GB = 2.0              # 半精度权重 + 激活;< 单卡 → map_concurrent 可 per-card 复制
 
     def __init__(self, device_id: Optional[int] = None, model_name: str = _DEFAULT_MODEL) -> None:

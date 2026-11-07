@@ -29,7 +29,7 @@ from ._common import (COND_RESOLUTION_MAX, DECODE_TILING_MP, NEG, OUTPUT_RESOLUT
 
 
 class ImageGenEngine(BaseModel):
-    """通用图片引擎:提示词(+参考图)(+画幅列表)→ 每画幅一张图。仅管线上下文可用。
+    """通用图片引擎:提示词(+参考图)(+画幅列表)→ 每画幅一张图。任意域可调用(执行槽串行)。
     
     接口地址：engines.ImageGenEngine
     

@@ -54,7 +54,7 @@ class DemucsEngine(BaseModel[dict[str, str]]):
     """
 
     ENV = 'hf4-media'
-    HEAVY_INFERENCE = True   # 载权重上 GPU:仅管线上下文可用(base 闸 + 纪律测试对拍)
+    HEAVY_INFERENCE = True   # 载权重上 GPU:任意域可调用(执行槽串行)
 
     # 内部配置（外部不可改动，但可控制质量）
     _MODEL_NAME = "htdemucs"  # 使用的模型

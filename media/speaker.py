@@ -58,7 +58,7 @@ class SpeakerEngine(BaseModel):
     """
 
     ENV = 'speech'
-    HEAVY_INFERENCE = True   # 载权重上 GPU:仅管线上下文可用(base 闸 + 纪律测试对拍)
+    HEAVY_INFERENCE = True   # 载权重上 GPU:任意域可调用(执行槽串行)
 
     _MODEL_NAME = "speaker-diarization-3.1"
     _TARGET_SAMPLE_RATE = 16000

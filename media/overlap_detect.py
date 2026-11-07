@@ -45,7 +45,7 @@ class OverlapDetectEngine(BaseModel):
       call_id 可选，用于业务调用去重与取消；不传时采用内核 message_id。
       job_id、attempt、step 为可选审计字段。模型依赖与权重在实际调用时检查。
     """
-    HEAVY_INFERENCE = True   # 载权重上 GPU:仅管线上下文可用(base 闸 + 纪律测试对拍)
+    HEAVY_INFERENCE = True   # 载权重上 GPU:任意域可调用(执行槽串行)
     ENV = 'speech'
 
     _MODEL_NAME = "segmentation-3.0"

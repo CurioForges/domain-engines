@@ -27,7 +27,7 @@ from ._common import (BASE_REPO, CFG_REPO, GGUF_FILE, GGUF_REPO, LIGHT_FILE,
 
 
 class FireRedDiffuseEngine(BaseModel):
-    """FireRed 扩散(GGUF transformer + vae + Lightning),吃 embeds 出图。仅管线上下文可用。
+    """FireRed 扩散(GGUF transformer + vae + Lightning),吃 embeds 出图。任意域可调用(执行槽串行)。
     
     接口地址：engines.FireRedDiffuseEngine
     

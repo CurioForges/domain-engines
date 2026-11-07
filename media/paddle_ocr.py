@@ -82,7 +82,7 @@ class PaddleOCREngine(BaseModel):
     """
 
     ENV = 'paddle-ocr'
-    HEAVY_INFERENCE = True   # 载权重上 GPU:仅管线上下文可用(base 闸 + 纪律测试对拍)
+    HEAVY_INFERENCE = True   # 载权重上 GPU:任意域可调用(执行槽串行)
 
     _MODEL_NAME = "paddleocr-v6"
     # PaddleOCR 默认 CPU 推理，不占 GPU

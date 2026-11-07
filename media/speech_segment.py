@@ -11,7 +11,7 @@
 - 严格模式"找不到两侧都 >min 的切点"兜底:官方复用 while 循环**最后一次尝试**(概率最高帧)的切分结果;本移植改为概率**最低**帧强切。
   ``not_strict=True`` 时不走该分支。
 - 默认参数偏离官方(官方 max 18 / min 0.2 / threshold 0.5,README 建议 max 14–18):本类默认 max 30 / min 2.0,调用方可显式传官方值。骨干 facebook/wav2vec2-xls-r-300m 与多语言
-分类头 ckpt 均在 checkpoints/(hf_cache / shas/)。仅管线上下文可用(重推理闸)。
+分类头 ckpt 均在 checkpoints/(hf_cache / shas/)。任意域可调用(执行槽串行)。
 """
 from __future__ import annotations
 

@@ -397,23 +397,21 @@ class SplitPredictorEngine(BaseModel):
 
     @staticmethod
     def _model_path(lang: str) -> Path | None:
-        name = _LANG_TO_MODEL.get(lang)
-        return models_dir() / _SPACY_SUBDIR / name if name else None
+        from .spacy_bootstrap import model_dir
+        return model_dir(lang)
 
     @classmethod
     def supports(cls, lang: str) -> bool:
-        """该语种能否打分:spaCy 已安装 + 本地有对应 sm 模型。纯检查,不载模型、不留状态。"""
-        import importlib.util
-        p = cls._model_path(lang)
-        return bool(p is not None and p.exists() and importlib.util.find_spec("spacy") is not None)
+        """该语种能否打分：模型已具备或可自动补全（缺包/缺模型会按需安装下载）。"""
+        from .spacy_bootstrap import supported
+        return supported(lang)
 
     def _describe_model(self) -> str:
         return _LANG_TO_MODEL.get(self.lang, f"spacy:{self.lang}")
 
     def _load_impl(self, device_id: str | None = None) -> None:
-        p = self._model_path(self.lang)
-        if p is None or not p.exists():             # 调用方应先 supports();到这里=前置条件缺失,显式失败
-            raise RuntimeError(f"语种 {self.lang} 无本地 spaCy 模型({p}),请先确认 supports(lang)")
+        from .spacy_bootstrap import ensure
+        p = ensure(self.lang)                        # 缺依赖/缺模型时自动补全
         import spacy
         self.model = SplitPredictor(spacy.load(str(p)), self.lang)
         self._model_source = str(p)

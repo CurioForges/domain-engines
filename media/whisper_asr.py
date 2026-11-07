@@ -76,7 +76,7 @@ class WhisperEngine(BaseModel):
     """
 
     ENV = 'hf4-media'
-    HEAVY_INFERENCE = True   # 载权重上 GPU:仅管线上下文可用(base 闸 + 纪律测试对拍)
+    HEAVY_INFERENCE = True   # 载权重上 GPU:任意域可调用(执行槽串行)
     VRAM_GB = 4.0            # large-v3 fp16 权重 ~3.1G + 激活;< 单卡容量 → 批量可按卡各一份
 
     # 注:word_timestamps 用 forward hook 捕获 QK 做对齐(whisper/timing.py),**同进程多线程

@@ -117,7 +117,7 @@ class SpeechSeparationEngine(BaseModel):
       call_id 可选，用于业务调用去重与取消；不传时采用内核 message_id。
       job_id、attempt、step 为可选审计字段。模型依赖与权重在实际调用时检查。
     """
-    HEAVY_INFERENCE = True   # 载权重上 GPU:仅管线上下文可用(base 闸 + 纪律测试对拍)
+    HEAVY_INFERENCE = True   # 载权重上 GPU:任意域可调用(执行槽串行)
     ENV = 'hf4-media'
 
     # 注:clearvoice/MossFormer2 内部有张量未跟 device_id 走,**同进程多线程双卡**会

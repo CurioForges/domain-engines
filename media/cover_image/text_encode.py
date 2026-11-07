@@ -28,7 +28,7 @@ _IMG_TAG = "Picture 1: <|vision_start|><|image_pad|><|vision_end|>"
 
 
 class QwenImageTextEncodeEngine(BaseModel):
-    """Qwen2.5-VL 文本编码(bf16 全精度)→ prompt/negative embeds(CPU)。仅管线上下文可用。
+    """Qwen2.5-VL 文本编码(bf16 全精度)→ prompt/negative embeds(CPU)。任意域可调用(执行槽串行)。
     
     接口地址：engines.QwenImageTextEncodeEngine
     
