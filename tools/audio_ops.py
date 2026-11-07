@@ -90,6 +90,9 @@ def probe_media(path):
 
 def mux_media(video_path, audio_path, output_path, progress_key='', progress_total=0, output_format=None):
     from domains.engines.media.ffmpeg_tools import FfmpegTools
-    return FfmpegTools.mux_video_audio(Path(video_path), Path(audio_path), Path(output_path),
-                                      progress_key=progress_key, progress_total=progress_total,
-                                      output_format=output_format)
+    result = FfmpegTools.mux_video_audio(Path(video_path), Path(audio_path), Path(output_path),
+                                        progress_key=progress_key, progress_total=progress_total,
+                                        output_format=output_format)
+    if isinstance(result, dict):
+        result['path'] = str(output_path)
+    return result

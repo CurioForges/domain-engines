@@ -712,6 +712,19 @@ class EngineDomain:
         c4_outputs = {}
         if c4_media.has_ref(kwargs):
             kwargs, c4_outputs = await self._c4_prepare(declaration.handler, kwargs)
+        if isinstance(items, list) and any(
+                isinstance(item, dict) and c4_media.has_ref(item.get('kwargs') or {})
+                for item in items):
+            prepared_items = []
+            for item in items:
+                entry = dict(item)
+                item_kwargs = entry.get('kwargs') or {}
+                if c4_media.has_ref(item_kwargs):
+                    entry['kwargs'], extra = await self._c4_prepare(
+                        declaration.handler, dict(item_kwargs))
+                    c4_outputs.update(extra)
+                prepared_items.append(entry)
+            items = prepared_items
 
         async def c4_finish(value):
             return await self._c4_finalize(value, c4_outputs) if c4_outputs else value
