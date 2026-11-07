@@ -190,7 +190,7 @@ class SpeechSeparationEngine(BaseModel):
     def _infer_impl(
         self,
         mixture: Path,
-        output_dir: Path,
+        output_dir: Path | None = None,
         output_paths: list | None = None,
         output_format: str | None = None,
         **_kwargs,
@@ -205,6 +205,10 @@ class SpeechSeparationEngine(BaseModel):
             {"tracks": [Path, Path], "sample_rate": int}
         """
         mixture    = Path(mixture)
+        temp_work = output_dir is None
+        if temp_work:
+            import tempfile
+            output_dir = Path(tempfile.mkdtemp(prefix='ss-'))
         output_dir = Path(output_dir)
         output_dir.mkdir(parents=True, exist_ok=True)
 
@@ -240,6 +244,9 @@ class SpeechSeparationEngine(BaseModel):
                 src.replace(dst)
                 moved.append(dst)
             track_paths = moved
+        if temp_work:
+            import shutil
+            shutil.rmtree(output_dir, ignore_errors=True)
             # logger.info(
             #     "SS 轨道 s%d: %s", spk_idx, p.name,
             #     layer="ENGINES", component="SpeechSeparationEngine",
