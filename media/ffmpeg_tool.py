@@ -381,6 +381,7 @@ class FfmpegTool:
         output_path: Union[str, Path],
         gpu_id: Optional[int] = None,
         *,
+        output_format: str | None = None,
         progress_key: str = "",
     ) -> dict:
         """GPU 重压缩：NVDEC 解码 → hevc_nvenc 编码，全程显存直通，无 CPU 回退。
@@ -405,6 +406,7 @@ class FfmpegTool:
         # 未指定 GPU 且有多卡 → 对半切分双卡并行（单文件最快）
         if gpu_id is None and FfmpegTool._get_nvenc_gpu_count() >= 2:
             return FfmpegTool._compress_dual_gpu(inp, Path(output_path),
+                                                 output_format=output_format,
                                                  progress_key=progress_key)
 
         # 单卡编码：gpu_id 指定则固定到该卡，否则默认 0
@@ -423,6 +425,7 @@ class FfmpegTool:
                 # CUDA 帧上下文在拼接段切换时会重建；默认 autoscale 插入软件 scale，无法处理 cuda。
                 # 本方法不请求改尺寸，禁止该隐式转换，保持 NVDEC→NVENC 全显存链路。
                 "-noautoscale",
+                "-f", (output_format or Path(str(output_path)).suffix.lstrip(".").lower() or "mp4"),
                 str(output_path),
             ],
             progress_key=progress_key, progress_total=total,
@@ -621,6 +624,7 @@ class FfmpegTool:
 
     @staticmethod
     def _compress_dual_gpu(inp: Path, output_path: Path, *,
+                           output_format: str | None = None,
                            progress_key: str = "") -> dict:
         """对半切分视频，两张 GPU 并行 hevc_nvenc 编码，stream copy concat 合并。
 
@@ -712,6 +716,7 @@ class FfmpegTool:
                 "-c:v", "copy", "-c:a", "copy",
                 # moov atom 前置，确保平台转码服务读文件头时能定位到完整时间轴
                 "-movflags", "+faststart",
+                "-f", (output_format or output_path.suffix.lstrip(".").lower() or "mp4"),
                 str(output_path.resolve()),
             ])
         finally:

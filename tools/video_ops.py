@@ -36,6 +36,7 @@ def compress_videos(items):
     def run(item,gpu_id=None):
         try:
             FfmpegTool.compress(item['source'],item['output'],gpu_id=gpu_id,
+                                output_format=item.get('output_format'),
                                 progress_key=item.get('progress_key',''))
             return {'ok':True,'path':str(item['output'])}
         except Exception as exc:

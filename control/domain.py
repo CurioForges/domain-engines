@@ -226,7 +226,7 @@ class EngineDomain:
     _C4_OUTPUT_KEYS = ('output_path', 'output')
     _C4_REF_OUTPUT_OPS = {'extract_audio', 'extract_audio_segment', 'concat_audio', 'mix_stems',
                          'fit_audio_duration', 'normalize_video', 'extract_video_slice',
-                         'concat_videos', 'mux_media'}
+                         'concat_videos', 'mux_media', 'retime_video_batch', 'compress_videos'}
 
     async def _c4_prepare(self, operation, kwargs):
         """把 kwargs 里的文件引用解析成原生路径；输出引用先建对象并给显式格式。"""
@@ -236,7 +236,7 @@ class EngineDomain:
         for key in self._C4_INPUT_KEYS:
             if c4_media.is_ref(clean.get(key)):
                 clean[key] = (await c4_media.resolve_input(self.sdk, clean[key])).physical_path
-        for key in ('chunks', 'stems'):
+        for key in ('chunks', 'stems', 'audio'):
             value = clean.get(key)
             if isinstance(value, (list, tuple)) and any(c4_media.is_ref(x) for x in value):
                 clean[key] = [(await c4_media.resolve_input(self.sdk, x)).physical_path for x in value]
@@ -244,28 +244,60 @@ class EngineDomain:
             value = clean.get(key)
             if not c4_media.is_ref(value):
                 continue
-            if operation not in self._C4_REF_OUTPUT_OPS:
-                raise ValueError(f'{operation} 尚未接入 C4 输出引用（先传原生路径）')
-            resolved = await c4_media.create_output(self.sdk, value['owner'], value['virtual_path'])
+            resolved = await self._c4_output(operation, value)
             clean[key] = resolved.physical_path
             if resolved.format:
                 clean.setdefault('output_format', resolved.format)
-            outputs[key] = resolved
+            outputs[resolved.physical_path] = resolved
+        for key in ('segments', 'items'):
+            value = clean.get(key)
+            if not isinstance(value, list):
+                continue
+            items = []
+            for item in value:
+                if not isinstance(item, dict):
+                    items.append(item)
+                    continue
+                item = dict(item)
+                if c4_media.is_ref(item.get('source')):
+                    item['source'] = (await c4_media.resolve_input(self.sdk, item['source'])).physical_path
+                if c4_media.is_ref(item.get('output')):
+                    resolved = await self._c4_output(operation, item['output'])
+                    item['output'] = resolved.physical_path
+                    if resolved.format:
+                        item['output_format'] = resolved.format
+                    outputs[resolved.physical_path] = resolved
+                items.append(item)
+            clean[key] = items
         return clean, outputs
 
-    async def _c4_finalize(self, output, outputs):
-        """工具写完后刷新对象元数据，把返回的原生路径换成文件对象。"""
+    async def _c4_output(self, operation, ref):
         from domains.engines.base import c4_media
-        result = dict(output or {})
-        primary = None
-        for key, resolved in outputs.items():
-            ref = await c4_media.finish_output(self.sdk, resolved)
-            result[key] = ref
-            if primary is None:
-                primary = ref
-        if primary is not None:
-            result['path'] = primary
-        return result
+        if operation not in self._C4_REF_OUTPUT_OPS:
+            raise ValueError(f'{operation} 尚未接入 C4 输出引用（先传原生路径）')
+        return await c4_media.create_output(self.sdk, ref['owner'], ref['virtual_path'])
+
+    async def _c4_finalize(self, output, outputs):
+        """工具写完后刷新对象元数据，把结果里的原生路径换成文件对象。"""
+        from domains.engines.base import c4_media
+        if not outputs:
+            return output
+        mapping = {}
+        for physical, resolved in outputs.items():
+            mapping[physical] = await c4_media.finish_output(self.sdk, resolved)
+
+        def walk(value):
+            if isinstance(value, str):
+                return mapping.get(value, value)
+            if isinstance(value, dict):
+                return {item_key: walk(item_value) for item_key, item_value in value.items()}
+            if isinstance(value, list):
+                return [walk(item) for item in value]
+            if isinstance(value, tuple):
+                return tuple(walk(item) for item in value)
+            return value
+
+        return walk(output)
 
     async def extract_audio(self,msg):
         """提取真实 PCM 音轨。data.kwargs: {input_path, output_path}；返回 {path}。"""
