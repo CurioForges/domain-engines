@@ -224,7 +224,7 @@ class EngineDomain:
     _C4_INPUT_KEYS = ('input_path', 'path', 'source', 'video_path', 'image_path',
                       'audio', 'audio_path', 'source_audio')
     _C4_OUTPUT_KEYS = ('output_path', 'output')
-    _C4_REF_OUTPUT_OPS = {'extract_audio'}
+    _C4_REF_OUTPUT_OPS = {'extract_audio', 'extract_audio_segment', 'concat_audio', 'mix_stems', 'fit_audio_duration'}
 
     async def _c4_prepare(self, operation, kwargs):
         """把 kwargs 里的文件引用解析成原生路径；输出引用先建对象并给显式格式。"""

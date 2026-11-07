@@ -22,9 +22,9 @@ def voice_ref_metrics(audio, sampling_rate):
             'n_syllables':analyze(audio,sampling_rate).n_syllables}
 
 
-def extract_audio_segment(source, output, span, denoise=False):
+def extract_audio_segment(source, output, span, denoise=False, output_format=None):
     from domains.engines.media.ffmpeg_tools import FfmpegTools
-    FfmpegTools.extract_audio_segment(source=Path(source),output=Path(output),span=tuple(span),denoise=denoise)
+    FfmpegTools.extract_audio_segment(source=Path(source),output=Path(output),span=tuple(span),denoise=denoise,output_format=output_format)
     return {'path':str(output)}
 
 
@@ -33,21 +33,21 @@ def score_audio_span(audio_path,start_sec,dur_sec):
     return score_span(audio_path,start_sec,dur_sec)
 
 
-def concat_audio(chunks,output_path):
+def concat_audio(chunks,output_path,output_format=None):
     from domains.engines.media.ffmpeg_tools import FfmpegTools
-    FfmpegTools.concat_audio_segments([Path(p) for p in chunks],Path(output_path))
+    FfmpegTools.concat_audio_segments([Path(p) for p in chunks],Path(output_path),output_format=output_format)
     return {'path':str(output_path)}
 
 
-def fit_audio_duration(source,output,target_dur):
+def fit_audio_duration(source,output,target_dur,output_format=None):
     from domains.engines.media.ffmpeg_tools import FfmpegTools
-    FfmpegTools.fit_audio_duration(Path(source),Path(output),target_dur)
+    FfmpegTools.fit_audio_duration(Path(source),Path(output),target_dur,output_format=output_format)
     return {'path':str(output)}
 
 
-def mix_stems(stems,output):
+def mix_stems(stems,output,output_format=None):
     from domains.engines.media.ffmpeg_tools import FfmpegTools
-    FfmpegTools.mix_stems([Path(p) for p in stems],Path(output))
+    FfmpegTools.mix_stems([Path(p) for p in stems],Path(output),output_format=output_format)
     return {'path':str(output)}
 
 

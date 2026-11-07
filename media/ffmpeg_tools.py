@@ -23,6 +23,11 @@ from .ffmpeg_tool import FfmpegTool
 
 class FfmpegTools:
 
+    @staticmethod
+    def _fmt(output, output_format, default):
+        """C4：物理文件无扩展名，输出格式由文件对象显式给出。"""
+        return (output_format or Path(str(output)).suffix.lstrip(".").lower() or default)
+
     # ── 音频提取 ──────────────────────────────────────────────────────────
 
     @staticmethod
@@ -81,6 +86,7 @@ class FfmpegTools:
     def mix_stems(
         stem_paths: list[Path],
         output_path: Union[str, Path],
+        output_format: str | None = None,
     ) -> dict:
         """将多个音频 stem（drums/bass/other）混合为单声道背景轨（pcm_s16le）。"""
         inputs: list[str] = []
@@ -88,6 +94,7 @@ class FfmpegTools:
             inputs += ["-i", str(p)]
         n = len(stem_paths)
         labels = "".join(f"[{i}:a]" for i in range(n))
+        fmt = FfmpegTools._fmt(output_path, output_format, "wav")
         return FfmpegTool.run([
             *inputs,
             "-filter_complex",
@@ -95,6 +102,7 @@ class FfmpegTools:
             "[mix]alimiter=level_in=1:level_out=1:limit=0.95:attack=5:release=50[out]",
             "-map", "[out]",
             "-acodec", "pcm_s16le",
+            "-f", fmt,
             str(output_path),
         ])
 
@@ -104,6 +112,7 @@ class FfmpegTools:
         filter_complex: str,
         output_path: Union[str, Path],
         *,
+        output_format: str | None = None,
         progress_key: str = "",
         progress_total: float = 0.0,
     ) -> dict:
@@ -124,6 +133,7 @@ class FfmpegTools:
                 "-filter_complex_script", script_path,
                 "-map", "[out]",
                 "-acodec", "pcm_s16le",
+                "-f", FfmpegTools._fmt(output_path, output_format, "wav"),
                 str(output_path),
             ], progress_key=progress_key, progress_total=progress_total)
         finally:
@@ -137,6 +147,7 @@ class FfmpegTools:
         chunks: list[Path],
         output_path: Union[str, Path],
         *,
+        output_format: str | None = None,
         progress_key: str = "",
         progress_total: float = 0.0,
     ) -> dict:
@@ -153,6 +164,7 @@ class FfmpegTools:
             "-filter_complex", concat,
             "-map", "[out]",
             "-acodec", "pcm_s16le",
+            "-f", FfmpegTools._fmt(output_path, output_format, "wav"),
             str(output_path),
         ], progress_key=progress_key, progress_total=progress_total)
 
@@ -162,11 +174,13 @@ class FfmpegTools:
     def convert_audio(
         input_path: Union[str, Path],
         output_path: Union[str, Path],
+        output_format: str | None = None,
     ) -> dict:
         """将任意音频转为管线标准格式（pcm_s16le）。"""
         return FfmpegTool.run([
             "-i", str(input_path),
             "-acodec", "pcm_s16le",
+            "-f", FfmpegTools._fmt(output_path, output_format, "wav"),
             str(output_path),
         ])
 
@@ -178,6 +192,7 @@ class FfmpegTools:
         output: Union[str, Path],
         span: tuple[float, float],
         *,
+        output_format: str | None = None,
         denoise: bool = False,
     ) -> dict:
         """从音频中截取 span=(start, end) 区间，可选去噪（pcm_s16le 输出）。静音判定不在这里(engines ``pause_detect``)。"""
@@ -188,7 +203,7 @@ class FfmpegTools:
         cmd: list[str] = ["-i", str(source), "-ss", str(start), "-to", str(end)]
         if af_parts:
             cmd += ["-af", ",".join(af_parts)]
-        cmd += ["-acodec", "pcm_s16le", str(output)]
+        cmd += ["-acodec", "pcm_s16le", "-f", FfmpegTools._fmt(output, output_format, "wav"), str(output)]
         return FfmpegTool.run(cmd)
 
     # ── 视频归一化 ────────────────────────────────────────────────────────
@@ -434,6 +449,7 @@ class FfmpegTools:
         input_path: Union[str, Path],
         output_path: Union[str, Path],
         target_duration: float,
+        output_format: str | None = None,
     ) -> dict:
         """将音频精确拉伸/压缩至目标时长（采样点级精确）。
 
@@ -471,6 +487,7 @@ class FfmpegTools:
             "-i", str(input_path),
             "-af", af,
             "-acodec", "pcm_s16le",
+            "-f", FfmpegTools._fmt(output_path, output_format, "wav"),
             str(output_path),
         ])
 
