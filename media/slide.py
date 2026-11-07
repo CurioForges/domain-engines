@@ -470,7 +470,11 @@ class SlideEngine(BaseModel):
     def _infer_impl(  # type: ignore[override]
         self, input_data: dict[str, Any], output: str | Path,
         duration: float = 5.0, loop_phase: float = 0.0,
-        fly_out: bool = True, **_ignored: Any,
+        fly_out: bool = True,
+        outputs: dict[str, str] | None = None,
+        output_format: str | None = None,
+        output_formats: dict[str, str] | None = None,
+        **_ignored: Any,
     ) -> dict[str, Any]:
         """input_data:结构化文本(schema 见模块 docstring);output:片段路径(.mp4);
         duration:片段总时长秒(含进出场);loop_phase:声波条起始相位(接上一段 next_phase);
@@ -480,9 +484,11 @@ class SlideEngine(BaseModel):
         if self.model is None:
             raise RuntimeError("SlideEngine 未加载(请在 with 上下文内调用)")
         t0 = time.monotonic()
-        out_path = Path(output)
+        out_path = Path(outputs["video"]) if outputs and "video" in outputs else Path(output)
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        card_png = out_path.with_suffix(".card.png")
+        card_png = (Path(outputs["card"]) if outputs and "card" in outputs
+                    else out_path.with_suffix(".card.png"))
+        card_png.parent.mkdir(parents=True, exist_ok=True)
         html_path = out_path.with_suffix(".card.html")
         html_path.write_text(self._layout(dict(input_data)), encoding="utf-8")
 
@@ -550,7 +556,9 @@ class SlideEngine(BaseModel):
                 cmd += ["-i", str(pp)]
             cmd += ["-filter_complex",
                     "".join(f"[{i}]" for i in range(len(parts))) + f"concat=n={len(parts)}:v=1:a=0,format=yuv420p",
-                    "-r", str(_FPS), "-an", str(out_path)]
+                    "-r", str(_FPS), "-an",
+                    "-f", ((output_formats or {}).get("video") or output_format or "mp4"),
+                    str(out_path)]
             r = subprocess.run(cmd, capture_output=True)
         for tmp in (p_in, p_cyc, p_out, p_hold):
             tmp.unlink(missing_ok=True)

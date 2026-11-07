@@ -230,7 +230,8 @@ class EngineDomain:
                          'fit_audio_duration', 'normalize_video', 'extract_video_slice',
                          'concat_videos', 'mux_media', 'retime_video_batch', 'compress_videos',
                          'DemucsEngine', 'image_tool', 'RifeEngine', 'TextEraseEngine',
-                         'IndexTTSEngine', 'SpeechSeparationEngine', 'ImageGenEngine'}
+                         'IndexTTSEngine', 'SpeechSeparationEngine', 'ImageGenEngine', 'SlideEngine',
+                         'ingest_video'}
 
     async def _c4_prepare(self, operation, kwargs):
         """把 kwargs 里的文件引用解析成原生路径；输出引用先建对象并给显式格式。"""
@@ -266,10 +267,11 @@ class EngineDomain:
                 if resolved.format:
                     formats.add(resolved.format)
                 outputs[resolved.physical_path] = resolved
-            if len(formats) > 1:
-                raise ValueError('同一个 outputs 映射必须使用同一种格式')
             if formats:
-                clean.setdefault('output_format', next(iter(formats)))
+                if len(set(formats.values())) == 1:
+                    clean.setdefault('output_format', next(iter(formats.values())))
+                else:
+                    clean.setdefault('output_formats', formats)
             clean['outputs'] = resolved_outputs
         output_paths = clean.get('output_paths')
         if isinstance(output_paths, (list, tuple)) and any(c4_media.is_ref(x) for x in output_paths):
