@@ -814,14 +814,12 @@ class EngineDomain:
                         future = asyncio.run_coroutine_threadsafe(self.sdk.request(progress['target'],'Volatile',data={
                             'job_id':data['job_id'],'attempt':data['attempt'],'message_id':msg.message_id,
                             'fraction':fraction,'message':f'{declaration.handler} {done}/{total}'}),loop)
-                        def _report(fut, target=progress['target']):
+                        def _discard(fut):
                             try:
-                                fut.result()
-                            except Exception as error:  # noqa: BLE001 - 进度失败不影响任务
-                                self.sdk.logger.warning(
-                                    f'进度回传失败 target={target}: {error}', layer='ENGINES',
-                                    component=declaration.handler)
-                        future.add_done_callback(_report)
+                                fut.result()   # 只消费异常，静默丢弃：进度是旁路信息
+                            except Exception:  # noqa: BLE001
+                                pass
+                        future.add_done_callback(_discard)
 
                 def run():
                     event = self._worker_events(call_id, loop, record, on_progress)

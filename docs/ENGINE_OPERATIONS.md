@@ -115,5 +115,5 @@
 ## 批量进度回传是旁路
 
 - 引擎批量执行时把 `done/total` 投递给 `progress.target`（管线为 `pipelines.engine_progress`）。
-- 该投递为**异步 fire-and-forget**：不等待、不设 30s 超时；失败只记 warning，不会打断/判失败正在执行的推理。
+- 该投递为**异步 fire-and-forget**：不等待、不设超时；失败静默丢弃，不记日志，也绝不会打断/判失败正在执行的推理。
 - 管线侧仍按 `job_id + message_id + attempt` 校验迟到消息，语义不变。
