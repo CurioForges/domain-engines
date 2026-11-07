@@ -88,3 +88,10 @@
 - **本地 Ollama（loopback、未带 /v1）不设任何超时或执行预算**：`/api/tags` 探测、chat/生成、重试预算、卸载等待都不受限；模型冷加载/长生成需要多久就等多久，取消由调用方的取消探针负责。
 - **远端 API（OpenAI 兼容网关/云模型）保留超时**：默认 `timeout=300s`、`retry_budget=300s`，由设置项控制。
 - `cloud_term_translator` 这类明确的网络服务继续显式传 timeout。
+
+## 来源探测的常驻元数据 worker
+
+- `engines.probe_source` 不再每次起进程：首次探测懒启动一个 **CPU-only** `WorkerSession`，之后复用同一 worker（设置变化或进程死亡时自动重建）。
+- 探测不参与模型执行锁，`source_probe_slots=1` 保证同一 worker 上的请求串行；超时/取消时丢弃并重建 worker。
+- 本地文件走 ffprobe，远端 URL 走 yt-dlp 元数据；两种都只读，不下载媒体、不载模型。
+- 关闭域时 `stop_work` 会关闭该常驻 worker。
