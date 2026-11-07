@@ -23,6 +23,13 @@ _LEVEL_METHOD = {
 _TEXT_LIMIT = 4096
 _MESSAGE_LIMIT = 16000
 _phase_var: contextvars.ContextVar[str] = contextvars.ContextVar("atelier_engine_phase", default="")
+_LOCAL_SINK: Callable[[dict], None] | None = None
+
+
+def set_local_sink(sink: Callable[[dict], None] | None) -> None:
+    """worker 进程内：记录没有 SDK 时交给这个 sink（通常是 stdout/IPC 日志队列）。"""
+    global _LOCAL_SINK
+    _LOCAL_SINK = sink
 
 
 class phase_scope:
@@ -138,8 +145,16 @@ def normalize(payload: Any) -> tuple[str, str, dict]:
 
 
 def emit(sdk: Any, payload: Any) -> None:
-    """把一条记录交给内核；任何异常都不允许影响调用方（日志不能反噬业务）。"""
+    """把一条记录交给内核；任何异常都不允许影响调用方（日志不能反噬业务）。
+
+    worker 进程里没有 ``sdk``：回退到 ``_LOCAL_SINK``，由 worker 的日志出口统一转发。
+    """
     try:
+        if sdk is None:
+            method, message, fields = normalize(payload)
+            if _LOCAL_SINK is not None:
+                _LOCAL_SINK({'level': method, 'message': message, **fields})
+            return
         method, message, fields = normalize(payload)
         getattr(sdk.logger, method)(message, **fields)
     except Exception:  # noqa: BLE001

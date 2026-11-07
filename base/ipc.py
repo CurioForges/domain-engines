@@ -39,6 +39,8 @@ class _MpQueueLogHandler(_ForwardingHandler):
 
 def install_sink(sink: Callable[[dict], None], *, identity: str = "", level: int = logging.INFO) -> logging.Logger:
     """子进程：接管 root logger，把记录转发给 sink（替代 0.2 的 attach_worker_sink）。"""
+    from .kernel_logging import set_local_sink
+    set_local_sink(sink)
     root = logging.getLogger()
     for handler in list(root.handlers):
         root.removeHandler(handler)

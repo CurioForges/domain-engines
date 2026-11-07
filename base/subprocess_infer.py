@@ -86,7 +86,7 @@ class _SubprocessInferMixin:
                 if rec is None:
                     break
                 with contextlib.suppress(Exception):
-                    emit_log(self.sdk, rec)
+                    emit_log(getattr(self, 'sdk', None), rec)
             with contextlib.suppress(Exception):
                 while True:
                     rec = log_q.get_nowait()

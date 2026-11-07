@@ -224,7 +224,7 @@ class _ConcurrentMixin:
                 got_any = True
                 if rec is not None:
                     with contextlib.suppress(Exception):
-                        emit_log(cls.sdk, rec)
+                        emit_log(getattr(cls, 'sdk', None), rec)
 
         def _drain_once() -> bool:
             with log_lock:
