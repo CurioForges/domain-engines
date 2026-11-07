@@ -576,6 +576,15 @@ class EngineDomain:
             raise ValueError('只有 batch 操作接受 items')
         fingerprint = hashlib.sha256(json.dumps([declaration.handler, mode, init, args, kwargs, items, collect_errors, progress],
                                                 sort_keys=True, allow_nan=False).encode()).hexdigest()
+        # 管线传参用引擎数据引用（$engine_data）表达图片/数组：先还原成真实对象，
+        # 否则下面给 worker 重新编码时会撞上"保留字段"校验。
+        codec = self._codec()
+        try:
+            init, args, kwargs = codec.decode(init), codec.decode(args), codec.decode(kwargs)
+            if items is not None:
+                items = codec.decode(items)
+        except Exception as exc:  # noqa: BLE001
+            raise ValueError(f'引擎参数中的数据引用无法解析: {exc}') from exc
         entry = {'cancel': Cancellation(), 'engine': None, 'source': msg.source_domain,
                  'message_id': msg.message_id, 'logical_id': getattr(msg, 'logical_id', None),
                  'log_state': {'component': declaration.handler}}
