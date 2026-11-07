@@ -43,6 +43,15 @@ def _ensure_ffmpeg_path() -> None:
         _prepend_dir_to_path(d)
 
 
+def _size_text(size: float) -> str:
+    """人类可读大小：KB 级文件不再显示成 0.0 MB。"""
+    if size >= 1_048_576:
+        return f"{size / 1_048_576:.2f} MB"
+    if size >= 1024:
+        return f"{size / 1024:.1f} KB"
+    return f"{int(size)} B"
+
+
 class FfmpegTool:
     """FFmpeg / FFprobe 工具（模型层，与管线 S02·S08–S11 对接）。
 
@@ -680,8 +689,8 @@ class FfmpegTool:
                     progress_cb=_progress_cb(idx) if progress_key else None,
                 )
                 elapsed = _time.perf_counter() - t0
-                size_mb = out.stat().st_size / 1_048_576 if out.exists() else 0
-                logger.info("GPU%d 编码完成 耗时 %.1fs  输出 %.1f MB", idx, elapsed, size_mb, extra={'layer': "ENGINES", 'component': "FfmpegTool"})
+                size_text = _size_text(out.stat().st_size if out.exists() else 0)
+                logger.info("GPU%d 编码完成 耗时 %.1fs  输出 %s", idx, elapsed, size_text, extra={'layer': "ENGINES", 'component': "FfmpegTool"})
                 results[idx] = result
             except BaseException as exc:
                 errors[idx] = exc
@@ -705,7 +714,7 @@ class FfmpegTool:
                 tmp.unlink(missing_ok=True)
             raise (errors[0] or errors[1])  # type: ignore[misc]
 
-        logger.info("双卡编码均完成，合并两段 stream copy...", extra={'layer': "ENGINES", 'component': "FfmpegTool"})
+        logger.info("双卡编码均完成，合并两段 stream copy（GPU0 %s / GPU1 %s）", _size_text(tmp0.stat().st_size if tmp0.exists() else 0), _size_text(tmp1.stat().st_size if tmp1.exists() else 0), extra={'layer': "ENGINES", 'component': "FfmpegTool"})
         concat_txt.write_text(
             f"file '{tmp0.resolve().as_posix()}'\nfile '{tmp1.resolve().as_posix()}'\n",
             encoding="utf-8",
@@ -725,8 +734,8 @@ class FfmpegTool:
             tmp1.unlink(missing_ok=True)
 
         total = _time.perf_counter() - t_start
-        out_mb = output_path.stat().st_size / 1_048_576 if output_path.exists() else 0
-        logger.info("双卡压缩完成 总耗时 %.1fs  最终输出 %.1f MB", total, out_mb, extra={'layer': "ENGINES", 'component': "FfmpegTool"})
+        out_text = _size_text(output_path.stat().st_size if output_path.exists() else 0)
+        logger.info("双卡压缩完成 总耗时 %.1fs  最终输出 %s", total, out_text, extra={'layer': "ENGINES", 'component': "FfmpegTool"})
         return results[0] or {}
 
     def _check_gpu_available(self) -> bool:
