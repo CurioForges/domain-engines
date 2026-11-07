@@ -85,6 +85,6 @@
 
 ## LLM 客户端超时策略
 
-- **本地 Ollama（loopback、未带 /v1）不设任何传输超时**：`/api/tags` 探测、chat/生成、卸载等待都不使用 timeout；模型冷加载需要多久就等多久，取消由调用方的取消探针负责。
+- **本地 Ollama（loopback、未带 /v1）不设任何超时或执行预算**：`/api/tags` 探测、chat/生成、重试预算、卸载等待都不受限；模型冷加载/长生成需要多久就等多久，取消由调用方的取消探针负责。
 - **远端 API（OpenAI 兼容网关/云模型）保留超时**：默认 `timeout=300s`、`retry_budget=300s`，由设置项控制。
 - `cloud_term_translator` 这类明确的网络服务继续显式传 timeout。

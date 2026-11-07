@@ -206,12 +206,13 @@ class LLMClient:
 
     def _call(self, operation, *, stream=False, negotiate=None):
         """Retry only before a stream is handed to its consumer; never replay output."""
-        self._deadline = time.monotonic() + self._retry_budget
+        # 本地 Ollama：不设执行预算（模型冷加载/长生成可无限等待，取消由取消探针负责）。
+        self._deadline = None if self._timeout is None else time.monotonic() + self._retry_budget
         try:
             for attempt in range(self._retry_attempts):
                 while True:
                     self._check_cancelled()
-                    if time.monotonic() >= self._deadline:
+                    if self._deadline is not None and time.monotonic() >= self._deadline:
                         raise TimeoutError('LLM retry budget exhausted')
                     response = None
                     self._response_headers = {}
@@ -220,10 +221,10 @@ class LLMClient:
                         if stream:
                             iterator = iter(response)
                             first = next(iterator, None)  # Ollama sends the request lazily.
-                            if time.monotonic() >= self._deadline:
+                            if self._deadline is not None and time.monotonic() >= self._deadline:
                                 raise TimeoutError('LLM retry budget exhausted')
                             return self._stream_response(response, iterator, first)
-                        if time.monotonic() >= self._deadline:
+                        if self._deadline is not None and time.monotonic() >= self._deadline:
                             raise TimeoutError('LLM retry budget exhausted')
                         return response
                     except Exception as error:
@@ -236,7 +237,7 @@ class LLMClient:
                         ceiling = min(30.0, 2.0 * (2 ** min(attempt, 10)))
                         delay = max(random.uniform(ceiling / 2, ceiling),
                                     self._retry_after(error, self._response_headers))
-                        if delay >= self._deadline - time.monotonic():
+                        if self._deadline is not None and delay >= self._deadline - time.monotonic():
                             raise  # Preserve the upstream error when its requested wait exceeds budget.
                         status = getattr(error, 'status_code', None)
                         if status is None:
