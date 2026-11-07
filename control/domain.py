@@ -488,6 +488,20 @@ class EngineDomain:
             else:
                 kernel_logging.emit(self.sdk, record)
 
+    def _emit_call_progress(self, call_id, component, total, done, *,
+                            state=None, waiting=False, message=None):
+        """主进程统一发引擎调用进度卡（key=call:<call_id>，含总数/完成数/终态）。"""
+        total = max(1, int(total or 1))
+        done = max(0, min(total, int(done or 0)))
+        fields = {'ephemeral': True, 'key': f'call:{call_id}', 'frac': done / total,
+                  'waiting': bool(waiting)}
+        if state:
+            fields['state'] = state
+            if state == 'completed':
+                fields['done'] = True
+        self.sdk.logger.info(message or f'{component} {done}/{total} 项',
+                             component=component, layer='ENGINES', **fields)
+
     async def _execution_stage(self, call_id, event, record=None):
         entry = self.active[call_id]
         state = {key: event[key] for key in ('stage', 'stage_at', 'worker_pid', 'profile', 'operation') if key in event}
@@ -505,7 +519,23 @@ class EngineDomain:
         terminal = stage in ('succeeded', 'failed', 'cancelled')
         # 一次调用只有一条实时进度行,key 统一为 call:<call_id>;阶段只写文案,不另开卡片。
         log_state = entry['log_state']
-        if terminal or stage not in _STAGE_PROGRESS_VISIBLE:
+        if record is not None:
+            total = max(1, int(record.get('batch_size') or 1))
+            done = int(record.get('completed_items') or 0)
+            if terminal:
+                done = total if stage == 'succeeded' else min(done, total)
+                state_name = {'succeeded': 'completed', 'failed': 'failed', 'cancelled': 'cancelled'}[stage]
+                started = record.get('started_at') or record.get('queued_at')
+                elapsed = max(0.0, time.time() - started) if started else 0.0
+                self._emit_call_progress(call_id, component, total, done, state=state_name,
+                                         message=f'{component} {done}/{total} 项，耗时 {elapsed:.2f} 秒')
+                log_state.pop('progress_open', None)
+            elif stage in _STAGE_PROGRESS_VISIBLE:
+                log_state['progress_open'] = True
+                self._emit_call_progress(call_id, component, total, done,
+                                         waiting=stage in ('queued', 'loading'),
+                                         message=f'{component} {done}/{total} 项')
+        elif terminal or stage not in _STAGE_PROGRESS_VISIBLE:
             if log_state.pop('progress_open', False):
                 self.sdk.logger.info('', ephemeral=True, key=f'call:{call_id}',
                                      waiting=False, done=True, component=component)
@@ -813,6 +843,8 @@ class EngineDomain:
                 def on_progress(done,total):
                     record['completed_items'] = done
                     entry['log_state']['completed_items'] = done
+                    self._emit_call_progress(call_id, declaration.handler, total, done,
+                                             message=f'{declaration.handler} {done}/{total} 项')
                     entry['log_state']['progress_open'] = True
                     self.sdk.logger.info(f'批量执行 {done}/{total}', ephemeral=True,
                                          key=f'call:{call_id}', frac=done/total,
@@ -897,14 +929,16 @@ class EngineDomain:
                         state = {'succeeded': 'finish', 'cancelled': 'cancel', 'failed': 'fail'}.get(record['status'], 'fail')
                         label = {'finish': '完成', 'cancel': '已取消', 'fail': '失败'}[state]
                         elapsed = record['finished_at'] - record['started_at']
-                        self.sdk.logger.info(f'引擎调用{label} {declaration.handler}，共 {len(items)} 项，耗时 {elapsed:.2f} 秒',
+                        _done = len(items) if record['status'] == 'succeeded' else min(int(record.get('completed_items') or 0), len(items))
+                        self.sdk.logger.info(f'引擎调用{label} {declaration.handler}，共 {len(items)} 项，完成 {_done}/{len(items)} 项，耗时 {elapsed:.2f} 秒',
                                              component=declaration.handler, layer='ENGINES',
                                              phase=f'call:{state}:{call_id}')
                     elif record.get('started_at') is not None:
                         state = {'succeeded': 'finish', 'cancelled': 'cancel', 'failed': 'fail'}.get(record['status'], 'fail')
                         label = {'finish': '完成', 'cancel': '已取消', 'fail': '失败'}[state]
                         elapsed = record['finished_at'] - record['started_at']
-                        self.sdk.logger.info(f'引擎调用{label} {declaration.handler}，耗时 {elapsed:.2f} 秒',
+                        _done = 1 if record['status'] == 'succeeded' else 0
+                        self.sdk.logger.info(f'引擎调用{label} {declaration.handler}，完成 {_done}/1 项，耗时 {elapsed:.2f} 秒',
                                              component=declaration.handler, layer='ENGINES',
                                              phase=f'call:{state}:{call_id}')
                     await self.save(call_id, record)
