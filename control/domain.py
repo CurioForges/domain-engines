@@ -241,7 +241,7 @@ class EngineDomain:
         for key in self._C4_INPUT_KEYS:
             if c4_media.is_ref(clean.get(key)):
                 clean[key] = (await c4_media.resolve_input(self.sdk, clean[key])).physical_path
-        for key in ('chunks', 'stems', 'audio'):
+        for key in ('chunks', 'stems', 'audio', 'images'):
             value = clean.get(key)
             if isinstance(value, (list, tuple)) and any(c4_media.is_ref(x) for x in value):
                 clean[key] = [(await c4_media.resolve_input(self.sdk, x)).physical_path for x in value]
