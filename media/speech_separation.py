@@ -191,6 +191,8 @@ class SpeechSeparationEngine(BaseModel):
         self,
         mixture: Path,
         output_dir: Path,
+        output_paths: list | None = None,
+        output_format: str | None = None,
         **_kwargs,
     ) -> dict:
         """将混合人声分离为 2 条独立音轨。
@@ -226,6 +228,18 @@ class SpeechSeparationEngine(BaseModel):
             if not p.exists():
                 raise FileNotFoundError(f"SS: 分离输出不存在 {p}")
             track_paths.append(p)
+        if output_paths is not None:
+            if len(output_paths) != len(track_paths):
+                raise ValueError(f"SS: output_paths needs {len(track_paths)} tracks, got {len(output_paths)}")
+            if output_format and str(output_format).lower() != "wav":
+                raise ValueError("SpeechSeparationEngine only writes wav")
+            moved: list[Path] = []
+            for src, dst in zip(track_paths, output_paths):
+                dst = Path(dst)
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                src.replace(dst)
+                moved.append(dst)
+            track_paths = moved
             # logger.info(
             #     "SS 轨道 s%d: %s", spk_idx, p.name,
             #     layer="ENGINES", component="SpeechSeparationEngine",

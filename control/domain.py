@@ -230,7 +230,7 @@ class EngineDomain:
                          'fit_audio_duration', 'normalize_video', 'extract_video_slice',
                          'concat_videos', 'mux_media', 'retime_video_batch', 'compress_videos',
                          'DemucsEngine', 'image_tool', 'RifeEngine', 'TextEraseEngine',
-                         'IndexTTSEngine'}
+                         'IndexTTSEngine', 'SpeechSeparationEngine'}
 
     async def _c4_prepare(self, operation, kwargs):
         """把 kwargs 里的文件引用解析成原生路径；输出引用先建对象并给显式格式。"""
@@ -271,6 +271,19 @@ class EngineDomain:
             if formats:
                 clean.setdefault('output_format', next(iter(formats)))
             clean['outputs'] = resolved_outputs
+        output_paths = clean.get('output_paths')
+        if isinstance(output_paths, (list, tuple)) and any(c4_media.is_ref(x) for x in output_paths):
+            resolved_list = []
+            for ref in output_paths:
+                if not c4_media.is_ref(ref):
+                    resolved_list.append(ref)
+                    continue
+                resolved = await self._c4_output(operation, ref)
+                resolved_list.append(resolved.physical_path)
+                outputs[resolved.physical_path] = resolved
+                if resolved.format:
+                    clean.setdefault('output_format', resolved.format)
+            clean['output_paths'] = resolved_list
         for key in ('segments', 'items'):
             value = clean.get(key)
             if not isinstance(value, list):
