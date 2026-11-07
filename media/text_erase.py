@@ -171,6 +171,7 @@ class TextEraseEngine(BaseModel):
         self,
         input_data: Any,
         output: str | Path | None = None,
+        output_format: Optional[str] = None,
         prompt: Optional[str] = None,
         size: Optional[tuple[int, int]] = None,
         steps: Optional[int] = None,
@@ -207,8 +208,9 @@ class TextEraseEngine(BaseModel):
         if output:
             out_path = Path(output)
             out_path.parent.mkdir(parents=True, exist_ok=True)
-            img.save(out_path, "JPEG", quality=95) if out_path.suffix.lower() in (".jpg", ".jpeg") \
-                else img.save(out_path)
+            image_format = {".jpg": "JPEG", ".jpeg": "JPEG", ".png": "PNG", ".webp": "WEBP"}.get(
+                out_path.suffix.lower(), (output_format or "JPEG").upper())
+            img.save(out_path, image_format, quality=95)
             result["output"] = out_path
         logger.info("TextEraseEngine: 抹字完成 %dx%d 步=%d 耗时=%.1fs%s", out_size[0], out_size[1], ssteps, time.monotonic() - t0, f" → {Path(output).name}" if output else "", extra={'layer': "ENGINES", 'component': "TextEraseEngine"})
         return result

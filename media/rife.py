@@ -5,7 +5,7 @@ DEBUG(5s 节流)仅收尾一行 INFO 汇总;权重路径改 CWD 相对 checkpoin
 """
 import logging
 from ..base import BaseModel, models_dir
-from .ffmpeg_tool import FfmpegTool
+from .ffmpeg_tool import FfmpegTool, resolve_output_format
 logger = logging.getLogger(__name__)
 from typing import Any, Optional, Union
 from pathlib import Path
@@ -165,6 +165,7 @@ class RifeEngine(BaseModel):
         output_path: Union[str, Path],
         target_duration: Optional[float] = None,
         speed_ratio: Optional[float] = None,
+        output_format: Optional[str] = None,
     ) -> dict:
         """调整视频片段速度以匹配目标时长。
 
@@ -231,6 +232,7 @@ class RifeEngine(BaseModel):
                     local_encoder,
                     local_orig_count,
                     local_target_count,
+                    output_format=output_format,
                 )
                 local_method = "rife_interpolate"
             else:
@@ -246,6 +248,7 @@ class RifeEngine(BaseModel):
                     "-vf", f"setpts={local_pts}*(PTS-STARTPTS),fps={local_fps_str}",
                     "-c:v", local_encoder, "-preset", "fast",
                     *self._encoder_quality_args(local_encoder),
+                    "-f", resolve_output_format(local_out, output_format),
                     str(local_out),
                 ])
                 return {
@@ -333,6 +336,7 @@ class RifeEngine(BaseModel):
         encoder: str,
         orig_count: int,
         target_count: int,
+        output_format: Optional[str] = None,
     ) -> int:
         """逐帧流式插值：读帧/多模型并发推理/rawvideo 管道编码三阶段流水并发。
 
@@ -405,6 +409,7 @@ class RifeEngine(BaseModel):
                     *self._encoder_quality_args(encoder),
                     "-pix_fmt", "yuv420p",
                     "-movflags", "+faststart",
+                    "-f", resolve_output_format(output_path, output_format),
                     str(output_path),
                 ]
                 local_ffmpeg_proc = FfmpegTool.popen(
