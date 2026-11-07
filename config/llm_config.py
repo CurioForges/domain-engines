@@ -1,5 +1,4 @@
 """Pure LLM configuration; safe to import in the lightweight controller."""
-import os
 
 _ENGINE_CFG: dict = {}
 
@@ -44,9 +43,11 @@ def _client_host(value) -> str:
 
 
 def ollama_host() -> str:
-    """ollama 端点唯一取值链:engines_settings(prime 进 _ENGINE_CFG)→ OLLAMA_HOST 环境(.env)
-    → 本机 11434。**统一**:所有 LLM 引擎经 __init__ 走这里,库内不得再写字面量端点。"""
-    return (_client_host(_ENGINE_CFG.get("ollama_host"))
-            or _client_host(os.environ.get("OLLAMA_HOST", ""))
-            or "http://localhost:11434")
+    """ollama 端点唯一取值链:**engines_settings**(prime 进 _ENGINE_CFG)→ 本机 11434。
+
+    只认设置，不读 OLLAMA_HOST 环境变量：那是 Ollama 服务端的监听地址（常为 0.0.0.0），
+    当成客户端连接目标没有意义，会自动把服务端配置带进客户端。
+    **统一**:所有 LLM 引擎经 __init__ 走这里,库内不得再写字面量端点。
+    """
+    return _client_host(_ENGINE_CFG.get("ollama_host")) or "http://127.0.0.1:11434"
 
