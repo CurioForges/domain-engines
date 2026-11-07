@@ -165,6 +165,8 @@ class DemucsEngine(BaseModel[dict[str, str]]):
         input_data: Union[str, Path],
         output_dir: Union[str, Path, None] = None,
         sample_rate: Optional[int] = None,
+        outputs: Optional[dict[str, str]] = None,
+        output_format: Optional[str] = None,
     ) -> dict[str, str]:
         """对**一段**音频做 htdemucs 分离,各 stem 落 wav,返回 ``{stem: 路径}``。
 
@@ -203,11 +205,17 @@ class DemucsEngine(BaseModel[dict[str, str]]):
         ).squeeze(0)                                   # (sources, ch, samples)
 
         out_dir = Path(output_dir) if output_dir else path.parent / f"{path.stem}_stems"
-        out_dir.mkdir(parents=True, exist_ok=True)
+        if outputs is None:
+            out_dir.mkdir(parents=True, exist_ok=True)
+        fmt = (output_format or "WAV").upper()
+        if outputs is not None:
+            missing = set(self.model.sources) - set(outputs)
+            if missing:
+                raise ValueError(f"outputs missing stems: {sorted(missing)}")
         result: dict[str, str] = {}
         for i, stem in enumerate(self.model.sources):
-            op = out_dir / f"{path.stem}_{stem}.wav"
-            sf.write(str(op), sources[i].cpu().numpy().T, sr)         # (ch,samples) → (samples,ch)
+            op = Path(outputs[stem]) if outputs is not None else out_dir / f"{path.stem}_{stem}.wav"
+            sf.write(str(op), sources[i].cpu().numpy().T, sr, format=fmt)         # (ch,samples) → (samples,ch)
             if stem == "vocals":
                 self._apply_vocals_gate(op)
             result[stem] = str(op)

@@ -222,11 +222,12 @@ class EngineDomain:
 
     # ── C4 文件对象桥（B2）───────────────────────────────────────────────
     _C4_INPUT_KEYS = ('input_path', 'path', 'source', 'video_path', 'image_path',
-                      'audio', 'audio_path', 'source_audio', 'concat_list_path')
+                      'audio', 'audio_path', 'source_audio', 'concat_list_path', 'input_data')
     _C4_OUTPUT_KEYS = ('output_path', 'output')
     _C4_REF_OUTPUT_OPS = {'extract_audio', 'extract_audio_segment', 'concat_audio', 'mix_stems',
                          'fit_audio_duration', 'normalize_video', 'extract_video_slice',
-                         'concat_videos', 'mux_media', 'retime_video_batch', 'compress_videos'}
+                         'concat_videos', 'mux_media', 'retime_video_batch', 'compress_videos',
+                         'DemucsEngine'}
 
     async def _c4_prepare(self, operation, kwargs):
         """把 kwargs 里的文件引用解析成原生路径；输出引用先建对象并给显式格式。"""
@@ -249,6 +250,24 @@ class EngineDomain:
             if resolved.format:
                 clean.setdefault('output_format', resolved.format)
             outputs[resolved.physical_path] = resolved
+        outputs_map = clean.get('outputs')
+        if isinstance(outputs_map, dict):
+            resolved_outputs = {}
+            formats = set()
+            for name, ref in outputs_map.items():
+                if not c4_media.is_ref(ref):
+                    resolved_outputs[name] = ref
+                    continue
+                resolved = await self._c4_output(operation, ref)
+                resolved_outputs[name] = resolved.physical_path
+                if resolved.format:
+                    formats.add(resolved.format)
+                outputs[resolved.physical_path] = resolved
+            if len(formats) > 1:
+                raise ValueError('同一个 outputs 映射必须使用同一种格式')
+            if formats:
+                clean.setdefault('output_format', next(iter(formats)))
+            clean['outputs'] = resolved_outputs
         for key in ('segments', 'items'):
             value = clean.get(key)
             if not isinstance(value, list):
@@ -671,6 +690,14 @@ class EngineDomain:
                 items = codec.decode(items)
         except Exception as exc:  # noqa: BLE001
             raise ValueError(f'引擎参数中的数据引用无法解析: {exc}') from exc
+        from domains.engines.base import c4_media
+        c4_outputs = {}
+        if c4_media.has_ref(kwargs):
+            kwargs, c4_outputs = await self._c4_prepare(declaration.handler, kwargs)
+
+        async def c4_finish(value):
+            return await self._c4_finalize(value, c4_outputs) if c4_outputs else value
+
         entry = {'cancel': Cancellation(), 'engine': None, 'source': msg.source_domain,
                  'message_id': msg.message_id, 'logical_id': getattr(msg, 'logical_id', None),
                  'log_state': {'component': declaration.handler}}
@@ -772,7 +799,7 @@ class EngineDomain:
 
                 output = await self._run_worker(run, entry)
                 record.update(status='succeeded', output=output)
-                return output
+                return await c4_finish(output)
         except BaseException as exc:
             if record is not None:
                 record.update(status='cancelled' if entry['cancel'].is_set() or isinstance(exc, asyncio.CancelledError)
