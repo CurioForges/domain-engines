@@ -96,9 +96,10 @@
 - 本地文件走 ffprobe，远端 URL 走 yt-dlp 元数据；两种都只读，不下载媒体、不载模型。
 - 关闭域时 `stop_work` 会关闭该常驻 worker。
 
-## 轻量工具常驻 worker 池
+## 轻量工具的单进程常驻 worker
 
-- `engines.<tool>`（probe_source / probe_media / split_support / extract_audio / image_tool / 视频切片与合流等）统一走 `ToolWorkerPool`：**按需增长、无并发上限**，每个调用独占一个常驻 worker，用完归还复用。
-- 首次调用启动约 2 秒；之后同一 worker 复用。空闲 worker 常驻，进程死亡/设置变化/取消或超时后丢弃并按需重建。
-- 工具调用**不再占用模型执行槽位**：各功能异步并行，只有模型调用仍走 execution slot 与独立 worker。
-- `stop_work` 关闭池中全部 worker。
+- 所有轻量工具（probe_source / probe_media / split_support / extract_audio / image_tool / 视频切片与合流等）共用**一个**常驻工具进程（`ToolWorker`），不再按调用 spawn 进程。
+- 调用方各自异步等待；同一时刻只有一个工具请求在进程内执行，后续请求自然排队（不设额外的并发信号量/上限）。
+- 工具调用**不占用模型执行槽位**；只有模型调用仍走 execution slot 与独立 worker。
+- 进程死亡、运行时设置变化、取消或超时后丢弃并按需重建；`stop_work` 关闭该 worker。
+- 回收按**内存**而不是时间：一次调用结束（=没有任务）时若 worker RSS ≥ `ATELIER_TOOL_WORKER_MAX_RSS_MB`（默认 500 MB），立即关闭旧进程并重启一个新进程；阈值内不重启。

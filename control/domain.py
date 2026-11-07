@@ -15,7 +15,7 @@ from atelier_sdk import AtelierDomain
 
 logger = logging.getLogger(__name__)
 from domains.engines.execution.worker_client import WorkerSession
-from domains.engines.execution.tool_pool import ToolWorkerPool
+from domains.engines.execution.tool_worker import ToolWorker
 from domains.engines.execution.cancellation import Cancellation, ExecutionCancelled, execution_slot
 from domains.engines.control.catalog import discover
 from domains.engines.execution.message_data import EngineData
@@ -104,7 +104,9 @@ class EngineDomain:
         self.sdk.handler('image_tool')(self.image_tool)
         self.sdk.handler('configure_ingest')(self.configure_ingest)
         self.ingest_config_lock = asyncio.Lock()
-        self.tool_pool = ToolWorkerPool('hf4-media')   # 轻量工具常驻 worker 池（按需增长、无并发上限）
+        self.tool_worker = ToolWorker(
+            'hf4-media',
+            log=lambda message: self.sdk.logger.info(message, layer='ENGINES', component='ToolWorker'))
         self.sdk.handler('probe_source')(self.probe_source)
 
     async def probe_source(self, msg):
@@ -128,16 +130,10 @@ class EngineDomain:
         cancel_event = threading.Event()
 
         def run():
-            worker = self.tool_pool.acquire(runtime_settings)
-            worker.cancelled = lambda: self.stopping or cancel_event.is_set()
-            try:
-                result = worker.request('tool', module='source_probe', operation='probe_source',
-                                        kwargs={'source': source, 'config': config})
-            except BaseException:
-                self.tool_pool.discard(worker)
-                raise
-            self.tool_pool.release(worker)
-            return result
+            return self.tool_worker.call(
+                runtime_settings, lambda: self.stopping or cancel_event.is_set(),
+                lambda event: None, call_id, 'source_probe', 'probe_source',
+                {'source': source, 'config': config}, None)
 
         work = asyncio.create_task(asyncio.to_thread(run))
         try:
@@ -209,21 +205,11 @@ class EngineDomain:
                 call_kwargs, c4_outputs = await self._c4_prepare(operation, call_kwargs)
             loop = asyncio.get_running_loop()
             def run():
-                worker = self.tool_pool.acquire(runtime_settings)
-                worker.call_id = call_id
-                worker.on_event = self._worker_events(call_id, loop)
-                worker.cancelled = entry['cancel'].is_set
-                try:
-                    result = worker.request('tool', module=module, operation=operation,
-                        kwargs=call_kwargs,
-                        input_root=str(Path.cwd()/'data/pipelines-artifacts')
-                            if msg.source_domain == 'pipelines' else str(self.data.root))
-                except BaseException:
-                    self.tool_pool.discard(worker)
-                    raise
-                else:
-                    self.tool_pool.release(worker)
-                    return result
+                return self.tool_worker.call(
+                    runtime_settings, entry['cancel'].is_set, self._worker_events(call_id, loop),
+                    call_id, module, operation, call_kwargs,
+                    str(Path.cwd()/'data/pipelines-artifacts')
+                        if msg.source_domain == 'pipelines' else str(self.data.root))
             output = await self._run_worker(run, entry)
             if c4_outputs:
                 output = await self._c4_finalize(output, c4_outputs)
@@ -1075,11 +1061,11 @@ class EngineDomain:
 
     def stop_work(self):
         self.stopping = True
-        self.tool_pool.close_all()
         if self.capability_publisher is not None:
             self.capability_publisher.cancel()
         for entry in self.active.values():
             entry['cancel'].set()
+        self.tool_worker.close()
         for key in list(self.sessions):
             try:
                 session = self.sessions.pop(key)
