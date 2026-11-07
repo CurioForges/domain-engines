@@ -111,3 +111,9 @@
 - `nvidia-smi` 查询：取消 5s 上限。
 - `ffprobe`（`FfmpegTool.probe_video_stream`）：改为可 kill 的 `Popen` + 0.2s 轮询，不设墙钟；取消时 kill 子进程，常驻工具进程被杀时随作业树回收。`source_probe` 的本地 ffprobe 同样不设超时。
 - 远端网络请求（LLM、云端翻译、news、YouTube、权重下载、pip 安装）继续保留各自超时。
+
+## 批量进度回传是旁路
+
+- 引擎批量执行时把 `done/total` 投递给 `progress.target`（管线为 `pipelines.engine_progress`）。
+- 该投递为**异步 fire-and-forget**：不等待、不设 30s 超时；失败只记 warning，不会打断/判失败正在执行的推理。
+- 管线侧仍按 `job_id + message_id + attempt` 校验迟到消息，语义不变。

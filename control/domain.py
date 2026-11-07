@@ -810,9 +810,18 @@ class EngineDomain:
                                          component=declaration.handler)
                     if progress is not None:
                         fraction=progress['start']+(progress['end']-progress['start'])*done/total
-                        asyncio.run_coroutine_threadsafe(self.sdk.request(progress['target'],'Volatile',data={
+                        # 进度是旁路信息：异步投递、失败只记日志，绝不阻塞/打断正在执行的推理。
+                        future = asyncio.run_coroutine_threadsafe(self.sdk.request(progress['target'],'Volatile',data={
                             'job_id':data['job_id'],'attempt':data['attempt'],'message_id':msg.message_id,
-                            'fraction':fraction,'message':f'{declaration.handler} {done}/{total}'}),loop).result(timeout=30)
+                            'fraction':fraction,'message':f'{declaration.handler} {done}/{total}'}),loop)
+                        def _report(fut, target=progress['target']):
+                            try:
+                                fut.result()
+                            except Exception as error:  # noqa: BLE001 - 进度失败不影响任务
+                                self.sdk.logger.warning(
+                                    f'进度回传失败 target={target}: {error}', layer='ENGINES',
+                                    component=declaration.handler)
+                        future.add_done_callback(_report)
 
                 def run():
                     event = self._worker_events(call_id, loop, record, on_progress)
