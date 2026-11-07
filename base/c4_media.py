@@ -102,10 +102,10 @@ async def resolve_input(sdk: Any, value: Any, *, owner: str | None = None) -> Re
 
 async def create_output(sdk: Any, owner: str, virtual_path: str) -> Resolved:
     """在 ``owner`` 命名空间建一个空对象，返回可写的物理路径与显式格式。"""
-    # 写一个空文件到 vfs → close 时自动 put；随后 get 拿到物理路径
+    # 写一个空文件到 vfs → close 时自动 put；产物归本域（创建只写自己的命名空间）
     with open(f'vfs://{virtual_path}', 'wb'):
         pass
-    meta = await sdk.get_object(virtual_path, owner)
+    meta = await sdk.get_object(virtual_path)
     return Resolved(
         owner=meta['owner'], virtual_path=meta['virtual_path'],
         physical_path=meta['physical_path'], file_type=str(meta.get('file_type') or ''),

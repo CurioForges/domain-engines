@@ -257,7 +257,7 @@ class EngineDomain:
         outputs_map = clean.get('outputs')
         if isinstance(outputs_map, dict):
             resolved_outputs = {}
-            formats = set()
+            formats = {}
             for name, ref in outputs_map.items():
                 if not c4_media.is_ref(ref):
                     resolved_outputs[name] = ref
@@ -265,7 +265,7 @@ class EngineDomain:
                 resolved = await self._c4_output(operation, ref)
                 resolved_outputs[name] = resolved.physical_path
                 if resolved.format:
-                    formats.add(resolved.format)
+                    formats[name] = resolved.format
                 outputs[resolved.physical_path] = resolved
             if formats:
                 if len(set(formats.values())) == 1:
