@@ -577,7 +577,7 @@ class EngineDomain:
         fingerprint = hashlib.sha256(json.dumps([declaration.handler, mode, init, args, kwargs, items, collect_errors, progress],
                                                 sort_keys=True, allow_nan=False).encode()).hexdigest()
         entry = {'cancel': Cancellation(), 'engine': None, 'source': msg.source_domain,
-                 'message_id': msg.message_id, 'logical_id': msg.logical_id,
+                 'message_id': msg.message_id, 'logical_id': getattr(msg, 'logical_id', None),
                  'log_state': {'component': declaration.handler}}
         self.active[call_id] = entry  # Reserve before any await, including storage I/O.
         record = None
@@ -596,7 +596,7 @@ class EngineDomain:
                 raise ValueError('该业务调用已终止，重试请使用新 call_id')
             record = {key: data[key] for key in ('job_id', 'attempt', 'step') if key in data}
             record.update(call_id=call_id, engine=declaration.handler, request_hash=fingerprint,
-                          status='queued', message_id=msg.message_id, logical_id=msg.logical_id,
+                          status='queued', message_id=msg.message_id, logical_id=getattr(msg, 'logical_id', None),
                           source_domain=msg.source_domain, queued_at=time.time(), domain_pid=os.getpid())
             record.update(op=mode, batch_size=len(items) if mode == 'batch' else 1)
             record.update(stage='queued', stage_at=record['queued_at'])
