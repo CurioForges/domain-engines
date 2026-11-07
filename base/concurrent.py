@@ -508,18 +508,20 @@ def _mp_worker(cls: type, device_id: Optional[int], init_kwargs: dict,
     wf = work if work is not None else _mp_default_work
     engine = None
     try:
-        if device_id is not None and device_id >= 0:
+        # pinned child sees exactly one GPU: always use the local ordinal 0.
+        local_device = 0 if pin_device is not None else device_id
+        if local_device is not None and local_device >= 0:
             with contextlib.suppress(Exception):
                 import torch
-                torch.cuda.set_device(device_id)
+                torch.cuda.set_device(local_device)
         # 子进程专为本批推理而生,父进程本在管线上下文内 → 开重引擎闸放行
         with heavy_inference_scope():
             # 加载跨进程串行(防同时解包权重撑爆 tmpfs + 同时抢显存);载完即放锁,推理并行
             with load_lock:
                 import inspect
                 if 'device_id' in inspect.signature(cls).parameters:
-                    engine = cls(device_id=device_id, **init_kwargs)
-                elif device_id is None:
+                    engine = cls(device_id=local_device, **init_kwargs)
+                elif local_device is None:
                     engine = cls(**init_kwargs)
                 else:
                     raise TypeError(f'{cls.__name__} 构造函数没有 device_id，不能指定 GPU 并发')
