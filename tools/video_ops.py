@@ -22,13 +22,13 @@ def retime_video_batch(segments):
         return [future.result() for future in futures]
 
 
-def extract_video_slice(source,output,span,reencode=False):
-    FfmpegTools.extract_video_slice(source,output,tuple(span),reencode=reencode)
+def extract_video_slice(source,output,span,reencode=False,output_format=None):
+    FfmpegTools.extract_video_slice(source,output,tuple(span),reencode=reencode,output_format=output_format)
     return {'path':str(output)}
 
 
-def concat_videos(concat_list_path,output_path,progress_key='',progress_total=0):
-    FfmpegTools.concat_videos(concat_list_path,output_path,progress_key=progress_key,progress_total=progress_total)
+def concat_videos(concat_list_path,output_path,progress_key='',progress_total=0,output_format=None):
+    FfmpegTools.concat_videos(concat_list_path,output_path,progress_key=progress_key,progress_total=progress_total,output_format=output_format)
     return {'path':str(output_path)}
 
 

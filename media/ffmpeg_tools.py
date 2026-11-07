@@ -218,6 +218,7 @@ class FfmpegTools:
         output: Union[str, Path],
         *,
         gpu: int | None = None,
+        output_format: str | None = None,
     ) -> Path:
         """把源视频归一化成 **8-bit SDR(yuv420p / bt709)H.264**,供下游 h264_nvenc 全链安全。
 
@@ -274,7 +275,7 @@ class FfmpegTools:
                  "-c:v", "h264_nvenc", "-preset", "fast", "-rc", "vbr", "-cq", "18"]
         if gpu is not None and gpu >= 0:
             args += ["-gpu", str(gpu)]
-        args += ["-c:a", "copy", str(output)]
+        args += ["-c:a", "copy", "-f", FfmpegTools._fmt(output, output_format, "mp4"), str(output)]
         FfmpegTool.run(args)
         return output
 
@@ -287,6 +288,7 @@ class FfmpegTools:
         span: tuple[float, float],
         *,
         reencode: bool = False,
+        output_format: str | None = None,
     ) -> None:
         """截取视频片段 span=(start, end)，仅视频流（无音轨）。
 
@@ -318,6 +320,7 @@ class FfmpegTools:
                 "-vf", vf,
                 "-fps_mode", "cfr",
                 "-c:v", "h264_nvenc", "-preset", "fast", "-rc", "vbr", "-cq", "18",
+                "-f", FfmpegTools._fmt(output, output_format, "mp4"),
                 str(output),
             ])
         else:
@@ -326,6 +329,7 @@ class FfmpegTools:
                 "-i", str(source),
                 "-t", str(duration),
                 "-an", "-c:v", "copy",
+                "-f", FfmpegTools._fmt(output, output_format, "mp4"),
                 str(output),
             ])
 
@@ -339,6 +343,7 @@ class FfmpegTools:
         fps: float | None = None,
         frames: int | None = None,
         gpu: int | None = None,
+        output_format: str | None = None,
     ) -> dict:
         """截取视频片段并精确调速（setpts 变换 + h264_nvenc 重编码，无音轨）。
 
@@ -378,7 +383,7 @@ class FfmpegTools:
         args += ["-c:v", "h264_nvenc", "-preset", "fast", "-rc", "vbr", "-cq", "18"]
         if gpu is not None and gpu >= 0:
             args += ["-gpu", str(gpu)]                   # NVENC 编码钉卡
-        args += [str(output)]
+        args += ["-f", FfmpegTools._fmt(output, output_format, "mp4"), str(output)]
         return FfmpegTool.run(args)
 
     @staticmethod
@@ -386,6 +391,7 @@ class FfmpegTools:
         concat_list_path: Union[str, Path],
         output_path: Union[str, Path],
         *,
+        output_format: str | None = None,
         progress_key: str = "",
         progress_total: float = 0.0,
     ) -> dict:
@@ -396,6 +402,7 @@ class FfmpegTools:
             "-f", "concat", "-safe", "0",
             "-i", str(concat_list_path),
             "-c:v", "copy",
+            "-f", FfmpegTools._fmt(output_path, output_format, "mp4"),
             str(output_path),
         ], progress_key=progress_key, progress_total=progress_total)
 
@@ -405,6 +412,7 @@ class FfmpegTools:
         audio_path: Union[str, Path],
         output_path: Union[str, Path],
         *,
+        output_format: str | None = None,
         progress_key: str = "",
         progress_total: float = 0.0,
     ) -> dict:
@@ -427,6 +435,7 @@ class FfmpegTools:
             "-af", f"apad=whole_dur={end}",
             "-t", end,
             "-movflags", "+faststart",
+            "-f", FfmpegTools._fmt(output_path, output_format, "mp4"),
             str(output_path),
         ], progress_key=progress_key, progress_total=progress_total)
 
@@ -434,11 +443,13 @@ class FfmpegTools:
     def stream_copy(
         input_path: Union[str, Path],
         output_path: Union[str, Path],
+        output_format: str | None = None,
     ) -> dict:
         """直通复制，不重新编码（用于容器重封装或快速复制）。"""
         return FfmpegTool.run([
             "-y", "-i", str(input_path),
             "-c", "copy",
+            "-f", FfmpegTools._fmt(output_path, output_format, "mp4"),
             str(output_path),
         ])
 
@@ -497,11 +508,13 @@ class FfmpegTools:
     def convert_image(
         input_path: Union[str, Path],
         output_path: Union[str, Path],
+        output_format: str | None = None,
     ) -> dict:
         """将任意格式图片（webp/avif 等）转为标准 JPEG。"""
         return FfmpegTool.run([
             "-y", "-i", str(input_path),
             "-frames:v", "1", "-q:v", "2",
+            "-f", FfmpegTools._fmt(output_path, output_format, "mjpeg"),
             str(output_path),
         ])
 
@@ -511,12 +524,14 @@ class FfmpegTools:
         output_path: Union[str, Path],
         *,
         seek: float = 0.0,
+        output_format: str | None = None,
     ) -> dict:
         """从视频中截取单帧图像（JPEG，quality=2）。"""
         return FfmpegTool.run([
             "-ss", f"{seek:.3f}",
             "-i", str(video_path),
             "-frames:v", "1", "-q:v", "2",
+            "-f", FfmpegTools._fmt(output_path, output_format, "mjpeg"),
             str(output_path),
         ])
 
@@ -526,6 +541,7 @@ class FfmpegTools:
         output_path: Union[str, Path],
         width: int,
         height: int,
+        output_format: str | None = None,
     ) -> dict:
         """把图片**居中裁切到目标宽高比**再缩放到恰好 ``width×height``(JPEG)。用于封面直通模式:
         原封面不上引擎、直接按各发布比例裁切。``increase`` 先把短边放大到覆盖目标框、再居中裁——
@@ -535,5 +551,6 @@ class FfmpegTools:
         return FfmpegTool.run([
             "-y", "-i", str(input_path),
             "-vf", vf, "-frames:v", "1", "-q:v", "2",
+            "-f", FfmpegTools._fmt(output_path, output_format, "mjpeg"),
             str(output_path),
         ])

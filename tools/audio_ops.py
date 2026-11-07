@@ -56,9 +56,9 @@ def measure_loudness(path):
     return FfmpegTools.measure_loudness_lufs(Path(path))
 
 
-def normalize_video(input_path, output_path):
+def normalize_video(input_path, output_path, output_format=None):
     from domains.engines.media.ffmpeg_tools import FfmpegTools
-    return {'path': str(FfmpegTools.normalize_source_to_sdr8(Path(input_path), Path(output_path)))}
+    return {'path': str(FfmpegTools.normalize_source_to_sdr8(Path(input_path), Path(output_path), output_format=output_format))}
 
 
 def ingest_video(url, output_dir, config=None):
@@ -74,7 +74,8 @@ def probe_media(path):
             'video_stream': FfmpegTool.probe_video_stream(Path(path))}
 
 
-def mux_media(video_path, audio_path, output_path, progress_key='', progress_total=0):
+def mux_media(video_path, audio_path, output_path, progress_key='', progress_total=0, output_format=None):
     from domains.engines.media.ffmpeg_tools import FfmpegTools
     return FfmpegTools.mux_video_audio(Path(video_path), Path(audio_path), Path(output_path),
-                                      progress_key=progress_key, progress_total=progress_total)
+                                      progress_key=progress_key, progress_total=progress_total,
+                                      output_format=output_format)
