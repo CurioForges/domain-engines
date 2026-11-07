@@ -18,15 +18,15 @@ import tempfile
 from pathlib import Path
 from typing import Union
 
-from .ffmpeg_tool import FfmpegTool
+from .ffmpeg_tool import FfmpegTool, resolve_output_format
 
 
 class FfmpegTools:
 
     @staticmethod
     def _fmt(output, output_format, default):
-        """C4：物理文件无扩展名，输出格式由文件对象显式给出。"""
-        return (output_format or Path(str(output)).suffix.lstrip(".").lower() or default)
+        """C4：物理文件无扩展名，输出格式由文件对象显式给出；后缀按 ffmpeg 名称映射。"""
+        return resolve_output_format(output, output_format, default)
 
     # ── 音频提取 ──────────────────────────────────────────────────────────
 

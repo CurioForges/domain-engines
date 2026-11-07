@@ -36,6 +36,22 @@ def _prepend_dir_to_path(bin_dir: str) -> None:
     os.environ["PATH"] = str(resolved) + os.pathsep + current
 
 
+FORMAT_ALIASES = {
+    "jpg": "mjpeg", "jpeg": "mjpeg", "m4v": "mp4", "mkv": "matroska",
+    "ts": "mpegts", "m4a": "mp4", "aac": "adts", "webp": "webp",
+}
+
+
+def resolve_output_format(path, output_format=None, default: str = "mp4") -> str:
+    """物理文件无扩展名时用对象格式；原生路径后缀按 ffmpeg 格式名映射（jpg→mjpeg 等）。"""
+    if output_format:
+        return FORMAT_ALIASES.get(output_format.lower(), output_format)
+    suffix = Path(str(path)).suffix.lstrip(".").lower()
+    if not suffix:
+        return default
+    return FORMAT_ALIASES.get(suffix, suffix)
+
+
 def _ensure_ffmpeg_path() -> None:
     """若设置了 ``FFMPEG_BIN_DIR``，则加入 PATH；否则使用系统已有 PATH。"""
     d = os.environ.get("FFMPEG_BIN_DIR", "").strip()
@@ -434,7 +450,7 @@ class FfmpegTool:
                 # CUDA 帧上下文在拼接段切换时会重建；默认 autoscale 插入软件 scale，无法处理 cuda。
                 # 本方法不请求改尺寸，禁止该隐式转换，保持 NVDEC→NVENC 全显存链路。
                 "-noautoscale",
-                "-f", (output_format or Path(str(output_path)).suffix.lstrip(".").lower() or "mp4"),
+                "-f", resolve_output_format(output_path, output_format),
                 str(output_path),
             ],
             progress_key=progress_key, progress_total=total,
@@ -725,7 +741,7 @@ class FfmpegTool:
                 "-c:v", "copy", "-c:a", "copy",
                 # moov atom 前置，确保平台转码服务读文件头时能定位到完整时间轴
                 "-movflags", "+faststart",
-                "-f", (output_format or output_path.suffix.lstrip(".").lower() or "mp4"),
+                "-f", resolve_output_format(output_path, output_format),
                 str(output_path.resolve()),
             ])
         finally:
