@@ -152,12 +152,9 @@ class ImageGenEngine(BaseModel):
             conds = resize_conditions(pil, cond_res)
         t0 = time.monotonic()
 
-        # 阶段边界:phase=`stage:start/finish:<call_id>`，与调用同 id，前端据此把三段折进调用卡。
-        from ...execution.call_context import current as _current_call
-        op_id = _current_call() or ''
-
+        # 阶段边界:引擎只写 `stage:start/finish`，call_id 由引擎域主进程统一补。
         def mark(index: int, name: str, status: str) -> None:
-            logger.info('阶段 %d/3 %s·%s', index, name, '开始' if status == 'start' else '完成', extra={'layer': 'ENGINES', 'component': 'ImageGenEngine', 'phase': f'stage:{status}:{op_id}' if op_id else ''})
+            logger.info('阶段 %d/3 %s·%s', index, name, '开始' if status == 'start' else '完成', extra={'layer': 'ENGINES', 'component': 'ImageGenEngine', 'phase': f'stage:{status}'})
 
         # ① 编码(整批共用一份 embeds:同一提示词 + 同一组参考图,与画幅无关)
         mark(1, '文本编码', 'start')

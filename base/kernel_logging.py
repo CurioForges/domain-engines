@@ -9,6 +9,7 @@ from __future__ import annotations
 import contextvars
 import logging
 import math
+import re
 from typing import Any
 
 _LEVEL_METHOD = {
@@ -23,6 +24,27 @@ _LEVEL_METHOD = {
 _TEXT_LIMIT = 4096
 _MESSAGE_LIMIT = 16000
 _phase_var: contextvars.ContextVar[str] = contextvars.ContextVar("atelier_engine_phase", default="")
+_PHASE_RE = re.compile(r'^(?:(?P<scope>scope):)?(?P<kind>[A-Za-z_]+):(?P<status>start|finish|fail|cancel|interrupted)(?::(?P<id>.*))?$')
+_SCOPE_RE = re.compile(r'^scope:(?P<kind>[A-Za-z_]+)(?::(?P<id>.*))?$')
+
+
+def canonical_phase(phase: str, call_id: str | None) -> str:
+    """把引擎内部写的 phase 统一成主进程的 call_id 版本。
+
+    引擎只应写 ``kind:status``（如 ``load:start``）；即使写了别的 id（历史/第三方），
+    也在这里替换成当前调用 id，避免日志落到另一张卡或变成无主日志。
+    """
+    text = str(phase or '').strip()
+    if not text or not call_id:
+        return text
+    match = _PHASE_RE.match(text)
+    if match:
+        prefix = 'scope:' if match.group('scope') else ''
+        return f"{prefix}{match.group('kind')}:{match.group('status')}:{call_id}"
+    match = _SCOPE_RE.match(text)
+    if match:
+        return f"scope:{match.group('kind')}:{call_id}"
+    return text
 _LOCAL_SINK: Callable[[dict], None] | None = None
 
 

@@ -10,7 +10,6 @@ import logging
 import os
 import threading
 import time
-import uuid
 from contextlib import AbstractContextManager, nullcontext
 from pathlib import Path
 from typing import Any, Callable, Generic, Iterator, Optional, Self, TypeVar
@@ -25,11 +24,6 @@ from .quiet import _install_output_proxies, _SuppressTransformersNoise, _ThreadL
 from .subprocess_infer import _SubprocessInferMixin
 from .weights import models_dir
 
-
-def _operation_id() -> str:
-    """本次执行的操作 id:优先复用内核 call_id,使载入/执行与调用级生命周期同 id。"""
-    from ..execution.call_context import current
-    return current() or uuid.uuid4().hex[:8]
 
 _R = TypeVar("_R")
 
@@ -268,11 +262,10 @@ class BaseModel(_SubprocessInferMixin, _ConcurrentMixin, Generic[_R], abc.ABC):
         device_label = device_id if device_id not in (None, "") else self.device
         BaseModel._ensure_model_cache_env()
         desc = self._describe_model()
-        op_id = _operation_id()   # 一次调用一个 id:优先用内核 call_id,脱离调用时退回本地短 id
-        logger.info("载入开始%s → 设备=%s", f":{desc}" if desc else "", device_label, extra={'layer': "ENGINES", 'component': eng, 'phase': f"load:start:{op_id}"})
+        logger.info("载入开始%s → 设备=%s", f":{desc}" if desc else "", device_label, extra={'layer': "ENGINES", 'component': eng, 'phase': "load:start"})
         t0 = time.perf_counter()
         ok = False
-        scope = phase_scope("load", op_id).enter()   # 载入期间的所有日志都归入这次调用的载入周期
+        scope = phase_scope("load").enter()   # 载入期间的所有日志都归入这次调用的载入周期（id 由域边界补）
         tf_filter = _SuppressTransformersNoise()
         targets = list(logging.getLogger("transformers").handlers) \
             + list(logging.getLogger().handlers)
@@ -295,7 +288,7 @@ class BaseModel(_SubprocessInferMixin, _ConcurrentMixin, Generic[_R], abc.ABC):
                 with contextlib.suppress(Exception):
                     h.removeFilter(tf_filter)
             elapsed = time.perf_counter() - t0
-            logger.info("%s,耗时 %.2f 秒 device=%s source=%s cache=%s", "载入完成" if ok else "载入失败", elapsed, device_label, self._model_source or "unset", self._model_cache_path or "unset", extra={'layer': "ENGINES", 'component': eng, 'phase': f"load:{'finish' if ok else 'fail'}:{op_id}"})
+            logger.info("%s,耗时 %.2f 秒 device=%s source=%s cache=%s", "载入完成" if ok else "载入失败", elapsed, device_label, self._model_source or "unset", self._model_cache_path or "unset", extra={'layer': "ENGINES", 'component': eng, 'phase': "load:finish" if ok else "load:fail"})
 
     @abc.abstractmethod
     def _load_impl(self, device_id: Optional[str] = None) -> None:
@@ -483,13 +476,12 @@ class BaseModel(_SubprocessInferMixin, _ConcurrentMixin, Generic[_R], abc.ABC):
                 kwargs=codec.encode(dict(kwargs, quiet=quiet, suppress_logs=suppress_logs))))
         eng = self.__class__.__name__
         desc = self._describe_infer(args, kwargs)
-        op_id = _operation_id()   # 一次调用一个 id:优先用内核 call_id,脱离调用时退回本地短 id
         if not quiet:
-            logger.info("执行开始%s @ %s", f":{desc}" if desc else "", self.device or "cpu", extra={'layer': "ENGINES", 'component': eng, 'phase': f"infer:start:{op_id}"})
+            logger.info("执行开始%s @ %s", f":{desc}" if desc else "", self.device or "cpu", extra={'layer': "ENGINES", 'component': eng, 'phase': "infer:start"})
         t0 = time.perf_counter()
         summary = "result=<none>"
         ok = False
-        scope = phase_scope("infer", op_id).enter()   # 执行期间的所有日志都归入这次调用的执行周期
+        scope = phase_scope("infer").enter()   # 执行期间的所有日志都归入这次调用的执行周期（id 由域边界补）
         try:
             if suppress_logs and _quiet_mod._PROXIES_INSTALLED:
                 _ThreadLocalStdout.suppress()
@@ -515,7 +507,7 @@ class BaseModel(_SubprocessInferMixin, _ConcurrentMixin, Generic[_R], abc.ABC):
             self._infer_progress_hint = ""
             elapsed = time.perf_counter() - t0
             if not quiet:
-                logger.info("%s,耗时 %.2f 秒 %s", "执行完成" if ok else "执行失败或中断", elapsed, summary, extra={'layer': "ENGINES", 'component': eng, 'phase': f"infer:{'finish' if ok else 'fail'}:{op_id}"})
+                logger.info("%s,耗时 %.2f 秒 %s", "执行完成" if ok else "执行失败或中断", elapsed, summary, extra={'layer': "ENGINES", 'component': eng, 'phase': "infer:finish" if ok else "infer:fail"})
             if self._RECLAIM_AFTER_INFER:
                 with contextlib.suppress(Exception):
                     self._reclaim_memory()

@@ -526,6 +526,11 @@ class EngineDomain:
                 asyncio.run_coroutine_threadsafe(self._execution_stage(call_id, message, record), loop).result()
             elif message['event'] == 'progress' and on_progress is not None:
                 on_progress(message['done'], message['total'])
+            elif message['event'] == 'log':
+                from domains.engines.base import kernel_logging
+                log_record = dict(message['record'])
+                log_record['phase'] = kernel_logging.canonical_phase(log_record.get('phase'), call_id)
+                self._worker_event({'event': 'log', 'record': log_record})
             else:
                 self._worker_event(message)
         return event
