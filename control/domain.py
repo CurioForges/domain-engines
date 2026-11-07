@@ -306,6 +306,20 @@ class EngineDomain:
                     outputs[resolved.physical_path] = resolved
                 items.append(item)
             clean[key] = items
+
+        async def walk(value):
+            # 兜底：任何残留的文件对象引用都当作输入解析（输出引用上面已换成物理路径）
+            if c4_media.is_ref(value):
+                return (await c4_media.resolve_input(self.sdk, value)).physical_path
+            if isinstance(value, dict):
+                return {key: await walk(item) for key, item in value.items()}
+            if isinstance(value, list):
+                return [await walk(item) for item in value]
+            if isinstance(value, tuple):
+                return tuple([await walk(item) for item in value])
+            return value
+
+        clean = await walk(clean)
         return clean, outputs
 
     async def _c4_output(self, operation, ref):

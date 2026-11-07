@@ -13,6 +13,8 @@ def image_tool(operation,source,output,seek=0,width=None,height=None,output_form
         from domains.engines.media.qwen_image21._common import flatten_rgba
         with Image.open(source) as image:
             if image.size!=(width,height):image=image.resize((width,height),Image.Resampling.LANCZOS)
-            flatten_rgba(image).save(output,(output_format or 'JPEG').upper(),quality=95)
+            pil_format = {'MJPEG': 'JPEG', 'JPG': 'JPEG', 'JPEG': 'JPEG',
+                          'PNG': 'PNG', 'WEBP': 'WEBP'}.get((output_format or 'JPEG').upper(), 'JPEG')
+            flatten_rgba(image).save(output, pil_format, quality=95)
     else:raise ValueError(f'未知图像操作: {operation}')
     return {'path':str(output)}

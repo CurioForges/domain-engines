@@ -346,18 +346,24 @@ class BaseModel(_SubprocessInferMixin, _ConcurrentMixin, Generic[_R], abc.ABC):
                       else self.device)
             # Recheck shared GPU memory immediately before the weight loader.
             if self.HEAVY_INFERENCE and str(device).startswith('cuda') and self.VRAM_GB > 0:
-                from .device import _gpu_free_mb
+                from .device import _gpu_free_mb, _visible_physical
                 free = _gpu_free_mb()
                 if free is None:
                     raise RuntimeError('无法探测实际空闲显存，拒绝加载 GPU 模型')
+                visible = _visible_physical()
+
+                def physical(index: int) -> int:
+                    # 子进程被 CUDA_VISIBLE_DEVICES 钉住时，torch 的本地下标 != nvidia-smi 物理下标
+                    return visible[index] if visible is not None and 0 <= index < len(visible) else index
+
                 ids = getattr(self, 'device_ids', None)
                 if ids is not None:
-                    available = sum(free.get(i, 0) for i in ids)
+                    available = sum(free.get(physical(int(i)), 0) for i in ids)
                 elif self.MODEL_PARALLEL or self.MULTI_STAGE:
-                    available = sum(free.values())
+                    available = sum(free.get(i, 0) for i in (visible if visible is not None else free))
                 else:
                     index = int(str(device).split(':')[1])
-                    available = free.get(index, 0)
+                    available = free.get(physical(index), 0)
                 if available < self.VRAM_GB * 1024:
                     raise RuntimeError(f'实际空闲显存 {available} MiB 小于 {type(self).__name__} 需求 {self.VRAM_GB} GiB')
             with type(self)._get_class_load_lock():

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import gc
+import os
 from enum import Enum
 from typing import Optional
 
@@ -14,6 +15,15 @@ class DeviceType(Enum):
 
     def __str__(self) -> str:
         return self.value
+
+
+def _visible_physical() -> Optional[list[int]]:
+    """CUDA_VISIBLE_DEVICES 的物理卡号列表(子进程按卡钉住时用);未设置返回 None。"""
+    raw = os.environ.get("CUDA_VISIBLE_DEVICES")
+    if not raw:
+        return None
+    out = [int(part.strip()) for part in raw.split(",") if part.strip().isdigit()]
+    return out or None
 
 
 def _gpu_free_mb() -> Optional[dict[int, int]]:
@@ -72,11 +82,15 @@ def best_device(device_id: Optional[int] = None) -> str:
         if torch.cuda.is_available():
             best, best_mem = 0, 0
             free = _gpu_free_mb()
+            visible = _visible_physical()
             if free is not None:
                 for i, mb in free.items():
+                    if visible is not None and i not in visible:
+                        continue
                     if mb > best_mem:
                         best_mem, best = mb, i
-                return f"cuda:{best}"
+                local = visible.index(best) if visible is not None and best in visible else best
+                return f"cuda:{local}"
             for i in range(torch.cuda.device_count()):
                 mem = torch.cuda.mem_get_info(i)[0]
                 if mem > best_mem:
