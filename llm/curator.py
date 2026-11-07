@@ -115,6 +115,7 @@ class CuratorEngine(BaseModel):
     """
 
     ENV = 'hf4-media'
+    MODEL_PARALLEL = True   # 本地 Ollama 客户端：跨卡分片由服务端负责，不按卡复制
 
     _RECLAIM_AFTER_INFER = False
 

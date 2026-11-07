@@ -17,8 +17,15 @@ logger = logging.getLogger(__name__)
 
 
 def endpoint(host):
-    """Only literal loopback hosts without /v1 may use native Ollama."""
-    parsed = urlsplit(host.strip())
+    """Only literal loopback hosts without /v1 may use native Ollama.
+
+    设置里的地址按 host[:port] 书写（如 127.0.0.1:11434），协议头可省略；
+    这里统一补齐 http://，避免把裸地址误判成非法 URL。
+    """
+    host = str(host or "").strip()
+    if host and "://" not in host:
+        host = "http://" + host
+    parsed = urlsplit(host)
     if parsed.scheme not in ('http', 'https') or not parsed.hostname:
         raise ValueError('LLM 地址必须是 http 或 https URL')
     if parsed.username or parsed.password or parsed.query or parsed.fragment:

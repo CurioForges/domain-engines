@@ -152,6 +152,11 @@ class _ConcurrentMixin:
                     f"(模型并行·自管多卡),不支持并发复制;"
                     f"请用 `with {cls.__name__}() as e: e.infer(...)` 单实例调用")
 
+        try:
+            from domains.engines.config.llm_config import _ENGINE_CFG as _ENGINE_SETTINGS
+            engine_cfg = dict(_ENGINE_SETTINGS)
+        except Exception:  # noqa: BLE001
+            engine_cfg = {}
         work_blob = cloudpickle.dumps(work)   # 闭包也能送进子进程(标准 pickle 送不了 lambda)
         mpctx = _mp.get_context("spawn")       # CUDA 必须 spawn(fork 带不动 CUDA 上下文)
         # 跨环境:声明了 ENV 则各 worker 换解释器 + 换 site-packages(与单次推理路径同一机制)
@@ -187,10 +192,12 @@ class _ConcurrentMixin:
                     # 单卡单实例:多 worker 时把各自进程钉在唯一一张卡上(本地设备号=0);
                     # 单 worker 不钉卡,允许引擎自己跨卡分片。
                     pin = dev if len(device_ids) > 1 else None
+                    # device_id 只给"按卡复制"的 worker；单 worker 传 None，让引擎自己决定设备
+                    # （跨卡分片的引擎在 MODEL_PARALLEL 下自己接管，构造参数也不必存在）。
                     p = mpctx.Process(
                         target=_mp_worker,
-                        args=(cls, 0 if pin is not None else device_ids[wid], init_kwargs, work_blob,
-                              child_conn, log_q, load_lock, child_sp, pin),
+                        args=(cls, pin, init_kwargs, work_blob,
+                              child_conn, log_q, load_lock, child_sp, pin, engine_cfg),
                         daemon=False)
                     p.start()
                     logger.info('批量子进程已启动 worker#%d → cuda:%s%s', wid, dev, '（单卡单实例:进程内只可见该卡）' if pin is not None else '', extra={'layer': 'ENGINES', 'component': cls.__name__})
@@ -457,7 +464,8 @@ def _card_capacity_gb(ngpu: int) -> Optional[float]:
 
 def _mp_worker(cls: type, device_id: Optional[int], init_kwargs: dict,
                work_blob: bytes, conn: Any, log_q: Any, load_lock: Any,
-               site_dir: str = "", pin_device: Optional[int] = None) -> None:
+               site_dir: str = "", pin_device: Optional[int] = None,
+               engine_cfg: Optional[dict] = None) -> None:
     """spawn 子进程入口:独占一张卡,**逐项收父进程派的活**、跑 ``work(engine, item)``,同步回传。
 
     协议(独立 Pipe,无跨 worker 共享锁):载完发 ``("ready",…)``;收 ``(idx, item)`` → 回
@@ -479,6 +487,15 @@ def _mp_worker(cls: type, device_id: Optional[int], init_kwargs: dict,
         os.environ["CUDA_VISIBLE_DEVICES"] = str(pin_device)
     if site_dir:                    # 跨环境:必须在 import cloudpickle / 反序列化实例**之前**换路径,
         _rebind_site_packages(site_dir)   # 否则引擎模块的重依赖会从父环境解析(见该函数文档)
+
+    if engine_cfg:
+        # spawn 是全新解释器：模块级 _ENGINE_CFG 不会随 fork 继承，
+        # 不 prime 会让 LLM 引擎回落到 OLLAMA_HOST（通常是服务端监听地址 0.0.0.0）。
+        try:
+            from domains.engines.config.llm_config import prime_engine_config
+            prime_engine_config(engine_cfg)
+        except Exception:  # noqa: BLE001 - 非 LLM 引擎不依赖这份配置
+            pass
     import traceback
 
     import cloudpickle

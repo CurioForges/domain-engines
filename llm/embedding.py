@@ -45,6 +45,7 @@ class EmbeddingEngine(BaseModel):
     """
 
     ENV = 'hf4-media'
+    MODEL_PARALLEL = True   # 本地 Ollama 客户端：跨卡分片由服务端负责，不按卡复制
 
     _MODEL_NAME = "qwen3-embedding:0.6b"      # 与旧 news_collect._EMB_MODEL 一致
     def __init__(self, model: Optional[str] = None,

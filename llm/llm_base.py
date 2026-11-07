@@ -69,6 +69,9 @@ class LLMBaseEngine(BaseModel):
     """
 
     ENV = 'hf4-media'
+    # 本地 Ollama 引擎：模型跨卡分片由 Ollama 负责，本引擎只是一个客户端 ——
+    # 不按卡复制实例；批量按顺序在单实例上执行（语义流依赖同一实例的历史）。
+    MODEL_PARALLEL = True
 
     # 内部配置（外部不可改动）
     _MODEL_NAME = "qwen3.5:4b"

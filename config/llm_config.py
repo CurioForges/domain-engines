@@ -18,10 +18,35 @@ def configured_model(key: str, fallback: str) -> str:
     return str(_ENGINE_CFG.get(key) or fallback)
 
 
+def _client_host(value) -> str:
+    """把设置/环境里的地址规范成客户端可用的 URL。
+
+    - 允许只写 host[:port]（设置页就是这样填的），补齐 http://；
+    - OLLAMA_HOST 常被服务端设成 0.0.0.0（监听地址），客户端连它没有意义，换成 127.0.0.1；
+    - 回环地址未写端口时补 11434。
+    """
+    from urllib.parse import urlsplit, urlunsplit
+
+    host = str(value or "").strip().rstrip("/")
+    if not host:
+        return ""
+    if "://" not in host:
+        host = "http://" + host
+    parsed = urlsplit(host)
+    name = (parsed.hostname or "").lower()
+    if name in ("0.0.0.0", "::", "[::]"):
+        name = "127.0.0.1"
+    port = parsed.port
+    if port is None and name in ("127.0.0.1", "localhost", "::1"):
+        port = 11434
+    netloc = name if port is None else f"{name}:{port}"
+    return urlunsplit((parsed.scheme, netloc, parsed.path, "", ""))
+
+
 def ollama_host() -> str:
     """ollama 端点唯一取值链:engines_settings(prime 进 _ENGINE_CFG)→ OLLAMA_HOST 环境(.env)
     → 本机 11434。**统一**:所有 LLM 引擎经 __init__ 走这里,库内不得再写字面量端点。"""
-    return (str(_ENGINE_CFG.get("ollama_host") or "").strip().rstrip("/")
-            or os.environ.get("OLLAMA_HOST", "").strip().rstrip("/")
+    return (_client_host(_ENGINE_CFG.get("ollama_host"))
+            or _client_host(os.environ.get("OLLAMA_HOST", ""))
             or "http://localhost:11434")
 
