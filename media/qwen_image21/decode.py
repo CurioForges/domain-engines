@@ -90,7 +90,8 @@ class QwenImage21DecodeEngine(BaseModel):
 
     def _infer_impl(self, latents: Any, size: tuple[int, int],  # type: ignore[override]
                     output: str | Path | None = None,
-                    tiling: bool = False) -> dict[str, Any]:
+                    tiling: bool = False,
+                    output_format: str | None = None) -> dict[str, Any]:
         """潜变量 + 出图尺寸 → ``{"image": PIL[, "output": 路径]}``。
 
         ``tiling=True`` 仅在显存确实不够时开(有分块接缝风险);独占整卡时无需。
@@ -126,10 +127,13 @@ class QwenImage21DecodeEngine(BaseModel):
             op.parent.mkdir(parents=True, exist_ok=True)
             # 该 VAE 是**四通道**,解码产物 mode=RGBA;JPEG 不支持 alpha,直接存会
             # KeyError: 'RGBA'(实测踩过)。合成按官方约定走白底,见 _common.flatten_rgba。
-            if op.suffix.lower() in (".jpg", ".jpeg"):
+            image_format = {".jpg": "JPEG", ".jpeg": "JPEG", ".png": "PNG",
+                            ".webp": "WEBP"}.get(op.suffix.lower(),
+                                                (output_format or "PNG").upper())
+            if image_format == "JPEG":
                 flatten_rgba(pil).save(op, "JPEG", quality=95)
             else:
-                pil.save(op)
+                pil.save(op, image_format)
             res["output"] = op
         logger.info("QwenImage21DecodeEngine: 解码 %dx%d tiling=%s 耗时=%.1fs%s", w, h, tiling, time.monotonic() - t0, f" → {Path(output).name}" if output else "", extra={'layer': "ENGINES", 'component': "QwenImage21DecodeEngine"})
         return res

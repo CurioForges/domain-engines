@@ -99,6 +99,8 @@ class ImageGenEngine(BaseModel):
         ratios: Optional[list[str]] = None,
         negative: Optional[str] = NEG,
         output_dir: str | Path | None = None,
+        outputs: Optional[dict[str, str]] = None,
+        output_format: Optional[str] = None,
         steps: int = 40,
         cfg: float = 4.0,
         seed: int = 0,
@@ -182,18 +184,27 @@ class ImageGenEngine(BaseModel):
         # 埋进解码引擎,是为了让"这张图开了分块、可能有接缝"这件事在调用链上看得见。
         mark(3, '解码', 'start')
         out_dir = Path(output_dir) if output_dir else None
+        if outputs is not None:
+            missing = [k for k in keys if k not in outputs]
+            if missing:
+                raise ValueError(f"ImageGenEngine: outputs 缺少画幅 {missing}")
         res_img: dict[str, Any] = {}
         res_out: dict[str, str] = {}
         with QwenImage21DecodeEngine() as vd:
             for k in keys:
-                op = (out_dir / f"{k.replace(':', '_')}.png") if out_dir else None
+                if outputs is not None:
+                    op = Path(outputs[k])
+                else:
+                    op = (out_dir / f"{k.replace(':', '_')}.png") if out_dir else None
                 w_k, h_k = lat[k]["size"]
                 tiling = (w_k * h_k / 1e6) > DECODE_TILING_MP
                 if tiling:
                     logger.info("ImageGenEngine: %s 出图 %dx%d(%.2fMP)超过 %.1fMP,解码开分块"
                                 "(可能有接缝)", k, w_k, h_k, w_k * h_k / 1e6, DECODE_TILING_MP, extra={'layer': "ENGINES", 'component': "ImageGenEngine"})
+                if op:
+                    op.parent.mkdir(parents=True, exist_ok=True)
                 r = vd.infer(latents=lat[k]["latents"], size=lat[k]["size"], output=op,
-                             tiling=tiling)
+                             tiling=tiling, output_format=output_format)
                 res_img[k] = r["image"]
                 if op:
                     res_out[k] = str(op)

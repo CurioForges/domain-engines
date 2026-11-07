@@ -230,7 +230,7 @@ class EngineDomain:
                          'fit_audio_duration', 'normalize_video', 'extract_video_slice',
                          'concat_videos', 'mux_media', 'retime_video_batch', 'compress_videos',
                          'DemucsEngine', 'image_tool', 'RifeEngine', 'TextEraseEngine',
-                         'IndexTTSEngine', 'SpeechSeparationEngine'}
+                         'IndexTTSEngine', 'SpeechSeparationEngine', 'ImageGenEngine'}
 
     async def _c4_prepare(self, operation, kwargs):
         """把 kwargs 里的文件引用解析成原生路径；输出引用先建对象并给显式格式。"""
