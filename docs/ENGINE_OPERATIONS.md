@@ -95,3 +95,10 @@
 - 探测不参与模型执行锁，`source_probe_slots=1` 保证同一 worker 上的请求串行；超时/取消时丢弃并重建 worker。
 - 本地文件走 ffprobe，远端 URL 走 yt-dlp 元数据；两种都只读，不下载媒体、不载模型。
 - 关闭域时 `stop_work` 会关闭该常驻 worker。
+
+## 轻量工具常驻 worker 池
+
+- `engines.<tool>`（probe_source / probe_media / split_support / extract_audio / image_tool / 视频切片与合流等）统一走 `ToolWorkerPool`：**按需增长、无并发上限**，每个调用独占一个常驻 worker，用完归还复用。
+- 首次调用启动约 2 秒；之后同一 worker 复用。空闲 worker 常驻，进程死亡/设置变化/取消或超时后丢弃并按需重建。
+- 工具调用**不再占用模型执行槽位**：各功能异步并行，只有模型调用仍走 execution slot 与独立 worker。
+- `stop_work` 关闭池中全部 worker。

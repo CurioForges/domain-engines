@@ -15,6 +15,7 @@ from atelier_sdk import AtelierDomain
 
 logger = logging.getLogger(__name__)
 from domains.engines.execution.worker_client import WorkerSession
+from domains.engines.execution.tool_pool import ToolWorkerPool
 from domains.engines.execution.cancellation import Cancellation, ExecutionCancelled, execution_slot
 from domains.engines.control.catalog import discover
 from domains.engines.execution.message_data import EngineData
@@ -103,39 +104,8 @@ class EngineDomain:
         self.sdk.handler('image_tool')(self.image_tool)
         self.sdk.handler('configure_ingest')(self.configure_ingest)
         self.ingest_config_lock = asyncio.Lock()
-        self.source_probe_slots = asyncio.Semaphore(1)   # 常驻探测 worker，串行复用
-        self._probe_session = None
-        self._probe_settings = None
-        self._probe_cancel = threading.Event()
-        self._probe_lock = threading.Lock()
+        self.tool_pool = ToolWorkerPool('hf4-media')   # 轻量工具常驻 worker 池（按需增长、无并发上限）
         self.sdk.handler('probe_source')(self.probe_source)
-
-    def _probe_cancelled(self):
-        return self.stopping or self._probe_cancel.is_set()
-
-    def _drop_probe_session(self):
-        session, self._probe_session = self._probe_session, None
-        self._probe_settings = None
-        if session is not None:
-            try:
-                session.close()
-            except Exception:  # noqa: BLE001 - 清理失败不阻断下一次探测
-                pass
-
-    def _acquire_probe_session(self, runtime_settings):
-        """懒启动并复用 CPU-only 元数据 worker；设置变化或进程死亡时重建。"""
-        session = self._probe_session
-        if (session is not None and not session._closed
-                and session.process is not None and session.process.poll() is None
-                and runtime_settings == self._probe_settings):
-            return session
-        self._drop_probe_session()
-        session = WorkerSession('hf4-media', cpu_only=True, cancelled=self._probe_cancelled,
-                                runtime_settings=runtime_settings)
-        session.__enter__()
-        self._probe_session = session
-        self._probe_settings = runtime_settings
-        return session
 
     async def probe_source(self, msg):
         """只读探测单个视频来源。data={source:string}；返回ok/kind/source/title/thumbnail/duration/video或error，不下载媒体。"""
@@ -145,45 +115,46 @@ class EngineDomain:
         if not isinstance(source, str) or not source.strip() or len(source) > 8192 or '\x00' in source:
             raise ValueError('source 必须是非空视频URL或服务器本地路径（最多8192字符）')
         source = source.strip()
-        # Independent CPU metadata worker: never waits for or interrupts the model execution lock.
-        async with self.source_probe_slots:
-            config = await self.settings('ingest') if source.lower().startswith(('http://', 'https://')) else {}
-            runtime_settings = await self.settings('general')
-            cancelled = Cancellation()
-            entry = {'source': msg.source_domain, 'cancel': cancelled,
-                     'log_state': {'component': 'SourceProbe'}}
-            call_id = msg.message_id
-            if call_id in self.active:
-                raise ValueError('探测消息已在执行')
-            self.active[call_id] = entry
-            self._probe_cancel = threading.Event()
+        # 独立 CPU 元数据 worker 池：不与模型执行锁互斥，也不限制并发。
+        config = await self.settings('ingest') if source.lower().startswith(('http://', 'https://')) else {}
+        runtime_settings = await self.settings('general')
+        cancelled = Cancellation()
+        entry = {'source': msg.source_domain, 'cancel': cancelled,
+                 'log_state': {'component': 'SourceProbe'}}
+        call_id = msg.message_id
+        if call_id in self.active:
+            raise ValueError('探测消息已在执行')
+        self.active[call_id] = entry
+        cancel_event = threading.Event()
 
-            def run():
-                with self._probe_lock:
-                    session = self._acquire_probe_session(runtime_settings)
-                    try:
-                        return session.request('tool', module='source_probe', operation='probe_source',
-                                               kwargs={'source': source, 'config': config})
-                    except Exception:
-                        self._drop_probe_session()
-                        raise
-
-            work = asyncio.create_task(asyncio.to_thread(run))
+        def run():
+            worker = self.tool_pool.acquire(runtime_settings)
+            worker.cancelled = lambda: self.stopping or cancel_event.is_set()
             try:
-                return await asyncio.wait_for(asyncio.shield(work), timeout=45)
-            except asyncio.TimeoutError:
-                self._probe_cancel.set()   # 让常驻 worker 尽快放弃本次请求，下一次重建
-                return {'ok': False, 'kind': 'remote' if config or source.startswith(('http://', 'https://')) else 'local',
-                        'source': source, 'error': {'code': 'TIMEOUT', 'message': '视频来源探测超时，请稍后重试'}}
-            finally:
-                cancelled.set()
+                result = worker.request('tool', module='source_probe', operation='probe_source',
+                                        kwargs={'source': source, 'config': config})
+            except BaseException:
+                self.tool_pool.discard(worker)
+                raise
+            self.tool_pool.release(worker)
+            return result
+
+        work = asyncio.create_task(asyncio.to_thread(run))
+        try:
+            return await asyncio.wait_for(asyncio.shield(work), timeout=45)
+        except asyncio.TimeoutError:
+            cancel_event.set()   # 让本次请求尽快退出；worker 不复用，下次按需新建
+            return {'ok': False, 'kind': 'remote' if config or source.startswith(('http://', 'https://')) else 'local',
+                    'source': source, 'error': {'code': 'TIMEOUT', 'message': '视频来源探测超时，请稍后重试'}}
+        finally:
+            cancelled.set()
+            try:
                 try:
-                    try:
-                        await asyncio.shield(work)
-                    except Exception:
-                        pass
-                finally:
-                    self.active.pop(call_id, None)
+                    await asyncio.shield(work)
+                except Exception:
+                    pass
+            finally:
+                self.active.pop(call_id, None)
 
     async def configure_ingest(self,msg):
         """合并本域采集设置，经 Web 域统一校验和保存；不返回 cookie 内容。"""
@@ -228,30 +199,36 @@ class EngineDomain:
         status = 'failed'
         try:
             await self._execution_stage(call_id, {'stage': 'queued', 'stage_at': time.time()})
-            async with execution_slot(self.execution, entry['cancel']):
-                if entry['cancel'].is_set():raise EngineCancelled('调用已取消')
-                if runtime_settings is None:
-                    runtime_settings = await self.settings('general')
-                from domains.engines.base import c4_media
-                call_kwargs = dict(msg.data.get('kwargs', {}) if kwargs is None else kwargs)
-                c4_outputs = {}
-                if c4_media.has_ref(call_kwargs):
-                    call_kwargs, c4_outputs = await self._c4_prepare(operation, call_kwargs)
-                loop = asyncio.get_running_loop()
-                def run():
-                    with WorkerSession('hf4-media', cancelled=entry['cancel'].is_set, call_id=call_id,
-                                       on_event=self._worker_events(call_id, loop), runtime_settings=runtime_settings) as session:
-                        result = session.request('tool', module=module, operation=operation,
-                            kwargs=call_kwargs,
-                            input_root=str(Path.cwd()/'data/pipelines-artifacts')
-                                if msg.source_domain == 'pipelines' else str(self.data.root))
-                        session.finish()
-                        return result
-                output = await self._run_worker(run, entry)
-                if c4_outputs:
-                    output = await self._c4_finalize(output, c4_outputs)
-                status = 'succeeded'
-                return output
+            if entry['cancel'].is_set():raise EngineCancelled('调用已取消')
+            if runtime_settings is None:
+                runtime_settings = await self.settings('general')
+            from domains.engines.base import c4_media
+            call_kwargs = dict(msg.data.get('kwargs', {}) if kwargs is None else kwargs)
+            c4_outputs = {}
+            if c4_media.has_ref(call_kwargs):
+                call_kwargs, c4_outputs = await self._c4_prepare(operation, call_kwargs)
+            loop = asyncio.get_running_loop()
+            def run():
+                worker = self.tool_pool.acquire(runtime_settings)
+                worker.call_id = call_id
+                worker.on_event = self._worker_events(call_id, loop)
+                worker.cancelled = entry['cancel'].is_set
+                try:
+                    result = worker.request('tool', module=module, operation=operation,
+                        kwargs=call_kwargs,
+                        input_root=str(Path.cwd()/'data/pipelines-artifacts')
+                            if msg.source_domain == 'pipelines' else str(self.data.root))
+                except BaseException:
+                    self.tool_pool.discard(worker)
+                    raise
+                else:
+                    self.tool_pool.release(worker)
+                    return result
+            output = await self._run_worker(run, entry)
+            if c4_outputs:
+                output = await self._c4_finalize(output, c4_outputs)
+            status = 'succeeded'
+            return output
         finally:
             try:
                 await self._execution_stage(call_id, {'stage': 'cancelled' if entry['cancel'].is_set() else status,
@@ -1098,8 +1075,7 @@ class EngineDomain:
 
     def stop_work(self):
         self.stopping = True
-        self._probe_cancel.set()
-        self._drop_probe_session()
+        self.tool_pool.close_all()
         if self.capability_publisher is not None:
             self.capability_publisher.cancel()
         for entry in self.active.values():
