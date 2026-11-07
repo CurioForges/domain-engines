@@ -135,6 +135,12 @@ def main():
                         codec.input_root = Path(request.get('input_root') or codec.root).resolve()
                         function = getattr(importlib.import_module('domains.engines.tools.' + module), request['operation'])
                         result = codec.encode(function(**codec.decode(request.get('kwargs', {}))))
+                    elif operation == 'unload':
+                        # 只释放引擎实例，常驻进程继续等待下一次调用。
+                        if engine is not None:
+                            engine.release()
+                            engine = None
+                        result = {'released': True}
                     elif closing:
                         if engine is not None:
                             engine.release()

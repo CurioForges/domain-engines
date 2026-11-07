@@ -117,3 +117,10 @@
 - 引擎批量执行时把 `done/total` 投递给 `progress.target`（管线为 `pipelines.engine_progress`）。
 - 该投递为**异步 fire-and-forget**：不等待、不设超时；失败静默丢弃，不记日志，也绝不会打断/判失败正在执行的推理。
 - 管线侧仍按 `job_id + message_id + attempt` 校验迟到消息，语义不变。
+
+## 纯服务引擎的常驻 worker
+
+- `LLMBaseEngine / LLMGeneralEngine / TranslationEngine / EmbeddingEngine / CuratorEngine / DirectorEngine / NewsCollectEngine`
+  只调外部服务、不加载本地权重：共用一个常驻 `ServiceWorker` 进程，每次调用仍走 `open → infer/map_concurrent → unload`，但进程复用、不再每次 spawn。
+- 与工具 worker 不同：这些调用**仍占用引擎执行槽位**（`execution_slot`），与模型推理保持串行约束；会话模式（load/infer/unload）仍由会话自己持有 worker。
+- 内存回收与工具 worker 相同：单次调用结束后 RSS ≥ `ATELIER_SERVICE_WORKER_MAX_RSS_MB`（默认 500 MB）时回收并立即重启。

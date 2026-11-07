@@ -16,6 +16,7 @@ from atelier_sdk import AtelierDomain
 logger = logging.getLogger(__name__)
 from domains.engines.execution.worker_client import WorkerCancelled, WorkerSession
 from domains.engines.execution.tool_worker import ToolWorker
+from domains.engines.execution.service_worker import SERVICE_ENGINES, ServiceWorker
 from domains.engines.execution.cancellation import Cancellation, ExecutionCancelled, execution_slot
 from domains.engines.control.catalog import discover
 from domains.engines.execution.message_data import EngineData
@@ -107,6 +108,9 @@ class EngineDomain:
         self.tool_worker = ToolWorker(
             'hf4-media',
             log=lambda message: self.sdk.logger.info(message, layer='ENGINES', component='ToolWorker'))
+        self.service_worker = ServiceWorker(
+            'hf4-media',
+            log=lambda message: self.sdk.logger.info(message, layer='ENGINES', component='ServiceWorker'))
         self.sdk.handler('probe_source')(self.probe_source)
 
     async def probe_source(self, msg):
@@ -834,6 +838,26 @@ class EngineDomain:
                             output = session.worker.request('infer', args=codec.encode(args), kwargs=codec.encode(kwargs))
                         json.dumps(output, allow_nan=False)
                         return output
+                    if declaration.name in SERVICE_ENGINES:
+                        # 纯外部服务引擎：复用常驻 worker 进程，但仍在外层执行槽位内。
+                        def body(worker):
+                            record['worker_pid'] = worker.worker_pid
+                            if mode == 'batch':
+                                payload = [{'args': item.get('args', []), 'kwargs': item.get('kwargs', {})}
+                                           for item in items]
+                                output = worker.request('map_concurrent', **common,
+                                    items=codec.encode(payload), collect_errors=collect_errors, auto_width=True)
+                            else:
+                                worker.request('open', **common)
+                                output = worker.request('infer', args=codec.encode(args), kwargs=codec.encode(kwargs))
+                            try:
+                                worker.request('unload')   # 只卸载引擎，常驻进程继续复用
+                            except Exception:
+                                pass
+                            json.dumps(output, allow_nan=False)
+                            return output
+                        return self.service_worker.call(
+                            runtime_settings, entry['cancel'].is_set, event, call_id, body)
                     with WorkerSession(declaration.env, cpu_only=declaration.cpu_only,
                         cancelled=entry['cancel'].is_set, on_event=event, call_id=call_id,
                         runtime_settings=runtime_settings) as worker:
@@ -1071,6 +1095,7 @@ class EngineDomain:
         for entry in self.active.values():
             entry['cancel'].set()
         self.tool_worker.close()
+        self.service_worker.close()
         for key in list(self.sessions):
             try:
                 session = self.sessions.pop(key)
