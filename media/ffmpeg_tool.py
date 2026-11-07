@@ -534,19 +534,45 @@ class FfmpegTool:
             return 0.0
 
     @staticmethod
-    def probe_video_stream(file_path: Union[str, Path]) -> dict:
-        """返回第一个视频流的 ffprobe 信息字典；探测失败时返回空 dict。"""
+    def probe_video_stream(file_path: Union[str, Path], cancelled=None) -> dict:
+        """返回第一个视频流的 ffprobe 信息字典；探测失败时返回空 dict。
+
+        不设墙钟超时：取消时 kill 子进程；常驻工具进程被杀时随作业树回收。
+        """
         _ensure_ffmpeg_path()
         path = Path(file_path)
         if not path.exists():
             return {}
-        result = subprocess.run(
+        if cancelled is None:
+            try:
+                from ..base.gates import _current_cancel
+                cancelled, _exc = _current_cancel()
+            except Exception:  # noqa: BLE001 - 取不到取消探针就纯等待
+                cancelled = None
+        process = subprocess.Popen(
             ["ffprobe", "-v", "quiet", "-print_format", "json", "-show_streams", str(path)],
-            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15,
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            text=True, encoding="utf-8", errors="replace",
         )
-        if result.returncode != 0:
+        try:
+            while True:
+                if cancelled is not None and cancelled():
+                    raise RuntimeError('ffprobe 探测已取消')
+                try:
+                    stdout, _ = process.communicate(timeout=0.2)
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
+        finally:
+            if process.poll() is None:
+                try:
+                    process.kill()
+                    process.wait()
+                except Exception:  # noqa: BLE001
+                    pass
+        if process.returncode != 0:
             return {}
-        data = FfmpegTool._safe_load_json(result.stdout)
+        data = FfmpegTool._safe_load_json(stdout)
         return next((s for s in data.get("streams", []) if s.get("codec_type") == "video"), {})
 
     @staticmethod

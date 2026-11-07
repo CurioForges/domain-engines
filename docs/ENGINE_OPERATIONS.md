@@ -103,3 +103,11 @@
 - 工具调用**不占用模型执行槽位**；只有模型调用仍走 execution slot 与独立 worker。
 - 进程死亡、运行时设置变化、取消或超时后丢弃并按需重建；`stop_work` 关闭该 worker。
 - 回收按**内存**而不是时间：一次调用结束（=没有任务）时若 worker RSS ≥ `ATELIER_TOOL_WORKER_MAX_RSS_MB`（默认 500 MB），立即关闭旧进程并重启一个新进程；阈值内不重启。
+
+## 本地执行不再设墙钟超时
+
+- 视频来源探测：取消 45s 上限；需要中止时走 `engines.cancel`（探测进入 `active`，取消后返回 `CANCELLED`）。
+- worker 启动握手、释放确认：取消 30s 墙钟，改为**存活判定**——进程退出立即报错，进程活着就一直等。
+- `nvidia-smi` 查询：取消 5s 上限。
+- `ffprobe`（`FfmpegTool.probe_video_stream`）：改为可 kill 的 `Popen` + 0.2s 轮询，不设墙钟；取消时 kill 子进程，常驻工具进程被杀时随作业树回收。`source_probe` 的本地 ffprobe 同样不设超时。
+- 远端网络请求（LLM、云端翻译、news、YouTube、权重下载、pip 安装）继续保留各自超时。

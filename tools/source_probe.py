@@ -46,11 +46,9 @@ def local(source):
         with path.open('rb'):
             pass
         result = subprocess.run(['ffprobe', '-v', 'error', '-show_format', '-show_streams',
-                                 '-of', 'json', canonical], capture_output=True, text=True, timeout=15)
+                                 '-of', 'json', canonical], capture_output=True, text=True)
     except PermissionError:
         return failure('local', canonical, 'UNREADABLE', '服务器无法读取该文件')
-    except subprocess.TimeoutExpired:
-        return failure('local', canonical, 'TIMEOUT', '本地视频元数据探测超时')
     if result.returncode:
         return failure('local', canonical, 'INVALID_MEDIA', '文件无法解析为有效媒体')
     info = json.loads(result.stdout)

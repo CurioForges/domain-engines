@@ -68,7 +68,6 @@ class WorkerSession:
                 bootstrap = queue.Queue(maxsize=1)
                 reader = threading.Thread(target=lambda: bootstrap.put(self.process.stdout.readline()), daemon=True)
                 reader.start()
-                deadline = time.monotonic() + 30
                 while True:
                     if cancelled():
                         raise WorkerCancelled('执行进程启动已取消')
@@ -76,9 +75,16 @@ class WorkerSession:
                         raw = bootstrap.get(timeout=0.2)
                         break
                     except queue.Empty:
-                        if time.monotonic() >= deadline:
-                            raise RuntimeError('Windows 执行进程启动握手超时')
+                        if self.process.poll() is not None:
+                            try:
+                                raw = bootstrap.get(timeout=0.5)   # 排空退出前的最后一行
+                                break
+                            except queue.Empty:
+                                raise RuntimeError(
+                                    f'Windows 执行进程在启动握手前退出，退出码={self.process.returncode}')
                 reader.join()
+                if not raw:
+                    raise RuntimeError('Windows 执行进程启动握手无输出')
                 hello = json.loads(raw)
                 if hello.get('event') != 'worker_bootstrap' or type(hello.get('pid')) is not int:
                     raise RuntimeError('Windows 执行进程启动握手无效')
@@ -155,14 +161,11 @@ class WorkerSession:
         self._stage({'open': 'loading', 'infer': 'inferring', 'tool': 'executing_tool',
                      'map_concurrent': 'executing_batch', 'close': 'releasing'}.get(command, 'executing'), operation=command)
         self._pending = True
-        deadline = time.monotonic() + 30 if command == 'close' else None
         self._channel.sendall(json.dumps({'op': command, **({'call_id': self.call_id} if self.call_id else {}), **payload},
                                          ensure_ascii=False, allow_nan=False).encode() + b'\n')
         while True:
             if self.cancelled():
                 raise WorkerCancelled('引擎调用已取消')
-            if deadline is not None and time.monotonic() >= deadline:
-                raise RuntimeError('Worker 释放确认超时')
             if b'\n' not in self._buffer:
                 if not select.select([self._channel], [], [], 0.2)[0]:
                     self._assert_running()

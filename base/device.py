@@ -33,7 +33,7 @@ def _gpu_free_mb() -> Optional[dict[int, int]]:
         import subprocess
         r = subprocess.run(["nvidia-smi", "--query-gpu=index,memory.free",
                             "--format=csv,noheader,nounits"],
-                           capture_output=True, text=True, timeout=5)
+                           capture_output=True, text=True)
         if r.returncode != 0:
             return None
         out: dict[int, int] = {}

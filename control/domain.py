@@ -14,7 +14,7 @@ from pathlib import Path
 from atelier_sdk import AtelierDomain
 
 logger = logging.getLogger(__name__)
-from domains.engines.execution.worker_client import WorkerSession
+from domains.engines.execution.worker_client import WorkerCancelled, WorkerSession
 from domains.engines.execution.tool_worker import ToolWorker
 from domains.engines.execution.cancellation import Cancellation, ExecutionCancelled, execution_slot
 from domains.engines.control.catalog import discover
@@ -127,21 +127,19 @@ class EngineDomain:
         if call_id in self.active:
             raise ValueError('探测消息已在执行')
         self.active[call_id] = entry
-        cancel_event = threading.Event()
 
         def run():
             return self.tool_worker.call(
-                runtime_settings, lambda: self.stopping or cancel_event.is_set(),
+                runtime_settings, cancelled.is_set,
                 lambda event: None, call_id, 'source_probe', 'probe_source',
                 {'source': source, 'config': config}, None)
 
         work = asyncio.create_task(asyncio.to_thread(run))
         try:
-            return await asyncio.wait_for(asyncio.shield(work), timeout=45)
-        except asyncio.TimeoutError:
-            cancel_event.set()   # 让本次请求尽快退出；worker 不复用，下次按需新建
+            return await asyncio.shield(work)   # 不设墙钟；取消走 engines.cancel
+        except WorkerCancelled:
             return {'ok': False, 'kind': 'remote' if config or source.startswith(('http://', 'https://')) else 'local',
-                    'source': source, 'error': {'code': 'TIMEOUT', 'message': '视频来源探测超时，请稍后重试'}}
+                    'source': source, 'error': {'code': 'CANCELLED', 'message': '视频来源探测已取消'}}
         finally:
             cancelled.set()
             try:
