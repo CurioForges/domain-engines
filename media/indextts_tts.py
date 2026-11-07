@@ -296,6 +296,8 @@ class IndexTTSEngine(BaseModel):
         lang: str = "zh",
         duration_factor: float = 1.0,
         seed: int | None = None,
+        output_path: Path | str | None = None,
+        output_format: str | None = None,
         **_kwargs,
     ) -> dict:
         import soundfile as sf  # noqa: PLC0415 — ENV 引擎:重依赖方法内 import(见 ENV 注释)
@@ -308,10 +310,16 @@ class IndexTTSEngine(BaseModel):
         if not ref_path.exists():
             raise FileNotFoundError(f"Reference audio not found: {ref_path}")
 
-        output_path = Path(output_dir) if output_dir else Path("./output_tts.wav")
-        if output_path.is_dir() or not output_path.suffix:
-            output_path = output_path / "output_tts.wav"
-        output_path.parent.mkdir(parents=True, exist_ok=True)
+        if output_path:
+            target = Path(output_path)
+        else:
+            target = Path(output_dir) if output_dir else Path("./output_tts.wav")
+            if target.is_dir() or not target.suffix:
+                target = target / "output_tts.wav"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if output_format and str(output_format).lower() not in ("wav",):
+            raise ValueError("IndexTTSEngine 只输出 wav")
+        output_path = target
 
         emo_path = None
         if emotion_audio:

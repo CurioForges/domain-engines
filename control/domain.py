@@ -223,12 +223,14 @@ class EngineDomain:
     # ── C4 文件对象桥（B2）───────────────────────────────────────────────
     _C4_INPUT_KEYS = ('input_path', 'path', 'source', 'video_path', 'image_path',
                       'audio', 'audio_path', 'source_audio', 'concat_list_path', 'input_data',
-                      'image', 'mixture', 'video', 'wav', 'audio_file')
+                      'image', 'mixture', 'video', 'wav', 'audio_file',
+                      'reference_audio', 'emotion_audio')
     _C4_OUTPUT_KEYS = ('output_path', 'output')
     _C4_REF_OUTPUT_OPS = {'extract_audio', 'extract_audio_segment', 'concat_audio', 'mix_stems',
                          'fit_audio_duration', 'normalize_video', 'extract_video_slice',
                          'concat_videos', 'mux_media', 'retime_video_batch', 'compress_videos',
-                         'DemucsEngine', 'image_tool', 'RifeEngine', 'TextEraseEngine'}
+                         'DemucsEngine', 'image_tool', 'RifeEngine', 'TextEraseEngine',
+                         'IndexTTSEngine'}
 
     async def _c4_prepare(self, operation, kwargs):
         """把 kwargs 里的文件引用解析成原生路径；输出引用先建对象并给显式格式。"""
