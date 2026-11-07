@@ -32,8 +32,6 @@
 | `DirectorEngine` | `hf4-media` | `cuda:0` | 组合控制器就绪 | 1.65 |
 | `SentenceSegmentEngine` | `hf4-media` | `cuda:0` | 实际模型/服务/浏览器加载 | 11.09 |
 | `SplitPredictorEngine` | `hf4-media` | `cpu` | 实际模型/服务/浏览器加载 | 2.81 |
-| `UITarsEngine` | `hf4-media` | `cuda:0` | 实际模型/服务/浏览器加载 | 24.07 |
-| `CoverEngine` | `hf4-media` | `cuda:0` | 组合控制器就绪 | 1.67 |
 | `FireRedDiffuseEngine` | `hf5-media` | `cuda:0` | 实际模型/服务/浏览器加载 | 33.94 |
 | `QwenImageTextEncodeEngine` | `hf5-media` | `cuda:0` | 实际模型/服务/浏览器加载 | 22.27 |
 | `DemucsEngine` | `hf4-media` | `cuda:0` | 实际模型/服务/浏览器加载 | 3.26 |

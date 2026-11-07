@@ -16,7 +16,7 @@ from domains.engines.control.catalog import discover
 from domains.engines.environments.profiles import ROOT
 from domains.engines.execution.worker_client import WorkerSession
 
-COMPOSITES = {'CuratorEngine', 'DirectorEngine', 'NewsCollectEngine', 'CoverEngine', 'ImageGenEngine'}
+COMPOSITES = {'CuratorEngine', 'DirectorEngine', 'NewsCollectEngine', 'ImageGenEngine'}
 REMOTE = {'LLMBaseEngine', 'LLMGeneralEngine', 'TranslationEngine', 'EmbeddingEngine'}
 
 
@@ -91,7 +91,7 @@ def main():
     rows = []
     for name in names:
         declaration = catalog[name]
-        init = {'lang': 'en'} if name == 'SplitPredictorEngine' else {'device_ids': [0, 1]} if name == 'UITarsEngine' else {}
+        init = {'lang': 'en'} if name == 'SplitPredictorEngine' else {}
         print(f'LOAD {name} profile={declaration.env}', flush=True)
         with output.with_name(name + '.jsonl').open('a') as log:
             row = probe(declaration, init, log, args.timeout)

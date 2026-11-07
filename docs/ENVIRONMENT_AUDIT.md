@@ -53,8 +53,6 @@
 | `SentenceSegmentEngine` | SaT / wtpsplit 2.2.1 语义切句 | `主环境依赖` | `hf4-media` | `llm/sentence_segment.py` |
 | `SplitPredictorEngine` | spaCy 句法及语种模型 | `主环境依赖` | `hf4-media` | `llm/split_predictor.py` |
 | `TranslationEngine` | 翻译与术语处理；外部 LLM | `主环境依赖` | `hf4-media` | `llm/translation.py` |
-| `UITarsEngine` | UI-TARS-1.5-7B；Qwen2.5-VL + 官方解析器 | `uitars` | `hf4-media` | `llm/ui_tars/engine.py` |
-| `CoverEngine` | 封面组合编排，跨 OCR、擦字与图像执行环境 | `主环境依赖` | `hf4-media（仅编排/图像处理；子步骤按各自环境分派）` | `media/cover.py` |
 | `FireRedDiffuseEngine` | FireRed GGUF 扩散 + Lightning LoRA | `主环境依赖` | `hf5-media` | `media/cover_image/diffuse.py` |
 | `QwenImageTextEncodeEngine` | FireRed 配套 Qwen2.5-VL 文本/图像条件编码 | `主环境依赖` | `hf5-media` | `media/cover_image/text_encode.py` |
 | `DemucsEngine` | Demucs 4 音轨分离 | `主环境依赖` | `hf4-media` | `media/demucs.py` |

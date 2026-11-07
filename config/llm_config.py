@@ -13,7 +13,7 @@ def prime_engine_config(settings: dict) -> None:
 
 def configured_model(key: str, fallback: str) -> str:
     """取 engines_settings 里某模型名(prime 进 _ENGINE_CFG),空则用 fallback(引擎类默认)。
-    供非 LLMBaseEngine 的引擎(如 CoverEngine 视觉校验)也自读设置,单一取值口。"""
+    供非 LLMBaseEngine 的引擎也自读设置,单一取值口。"""
     return str(_ENGINE_CFG.get(key) or fallback)
 
 

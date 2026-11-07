@@ -57,7 +57,7 @@
 - 不能被按卡复制（`map_concurrent` 显式调用同样拒绝）；
 - 其子引擎日志与调用共用同一 `call_id`，前端按调用聚合成一张卡 + 若干子卡（见 `docs/ENGINE_MULTISTAGE_LOGS.md`）。
 
-**弃用引擎（`DEPRECATED`）**：非空字符串即弃用原因。引擎仍注册、仍可调用（便于排障与历史对比），但每次调用记一条 warning，环境验收（`validate_loads`）默认跳过。当前弃用：`CoverEngine`（封面链路已由 `ImageGenEngine` 承担）、`UITarsEngine`（发布域视觉已改用 `UIVenusEngine`，Fara 为备选）；两者都保留为多阶段编排参考实现。
+**弃用引擎（`DEPRECATED`）**：非空字符串即弃用原因。当前没有弃用引擎——`CoverEngine` 与 `UITarsEngine` 已随链路切换删除，不再注册。
 
 **显存声明的语义**：只用于（a）载入前的空闲显存准入，（b）判断该引擎是否需要自己跨卡分片（声明 > 单卡容量）。
 它**不**用于在同一张卡上塞多个实例——需要单卡多实例的引擎由自己在进程内解决。

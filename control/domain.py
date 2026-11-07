@@ -709,7 +709,7 @@ class EngineDomain:
             settings = {key: value for key, value in runtime_settings.items()
                         if key not in ('huggingface_token', 'models_dir', 'ollama_token')} if declaration.name in {
                 'LLMBaseEngine', 'LLMGeneralEngine', 'TranslationEngine', 'EmbeddingEngine',
-                'CuratorEngine', 'DirectorEngine', 'NewsCollectEngine', 'CoverEngine'} else {}
+                'CuratorEngine', 'DirectorEngine', 'NewsCollectEngine'} else {}
             old = await self.records(record_id=call_id)
             if old:
                 if old[0].get('request_hash') != fingerprint:
@@ -840,7 +840,7 @@ class EngineDomain:
     @staticmethod
     def _engine_settings(declaration, runtime_settings):
         if declaration.name in {'LLMBaseEngine', 'LLMGeneralEngine', 'TranslationEngine', 'EmbeddingEngine',
-                                'CuratorEngine', 'DirectorEngine', 'NewsCollectEngine', 'CoverEngine'}:
+                                'CuratorEngine', 'DirectorEngine', 'NewsCollectEngine'}:
             return {k: v for k, v in runtime_settings.items()
                     if k not in ('huggingface_token', 'models_dir', 'ollama_token')}
         return {}
