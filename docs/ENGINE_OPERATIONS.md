@@ -82,3 +82,9 @@
 - `SplitPredictorEngine.supports()` / `engines.split_support` 会在缺包、缺模型时自动补全：spaCy 缺失则 pip 安装；对应 sm 模型从官方发布下载 wheel，解压到 `<models_dir>/spacy/`。
 - 中文/日文模型额外补装分词依赖（`spacy-pkuseg` / `sudachipy` + `sudachidict_core`）。
 - 下载失败（离线、网络异常）时 `supported=false`，管线沿用既有降级路径跳过语法切分，不阻断任务。
+
+## LLM 客户端超时策略
+
+- **本地 Ollama（loopback、未带 /v1）不设任何传输超时**：`/api/tags` 探测、chat/生成、卸载等待都不使用 timeout；模型冷加载需要多久就等多久，取消由调用方的取消探针负责。
+- **远端 API（OpenAI 兼容网关/云模型）保留超时**：默认 `timeout=300s`、`retry_budget=300s`，由设置项控制。
+- `cloud_term_translator` 这类明确的网络服务继续显式传 timeout。

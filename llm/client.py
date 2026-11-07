@@ -76,6 +76,12 @@ def openai_messages(messages):
 
 
 class LLMClient:
+    """Ollama / OpenAI 兼容端点客户端。
+
+    超时策略：**本地 Ollama（loopback、无 /v1）不设任何传输超时**——模型冷加载
+    可能要数分钟，由调用方自行取消；**远端 API 才使用 timeout/retry_budget**。
+    """
+
     def __init__(self, host, *, token=None, timeout=300, max_retries=2,
                  retry_budget=300, cancelled=None):
         import httpx
@@ -97,8 +103,9 @@ class LLMClient:
         token = (os.environ.get('OLLAMA_API_KEY', '') if token is None else token).strip()
         headers = {'Authorization': f'Bearer {token}'} if token else {}
         if native_candidate:
+            # 本地 Ollama：探测不设超时（加载大模型时 /api/tags 也可能排队）。
             # No redirects: a loopback URL must not grant remote unload authority.
-            with httpx.Client(timeout=min(5, timeout), follow_redirects=False, headers=headers) as probe:
+            with httpx.Client(timeout=None, follow_redirects=False, headers=headers) as probe:
                 response = probe.get(base + '/api/tags')
             if response.status_code not in (404, 405):
                 response.raise_for_status()  # Auth/timeouts/5xx are not protocol mismatches.
@@ -110,11 +117,12 @@ class LLMClient:
                 if isinstance(models, list) and all(isinstance(m, dict) and isinstance(m.get('model') or m.get('name'), str) for m in models):
                     import ollama
                     self.native = True
+                    self._timeout = None            # 本地 Ollama：不做传输超时
                     self.available = [m.get('model') or m['name'] for m in models]
                     # Explicit headers also override the SDK's environment fallback
                     # when a draft form intentionally supplies an empty token.
                     self._client = ollama.Client(host=base, headers={'Authorization': headers.get('Authorization', 'Bearer unused')},
-                                                 follow_redirects=False, timeout=timeout,
+                                                 follow_redirects=False, timeout=None,
                                                  event_hooks={'request': [self._request_timeout],
                                                               'response': [self._remember_headers]})
         self.protocol = 'ollama' if self.native else 'openai'
@@ -148,8 +156,10 @@ class LLMClient:
         self._response_headers = {'retry-after': response.headers.get('retry-after')}
 
     def _request_timeout(self, request):
-        """Clamp SDK transport timeouts to the remaining operation budget."""
+        """Clamp SDK transport timeouts to the remaining operation budget（本地 Ollama 不设）。"""
         self._check_cancelled()
+        if self._timeout is None:
+            return
         if self._deadline is not None:
             remaining = self._deadline - time.monotonic()
             if remaining <= 0:
@@ -311,14 +321,14 @@ class LLMClient:
             names = [model] if model else [m.model for m in self._client.ps().models if m.model]
             for name in names:
                 self._client.generate(model=name, prompt='', keep_alive=0)
-            deadline = time.monotonic() + timeout
-            while time.monotonic() < deadline:
+            # 本地 Ollama：仅等待模型真正从 ps 消失（无超时；调用取消时正常退出）。
+            while True:
+                self._check_cancelled()
                 running = [m.model for m in self._client.ps().models if m.model]
                 if not any(name == candidate or name.startswith(candidate.split(':')[0] + ':')
                            for name in running for candidate in names):
                     return
                 time.sleep(0.5)
-            logger.warning('Ollama 卸载等待超时 model=%s', model or 'all', extra={'layer': 'ENGINES', 'component': 'LLMClient'})
         except Exception as error:
             logger.warning('Ollama 卸载失败 type=%s status=%s', type(error).__name__, getattr(error, 'status_code', None), extra={'layer': 'ENGINES', 'component': 'LLMClient'})
 
