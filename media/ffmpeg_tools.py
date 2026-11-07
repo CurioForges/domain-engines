@@ -29,12 +29,17 @@ class FfmpegTools:
     def extract_audio(
         video_path: Union[str, Path],
         output_path: Union[str, Path],
+        output_format: str | None = None,
     ) -> dict:
-        """从视频中提取 PCM 音频（stereo 44100 Hz pcm_s16le）。"""
+        """从视频中提取 PCM 音频（stereo 44100 Hz pcm_s16le）。
+
+        C4：物理文件名没有扩展名，输出格式必须由文件对象显式给出（缺省按路径后缀）。
+        """
+        fmt = output_format or (Path(str(output_path)).suffix.lstrip(".").lower() or "wav")
         return FfmpegTool.run([
             "-i", str(video_path),
             "-vn", "-acodec", "pcm_s16le", "-ar", "44100", "-ac", "2",
-            str(output_path),
+            "-f", fmt, str(output_path),
         ])
 
     # ── 音频分析 ──────────────────────────────────────────────────────────

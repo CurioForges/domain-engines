@@ -193,17 +193,24 @@ class EngineDomain:
                 if entry['cancel'].is_set():raise EngineCancelled('调用已取消')
                 if runtime_settings is None:
                     runtime_settings = await self.settings('general')
+                from domains.engines.base import c4_media
+                call_kwargs = dict(msg.data.get('kwargs', {}) if kwargs is None else kwargs)
+                c4_outputs = {}
+                if c4_media.has_ref(call_kwargs):
+                    call_kwargs, c4_outputs = await self._c4_prepare(operation, call_kwargs)
                 loop = asyncio.get_running_loop()
                 def run():
                     with WorkerSession('hf4-media', cancelled=entry['cancel'].is_set, call_id=call_id,
                                        on_event=self._worker_events(call_id, loop), runtime_settings=runtime_settings) as session:
                         result = session.request('tool', module=module, operation=operation,
-                            kwargs=msg.data.get('kwargs', {}) if kwargs is None else kwargs,
+                            kwargs=call_kwargs,
                             input_root=str(Path.cwd()/'data/pipelines-artifacts')
                                 if msg.source_domain == 'pipelines' else str(self.data.root))
                         session.finish()
                         return result
                 output = await self._run_worker(run, entry)
+                if c4_outputs:
+                    output = await self._c4_finalize(output, c4_outputs)
                 status = 'succeeded'
                 return output
         finally:
@@ -212,6 +219,51 @@ class EngineDomain:
                                                        'stage_at': time.time()})
             finally:
                 self.active.pop(call_id,None)
+
+    # ── C4 文件对象桥（B2）───────────────────────────────────────────────
+    _C4_INPUT_KEYS = ('input_path', 'path', 'source', 'video_path', 'image_path',
+                      'audio', 'audio_path', 'source_audio')
+    _C4_OUTPUT_KEYS = ('output_path', 'output')
+    _C4_REF_OUTPUT_OPS = {'extract_audio'}
+
+    async def _c4_prepare(self, operation, kwargs):
+        """把 kwargs 里的文件引用解析成原生路径；输出引用先建对象并给显式格式。"""
+        from domains.engines.base import c4_media
+        clean = dict(kwargs)
+        outputs = {}
+        for key in self._C4_INPUT_KEYS:
+            if c4_media.is_ref(clean.get(key)):
+                clean[key] = (await c4_media.resolve_input(self.sdk, clean[key])).physical_path
+        for key in ('chunks', 'stems'):
+            value = clean.get(key)
+            if isinstance(value, (list, tuple)) and any(c4_media.is_ref(x) for x in value):
+                clean[key] = [(await c4_media.resolve_input(self.sdk, x)).physical_path for x in value]
+        for key in self._C4_OUTPUT_KEYS:
+            value = clean.get(key)
+            if not c4_media.is_ref(value):
+                continue
+            if operation not in self._C4_REF_OUTPUT_OPS:
+                raise ValueError(f'{operation} 尚未接入 C4 输出引用（先传原生路径）')
+            resolved = await c4_media.create_output(self.sdk, value['owner'], value['virtual_path'])
+            clean[key] = resolved.physical_path
+            if resolved.format:
+                clean.setdefault('output_format', resolved.format)
+            outputs[key] = resolved
+        return clean, outputs
+
+    async def _c4_finalize(self, output, outputs):
+        """工具写完后刷新对象元数据，把返回的原生路径换成文件对象。"""
+        from domains.engines.base import c4_media
+        result = dict(output or {})
+        primary = None
+        for key, resolved in outputs.items():
+            ref = await c4_media.finish_output(self.sdk, resolved)
+            result[key] = ref
+            if primary is None:
+                primary = ref
+        if primary is not None:
+            result['path'] = primary
+        return result
 
     async def extract_audio(self,msg):
         """提取真实 PCM 音轨。data.kwargs: {input_path, output_path}；返回 {path}。"""
@@ -848,6 +900,8 @@ class EngineDomain:
                 self.sdk.logger.warn(f'{reason}，自动卸载 {key[1]} 失败：{error}', component=key[1], layer='ENGINES')
 
     async def boot(self):
+        # C4：引擎产物写自己的对象；写模式落到域根外的暂存区，close 时自动 put。
+        self.sdk.enable_file_interception()
         from domains.engines.control.settings_registration import register_settings
         self.settings_registration = asyncio.create_task(register_settings(self.sdk), name='settings-registration')
         self.settings_registration.add_done_callback(lambda task: self.sdk.logger.error(f'设置注册失败: {task.exception()}', layer='ENGINES', component='Settings') if not task.cancelled() and task.exception() else None)

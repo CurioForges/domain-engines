@@ -2,10 +2,10 @@
 from pathlib import Path
 
 
-def extract_audio(input_path,output_path):
+def extract_audio(input_path,output_path,output_format=None):
     from domains.engines.media.ffmpeg_tools import FfmpegTools
     output=Path(output_path)
-    FfmpegTools.extract_audio(Path(input_path),output)
+    FfmpegTools.extract_audio(Path(input_path),output,output_format=output_format)
     return {'path':str(output)}
 
 
