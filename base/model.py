@@ -262,7 +262,8 @@ class BaseModel(_SubprocessInferMixin, _ConcurrentMixin, Generic[_R], abc.ABC):
         device_label = device_id if device_id not in (None, "") else self.device
         BaseModel._ensure_model_cache_env()
         desc = self._describe_model()
-        logger.info("载入开始%s → 设备=%s", f":{desc}" if desc else "", device_label, extra={'layer': "ENGINES", 'component': eng, 'phase': "load:start"})
+        if not self.MULTI_STAGE:
+            logger.info("载入开始%s → 设备=%s", f":{desc}" if desc else "", device_label, extra={'layer': "ENGINES", 'component': eng, 'phase': "load:start"})
         t0 = time.perf_counter()
         ok = False
         scope = phase_scope("load").enter()   # 载入期间的所有日志都归入这次调用的载入周期（id 由域边界补）
@@ -288,7 +289,8 @@ class BaseModel(_SubprocessInferMixin, _ConcurrentMixin, Generic[_R], abc.ABC):
                 with contextlib.suppress(Exception):
                     h.removeFilter(tf_filter)
             elapsed = time.perf_counter() - t0
-            logger.info("%s,耗时 %.2f 秒 device=%s source=%s cache=%s", "载入完成" if ok else "载入失败", elapsed, device_label, self._model_source or "unset", self._model_cache_path or "unset", extra={'layer': "ENGINES", 'component': eng, 'phase': "load:finish" if ok else "load:fail"})
+            if not self.MULTI_STAGE:
+                logger.info("%s,耗时 %.2f 秒 device=%s source=%s cache=%s", "载入完成" if ok else "载入失败", elapsed, device_label, self._model_source or "unset", self._model_cache_path or "unset", extra={'layer': "ENGINES", 'component': eng, 'phase': "load:finish" if ok else "load:fail"})
 
     @abc.abstractmethod
     def _load_impl(self, device_id: Optional[str] = None) -> None:
@@ -476,7 +478,7 @@ class BaseModel(_SubprocessInferMixin, _ConcurrentMixin, Generic[_R], abc.ABC):
                 kwargs=codec.encode(dict(kwargs, quiet=quiet, suppress_logs=suppress_logs))))
         eng = self.__class__.__name__
         desc = self._describe_infer(args, kwargs)
-        if not quiet:
+        if not quiet and not self.MULTI_STAGE:
             logger.info("执行开始%s @ %s", f":{desc}" if desc else "", self.device or "cpu", extra={'layer': "ENGINES", 'component': eng, 'phase': "infer:start"})
         t0 = time.perf_counter()
         summary = "result=<none>"
@@ -506,7 +508,7 @@ class BaseModel(_SubprocessInferMixin, _ConcurrentMixin, Generic[_R], abc.ABC):
             scope.exit()
             self._infer_progress_hint = ""
             elapsed = time.perf_counter() - t0
-            if not quiet:
+            if not quiet and not self.MULTI_STAGE:
                 logger.info("%s,耗时 %.2f 秒 %s", "执行完成" if ok else "执行失败或中断", elapsed, summary, extra={'layer': "ENGINES", 'component': eng, 'phase': "infer:finish" if ok else "infer:fail"})
             if self._RECLAIM_AFTER_INFER:
                 with contextlib.suppress(Exception):
