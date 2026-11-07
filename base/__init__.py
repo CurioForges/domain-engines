@@ -12,7 +12,7 @@
   · 生命周期日志:每次载入/执行只打两行——开始行(什么+在哪)与带计时的
     收口行,入库入订阅流;**无心跳**,动态计时/进行中态是前端消费方的事
     (锚点时间戳随数据到达,前端本地时钟重渲染即可,不需要服务端周期吐行)
-  · 开始/收口配对走结构化 `phase` 字段(logger.py `phase="load:start:<id>"`
+  · 开始/收口配对走结构化 `phase` 字段（`call|load|infer|tool|download|stage:<start|finish|fail|cancel>:<call_id>`；引擎内部其它日志统一为 `scope:<kind>:<call_id>`）
     /`"load:finish:<id>"`,infer 同理),消费方按字段精确配对同一次调用——
     不猜测/正则匹配 message 文本,措辞随便怎么改都不影响配对
   · 第三方噪音三件套:线程局部 stdout/stderr 代理、加载期静默 logger、

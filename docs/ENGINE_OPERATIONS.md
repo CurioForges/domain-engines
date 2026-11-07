@@ -124,3 +124,18 @@
   只调外部服务、不加载本地权重：共用一个常驻 `ServiceWorker` 进程，每次调用仍走 `open → infer/map_concurrent → unload`，但进程复用、不再每次 spawn。
 - 与工具 worker 不同：这些调用**仍占用引擎执行槽位**（`execution_slot`），与模型推理保持串行约束；会话模式（load/infer/unload）仍由会话自己持有 worker。
 - 内存回收与工具 worker 相同：单次调用结束后 RSS ≥ `ATELIER_SERVICE_WORKER_MAX_RSS_MB`（默认 500 MB）时回收并立即重启。
+
+## 引擎日志字段约定
+
+所有引擎日志统一通过 `base/kernel_logging.py` 出域，字段固定为：
+
+| 字段 | 约定 |
+|---|---|
+| `layer` | 固定 `ENGINES` |
+| `component` | 引擎类名（子组件如 `LLMClient` 保留自己的组件名） |
+| `phase` | 调用边界 `call:<start|finish|fail|cancel>:<call_id>`；周期 `load/infer/tool/download/stage:<...>:<call_id>`；其它日志 `scope:<kind>:<call_id>` |
+| `key`/`frac` | 仅实时进度使用，key 形如 `call:<call_id>` |
+
+- 没有显式 phase 的引擎内部日志，若当前有 call_id，会自动补 `scope:detail:<call_id>`；
+- 没有 component 时自动用 worker 身份（引擎类名）填充；
+- 前端按 `(source_domain, phase.id)` 归组：一次引擎调用一张卡，载入/执行/阶段作为子周期，其余日志进卡片记录。

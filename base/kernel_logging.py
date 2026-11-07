@@ -28,12 +28,13 @@ _phase_var: contextvars.ContextVar[str] = contextvars.ContextVar("atelier_engine
 class phase_scope:
     """在作用域内给所有记录附加 ``phase`` 字段（替代 0.2 的 push_scope/pop_scope）。
 
-    既支持 ``with phase_scope("load", op_id):``，也支持手工 ``enter()/exit()``，
-    以便留在原有的 try/finally 结构里。
+    输出 ``scope:<kind>:<op_id>``：内部日志因此能挂到同一次调用卡上，而不是被前端
+    当成没有调用 id 的独立“运行日志”。既支持 ``with phase_scope("load", op_id):``，
+    也支持手工 ``enter()/exit()``，以便留在原有的 try/finally 结构里。
     """
 
     def __init__(self, kind: str, op_id: str = "") -> None:
-        value = f"{kind}:{op_id}" if op_id else str(kind)
+        value = f"scope:{kind}:{op_id}" if op_id else f"scope:{kind}"
         self._value = value[:128]
         self._token: contextvars.Token | None = None
 
@@ -162,14 +163,23 @@ class KernelLogHandler(logging.Handler):
 
 def record_to_payload(record: logging.LogRecord, *, identity: str = "") -> dict:
     """stdlib 记录 → 可序列化、字段受限的载荷（子进程转发与主进程桥共用）。"""
+    phase = getattr(record, "phase", "") or _phase_var.get()
+    if not phase:
+        try:
+            from ..execution.call_context import current as _current_call
+            call_id = _current_call()
+        except Exception:  # noqa: BLE001 - 取不到调用上下文就保持无 phase
+            call_id = None
+        if call_id:
+            phase = f"scope:detail:{call_id}"
     payload: dict[str, Any] = {
         "ts": float(record.created),
         "level": record.levelname,
         "levelno": record.levelno,
         "message": record.getMessage(),
-        "layer": getattr(record, "layer", "") or "",
+        "layer": getattr(record, "layer", "") or "ENGINES",
         "component": getattr(record, "component", "") or identity,
-        "phase": getattr(record, "phase", "") or _phase_var.get(),
+        "phase": phase,
     }
     if getattr(record, "console_only", False):
         payload["console_only"] = True
