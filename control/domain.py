@@ -47,7 +47,8 @@ def _validate_system(value):
 class _Session:
     """一个已载入模型的会话:持有 worker 与执行槽位,直到 unload 或来源域下线。"""
 
-    def __init__(self, key, declaration, worker, owner, info, owner_instance=None, system=None):
+    def __init__(self, key, declaration, worker, owner, info, owner_instance=None, system=None,
+                 load_call_id=None):
         self.key = key
         self.declaration = declaration
         self.worker = worker
@@ -64,6 +65,8 @@ class _Session:
         self.created_at = time.time()
         self.slot_held = True
         self.lock = threading.Lock()
+        self.load_call_id = load_call_id
+        self.current_call_id = load_call_id
 
 
 class EngineDomain:
@@ -870,9 +873,16 @@ class EngineDomain:
                             if msg.source_domain == 'pipelines' else str(self.data.root)}
                     if mode == 'session':
                         # 会话模式:槽位与 worker 由 load 持有,这里只发推理,不卸载。
+                        # 每个 infer 切换 call_id,让 worker 内部日志挂到当前调用卡。
                         with session.lock:
                             session.infers += 1
-                            output = session.worker.request('infer', args=codec.encode(args), kwargs=codec.encode(kwargs))
+                            session.current_call_id = call_id
+                            try:
+                                output = session.worker.request(
+                                    'infer', call_id=call_id,
+                                    args=codec.encode(args), kwargs=codec.encode(kwargs))
+                            finally:
+                                session.current_call_id = session.load_call_id
                         json.dumps(output, allow_nan=False)
                         return output
                     if declaration.name in SERVICE_ENGINES:
@@ -984,27 +994,53 @@ class EngineDomain:
                         'infers': existing.infers}
             await self.execution.acquire()
             worker = None
+            session = None
+            from domains.engines.base import kernel_logging
+            from domains.engines.execution.worker_context import relay_event
+
+            def on_event(event):
+                """把会话 worker 的内部日志挂到当前 load/infer 的 call_id。"""
+                if event.get('event') != 'log':
+                    relay_event(event)
+                    return
+                record = dict(event.get('record') or {})
+                cid = session.current_call_id if session is not None else call_id
+                phase = record.get('phase') or ''
+                if cid:
+                    record['phase'] = (kernel_logging.canonical_phase(phase, cid)
+                                       if phase else f'scope:detail:{cid}')
+                relay_event({**event, 'record': record})
+
+            self.sdk.logger.info(f'引擎会话载入开始 {declaration.handler}',
+                                 component=declaration.handler, layer='ENGINES',
+                                 phase=f'call:start:{call_id}')
             try:
                 runtime_settings = await self.settings('general')
                 settings = self._engine_settings(declaration, runtime_settings)
-                from domains.engines.execution.worker_context import relay_event
                 worker = WorkerSession(declaration.env, cpu_only=declaration.cpu_only,
-                    cancelled=lambda: False, on_event=relay_event, call_id=call_id)
+                    cancelled=lambda: False, on_event=on_event, call_id=call_id)
                 codec = self._codec()
                 info = await asyncio.to_thread(worker.request, 'open', engine=declaration.name,
                     init=codec.encode(init), settings=settings,
                     input_root=str(Path.cwd() / 'data/pipelines-artifacts')
                     if msg.source_domain == 'pipelines' else str(self.data.root))
                 session = _Session(key, declaration, worker, msg.source_domain, info,
-                                   await self._owner_instance(msg.source_domain), system=system)
+                                   await self._owner_instance(msg.source_domain), system=system,
+                                   load_call_id=call_id)
                 self.sessions[key] = session
                 self.sdk.logger.info(
                     f'引擎会话已载入 {declaration.handler}（来源域 {msg.source_domain}，设备 {session.device}，PID {session.pid}），占用执行槽位',
-                    component=declaration.handler, layer='ENGINES', phase=f'session:load:{call_id}')
+                    component=declaration.handler, layer='ENGINES', phase=f'scope:detail:{call_id}')
+                self.sdk.logger.info(
+                    f'引擎会话载入完成 {declaration.handler}',
+                    component=declaration.handler, layer='ENGINES', phase=f'call:finish:{call_id}')
                 return {'op': 'load', 'session_id': session.session_id, 'engine': declaration.name,
                         'reused': False, 'device': session.device, 'pid': session.pid,
                         'model_source': (info or {}).get('model_source'), 'infers': 0}
             except BaseException:
+                self.sdk.logger.info(f'引擎会话载入失败 {declaration.handler}',
+                                     component=declaration.handler, layer='ENGINES',
+                                     phase=f'call:fail:{call_id}')
                 if worker is not None:
                     try:
                         worker.close()
@@ -1026,7 +1062,9 @@ class EngineDomain:
                 self._release_slot()
         self.sdk.logger.info(
             f'引擎会话已卸载 {session.declaration.handler}（来源域 {session.owner}，共推理 {session.infers} 次），释放执行槽位',
-            component=session.declaration.handler, layer='ENGINES', phase=f'session:unload:{call_id or "-"}')
+            component=session.declaration.handler, layer='ENGINES',
+            phase=(f'scope:detail:{session.load_call_id}' if session.load_call_id
+                   else f'scope:detail:{call_id or "-"}'))
         return {'op': 'unload', 'engine': session.declaration.handler, 'released': True,
                 'session_id': session.session_id, 'infers': session.infers}
 

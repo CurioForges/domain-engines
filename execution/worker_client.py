@@ -150,7 +150,7 @@ class WorkerSession:
         finally:
             stream.close()
 
-    def request(self, command, **payload):
+    def request(self, command, *, call_id=None, **payload):
         if self._closed:
             raise RuntimeError('执行进程已关闭')
         if self.cancelled():
@@ -161,7 +161,8 @@ class WorkerSession:
         self._stage({'open': 'loading', 'infer': 'inferring', 'tool': 'executing_tool',
                      'map_concurrent': 'executing_batch', 'close': 'releasing'}.get(command, 'executing'), operation=command)
         self._pending = True
-        self._channel.sendall(json.dumps({'op': command, **({'call_id': self.call_id} if self.call_id else {}), **payload},
+        effective_call_id = call_id or self.call_id
+        self._channel.sendall(json.dumps({'op': command, **({'call_id': effective_call_id} if effective_call_id else {}), **payload},
                                          ensure_ascii=False, allow_nan=False).encode() + b'\n')
         while True:
             if self.cancelled():
