@@ -157,7 +157,12 @@ def build(env, force=False, emit=print, cancelled=lambda: False):
         target.parent.mkdir(exist_ok=True)
         uv_executable = shutil.which('uv')
         if uv_executable is None:
-            raise RuntimeError('自动构建引擎环境需要 uv；请先完成项目基础环境安装')
+            for candidate in (ROOT / 'uv.exe', ROOT / 'uv'):
+                if candidate.is_file():
+                    uv_executable = str(candidate)
+                    break
+        if uv_executable is None:
+            raise RuntimeError('自动构建引擎环境需要 uv，请安装或在引擎根放置 uv.exe')
         uv = [uv_executable, '--cache-dir', str(VENVS / '.uv-cache')]
         python = environment_python(target)
         temporary_dir = VENVS / '.build-tmp'

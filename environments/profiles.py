@@ -13,8 +13,10 @@ import threading
 import tomllib
 
 EXECUTION_PROFILES = ('hf4-media', 'speech', 'indextts', 'hf5-media', 'flux-nunchaku', 'paddle-ocr', 'fara', 'ui-venus')
-ROOT = Path(__file__).resolve().parents[3]
-PROJECTS = Path(__file__).resolve().parent
+# 发布包以启动目录为引擎根：.venvs、sdk、模型缓存都落在可写根下。
+# 未设置 ATELIER_ENGINE_ROOT 时保持源码/开发环境的旧行为。
+ROOT = Path(os.environ.get('ATELIER_ENGINE_ROOT') or Path(__file__).resolve().parents[3]).expanduser().resolve()
+PROJECTS = Path(os.environ.get('ATELIER_ENGINE_PROJECTS') or Path(__file__).resolve().parent).expanduser().resolve()
 _build_lock = threading.Lock()
 _builds = {}
 _sdk_checked = {}
