@@ -91,7 +91,8 @@ class EngineDomain:
         BaseModel.sdk = self.sdk           # 模型池/子进程中继线程用它把记录交回内核
         self.capability_publisher = None
         self.settings_locations = {}
-        self.data = EngineData(Path.cwd() / 'data' / 'engine-artifacts')
+        self.project_root = Path(os.environ.get('ATELIER_PROJECT_ROOT') or (Path.cwd() / 'data')).resolve()
+        self.data = EngineData(self.project_root / 'engine-artifacts')
         for name, fn in [('ping', self.ping), ('catalog', self.catalog),
                          ('consumer_ready', self.consumer_ready),
                          ('inspect', self.inspect), ('cancel', self.cancel)]:
@@ -213,7 +214,7 @@ class EngineDomain:
                 return self.tool_worker.call(
                     runtime_settings, entry['cancel'].is_set, self._worker_events(call_id, loop),
                     call_id, module, operation, call_kwargs,
-                    str(Path.cwd()/'data/pipelines-artifacts')
+                    str(self.project_root / 'pipelines-artifacts')
                         if msg.source_domain == 'pipelines' else str(self.data.root))
             output = await self._run_worker(run, entry)
             if c4_outputs:
@@ -869,7 +870,7 @@ class EngineDomain:
                     event = self._worker_events(call_id, loop, record, on_progress)
                     codec = self._codec()
                     common = {'engine': declaration.name, 'init': codec.encode(init), 'settings': settings,
-                        'input_root': str(Path.cwd()/'data/pipelines-artifacts')
+                        'input_root': str(self.project_root / 'pipelines-artifacts')
                             if msg.source_domain == 'pipelines' else str(self.data.root)}
                     if mode == 'session':
                         # 会话模式:槽位与 worker 由 load 持有,这里只发推理,不卸载。
@@ -960,7 +961,7 @@ class EngineDomain:
     def _codec(self):
         if getattr(self, '_engine_codec', None) is None:
             from domains.engines.environments.profiles import ROOT
-            self._engine_codec = EngineData(ROOT / 'data/engine-artifacts', ROOT / 'data/pipelines-artifacts')
+            self._engine_codec = EngineData(self.project_root / 'engine-artifacts', self.project_root / 'pipelines-artifacts')
         return self._engine_codec
 
     @staticmethod
@@ -1022,7 +1023,7 @@ class EngineDomain:
                 codec = self._codec()
                 info = await asyncio.to_thread(worker.request, 'open', engine=declaration.name,
                     init=codec.encode(init), settings=settings,
-                    input_root=str(Path.cwd() / 'data/pipelines-artifacts')
+                    input_root=str(self.project_root / 'pipelines-artifacts')
                     if msg.source_domain == 'pipelines' else str(self.data.root))
                 session = _Session(key, declaration, worker, msg.source_domain, info,
                                    await self._owner_instance(msg.source_domain), system=system,
