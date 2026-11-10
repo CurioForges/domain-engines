@@ -653,19 +653,49 @@ class EngineDomain:
             raise RuntimeError('调用审计查询超过当前窗口，请缩小查询范围')
         return [item['data'] for item in data['items']]
 
+    def _slot_snapshot(self):
+        """当前独占执行槽快照；不读存储，也不占推理锁。"""
+        executions = []
+        running = queued = 0
+        for call_id, entry in list(self.active.items()):
+            state = {'call_id': call_id, 'engine': entry.get('engine')}
+            state.update(entry.get('log_state') or {})
+            status = entry.get('status', 'queued')
+            state['status'] = status
+            executions.append(state)
+            if status == 'running':
+                running += 1
+            elif status == 'queued':
+                queued += 1
+        return {
+            'slot': {
+                'state': 'busy' if executions else 'idle',
+                'active': len(executions),
+                'running': running,
+                'queued': queued,
+                'inference_concurrency': 1,
+            },
+            'executions': executions,
+        }
+
     async def inspect(self, msg):
-        """按 job_id 查询调用审计；log_state=true 只返回批次和状态时间元数据，不返回推理载荷。查询不占推理锁。"""
-        if msg.data.get('log_state') is not True and 'job_id' not in msg.data:
-            raise ValueError('inspect 需要 job_id，或显式传 log_state=true 查询全部调用')
-        if msg.data.get('log_state') is True:
+        """查询执行槽与调用审计。
+
+        无参数：返回当前独占槽实时状态（idle/busy、running、queued、executions），不占推理锁。
+        job_id：返回该任务的调用审计。
+        log_state=true：返回调用审计元数据 + 当前槽快照，不返回推理载荷。
+        """
+        data = msg.data or {}
+        if data.get('log_state') is True:
             keys=('call_id','message_id','logical_id','engine','status','batch_size','started_at','finished_at',
                   'domain_pid','worker_pid','completed_items','stage','stage_at','stage_worker_pid','profile','operation')
-            return {'invocations': [{key: value for key,value in record.items() if key in keys}
-                                    for record in await self.records()],
-                    # 在途调用的实时计数:审计记录只在存盘点落库,不能用来显示进度。
-                    'executions': [{'call_id': call_id, **entry.get('log_state', {})}
-                                   for call_id, entry in list(self.active.items())]}
-        return {'invocations': await self.records(filter={'job_id': msg.data['job_id']})}
+            result = {'invocations': [{key: value for key,value in record.items() if key in keys}
+                                      for record in await self.records()]}
+            result.update(self._slot_snapshot())
+            return result
+        if 'job_id' in data:
+            return {'invocations': await self.records(filter={'job_id': data['job_id']})}
+        return self._slot_snapshot()
 
     def cancel(self, msg):
         """Cancel the queued or running invocation identified by call_id."""
@@ -789,8 +819,9 @@ class EngineDomain:
         async def c4_finish(value):
             return await self._c4_finalize(value, c4_outputs) if c4_outputs else value
 
-        entry = {'cancel': Cancellation(), 'engine': None, 'source': msg.source_domain,
-                 'message_id': msg.message_id, 'logical_id': getattr(msg, 'logical_id', None),
+        entry = {'cancel': Cancellation(), 'engine': declaration.handler, 'status': 'queued',
+                 'source': msg.source_domain, 'message_id': msg.message_id,
+                 'logical_id': getattr(msg, 'logical_id', None),
                  'log_state': {'component': declaration.handler}}
         self.active[call_id] = entry  # Reserve before any await, including storage I/O.
         record = None
@@ -832,6 +863,7 @@ class EngineDomain:
                 if entry['cancel'].is_set():
                     raise EngineCancelled('排队中的引擎调用已取消')
                 record.update(status='running', started_at=time.time(), completed_items=0)
+                entry['status'] = 'running'
                 entry['log_state'] = {'component': declaration.handler, 'started_at': record['started_at'], 'completed_items': 0, 'batch_size': len(items) if mode == 'batch' else 1}
                 if mode == 'batch':
                     # 调用级生命周期:载入与执行同属一次调用,共用 call_id 做配对。
