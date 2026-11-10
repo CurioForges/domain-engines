@@ -47,6 +47,12 @@ class WorkerSession:
         environment = {k: v for k, v in os.environ.items()
                        if not k.startswith('ATELIER_IPC_') and k not in ('PYTHONHOME', 'PYTHONPATH')}
         environment.update(ATELIER_ENGINE_PROFILE=profile, ATELIER_ENGINE_WORKER_ACTIVE='1')
+        # Worker 执行 engine-code 里的 sourceless .pyc，不读取发布包中的源码目录。
+        engine_code = os.environ.get('ATELIER_ENGINE_CODE', '').strip()
+        if engine_code:
+            inherited = os.environ.get('PYTHONPATH', '')
+            environment['PYTHONPATH'] = os.pathsep.join(
+                part for part in (engine_code, inherited) if part)
         environment.update(runtime_environment)
         tool_paths = tool_paths_for(profile)
         if tool_paths:

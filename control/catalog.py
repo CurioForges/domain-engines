@@ -4,6 +4,8 @@ from __future__ import annotations
 import ast
 import importlib
 import importlib.util
+import json
+import os
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -34,7 +36,40 @@ class EngineDeclaration:
                 "availability": "declared_not_runtime_verified"}
 
 
+def catalog_path():
+    raw = os.environ.get('ATELIER_ENGINE_CATALOG', '').strip()
+    return Path(raw).expanduser().resolve() if raw else None
+
+
+def load_catalog(path=None):
+    path = Path(path or catalog_path() or '')
+    if not path.is_file():
+        raise FileNotFoundError(f'引擎目录不存在: {path}')
+    data = json.loads(path.read_text(encoding='utf-8'))
+    entries = data.get('engines') if isinstance(data, dict) else data
+    if not isinstance(entries, list):
+        raise ValueError('引擎目录必须是数组')
+    found = {}
+    for item in entries:
+        declaration = EngineDeclaration(
+            module=str(item['module']), name=str(item['name']), handler=str(item['handler']),
+            description=str(item.get('description', '')), env=str(item.get('env', '')),
+            cpu_only=bool(item.get('cpu_only', False)), vram_gb=float(item.get('vram_gb', 0)),
+            model_parallel=bool(item.get('model_parallel', False)),
+            multi_stage=bool(item.get('multi_stage', False)),
+            deprecated=str(item.get('deprecated', '')),
+        )
+        if declaration.handler in found:
+            raise ValueError(f'重复引擎处理器: {declaration.handler}')
+        found[declaration.handler] = declaration
+    return found
+
+
 def discover(root=None):
+    # 发布包只带 catalog JSON；源码/AST 扫描仅用于开发与构建期生成。
+    published = catalog_path()
+    if published is not None:
+        return load_catalog(published)
     root = Path(root or Path(__file__).resolve().parents[1])
     nodes = {}
     for path in sorted(root.rglob('*.py')):
