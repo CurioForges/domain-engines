@@ -26,7 +26,7 @@ def worker_environment(settings, inherited, root):
         # The pinned Ollama SDK reads this when constructing every Client,
         # covering list/chat/embed/generate/ps with the same Bearer credential.
         result['OLLAMA_API_KEY'] = ollama_token
-    directory = values['models_dir'] or inherited.get('GCP_MODELS_DIR', '').strip() or 'checkpoints'
+    directory = values['models_dir'] or inherited.get('GCP_MODELS_DIR', '').strip() or 'models'
     directory = Path(directory).expanduser()
     if not directory.is_absolute():
         directory = Path(root) / directory
@@ -55,7 +55,7 @@ def initialize_model_libraries():
     if importlib.util.find_spec('modelscope') is None:
         return
     from modelscope.hub.api import ModelScopeConfig
-    directory = Path(os.environ.get('GCP_MODELS_DIR', '').strip() or 'checkpoints').resolve()
+    directory = Path(os.environ.get('GCP_MODELS_DIR', '').strip() or (Path(os.environ.get('ATELIER_ROOT', '') or Path.cwd()) / 'models')).resolve()
     os.environ['MODELSCOPE_CACHE'] = str(directory / 'modelscope' / 'hub')
     # This SDK version hardcodes Path.home() in its class default. The mutable
     # SDK setting must be assigned before any session/cookie/token operation.

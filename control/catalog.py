@@ -37,8 +37,8 @@ class EngineDeclaration:
 
 
 def catalog_path():
-    raw = os.environ.get('ATELIER_ENGINE_CATALOG', '').strip()
-    return Path(raw).expanduser().resolve() if raw else None
+    from domains.engines.environments.profiles import CATALOG_PATH
+    return CATALOG_PATH
 
 
 def load_catalog(path=None):
@@ -68,7 +68,7 @@ def load_catalog(path=None):
 def discover(root=None):
     # 发布包只带 catalog JSON；源码/AST 扫描仅用于开发与构建期生成。
     published = catalog_path()
-    if published is not None:
+    if published is not None and published.is_file():
         return load_catalog(published)
     root = Path(root or Path(__file__).resolve().parents[1])
     nodes = {}

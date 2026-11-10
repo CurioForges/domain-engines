@@ -13,7 +13,7 @@ import threading
 import time
 
 from domains.engines.environments.profiles import (
-    EXECUTION_PROFILES, ROOT, environment_python, python_for, project_for,
+    EXECUTION_PROFILES, ROOT, PROJECT_ROOT, environment_python, python_for, project_for,
 )
 
 HERE = Path(__file__).resolve().parent
@@ -196,7 +196,7 @@ def build(env, force=False, emit=print, cancelled=lambda: False):
                                         cancelled=cancelled, emit=emit)
         if project.browser:
             run([str(python), '-m', 'playwright', 'install', project.browser],
-                env={'PLAYWRIGHT_BROWSERS_PATH': str(ROOT / 'data/engine-browser-assets')})
+                env={'PLAYWRIGHT_BROWSERS_PATH': str(PROJECT_ROOT / 'engine-browser-assets')})
         _check_cancelled(cancelled)
         if project_for(env).fingerprint != project.fingerprint:
             raise RuntimeError('构建期间项目锁文件发生变更；候选环境未发布，请重新调用')

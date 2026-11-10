@@ -16,11 +16,14 @@ logger = logging.getLogger(__name__)
 from .device import reclaim_memory
 
 
+def runtime_root() -> Path:
+    raw = os.environ.get('ATELIER_ROOT', '').strip()
+    return Path(raw).expanduser().resolve() if raw else Path.cwd()
+
+
 def models_dir() -> Path:
-    """模型权重根目录唯一源:GCP_MODELS_DIR 环境变量(组装点由 config.toml
-    [paths].models_dir 导出;.env 亦可设)→ 缺省 CWD 相对 checkpoints/。
-    库内任何地方不得再写字面量权重根(=旧 config.toml [models].models_dir)。"""
-    return Path(os.environ.get("GCP_MODELS_DIR", "").strip() or "checkpoints")
+    raw = os.environ.get('GCP_MODELS_DIR', '').strip()
+    return Path(raw).expanduser().resolve() if raw else (runtime_root() / 'models')
 
 
 def fetch_gdrive(file_id: str, dest: Path, *, desc: str = "") -> None:

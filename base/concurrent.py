@@ -92,9 +92,9 @@ class _ConcurrentMixin:
                 raise ValueError('跨环境批次须传纯参数，不传 Python work 闭包')
             from domains.engines.execution.worker_client import WorkerSession
             from domains.engines.execution.message_data import EngineData
-            from domains.engines.environments.profiles import ROOT
+            from domains.engines.environments.profiles import PROJECT_ROOT
             from domains.engines.execution.worker_context import SETTINGS, relay_event
-            codec = EngineData(ROOT / 'data/engine-artifacts', ROOT / 'data/pipelines-artifacts')
+            codec = EngineData(PROJECT_ROOT / 'engine-artifacts', PROJECT_ROOT / 'pipelines-artifacts')
             def event(message):
                 if message['event'] in ('log', 'stage'):
                     relay_event(message)

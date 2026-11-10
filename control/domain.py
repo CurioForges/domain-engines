@@ -91,7 +91,8 @@ class EngineDomain:
         BaseModel.sdk = self.sdk           # 模型池/子进程中继线程用它把记录交回内核
         self.capability_publisher = None
         self.settings_locations = {}
-        self.project_root = Path(os.environ.get('ATELIER_PROJECT_ROOT') or (Path.cwd() / 'data')).resolve()
+        from domains.engines.environments.profiles import PROJECT_ROOT
+        self.project_root = PROJECT_ROOT
         self.data = EngineData(self.project_root / 'engine-artifacts')
         for name, fn in [('ping', self.ping), ('catalog', self.catalog),
                          ('consumer_ready', self.consumer_ready),
@@ -960,7 +961,6 @@ class EngineDomain:
 
     def _codec(self):
         if getattr(self, '_engine_codec', None) is None:
-            from domains.engines.environments.profiles import ROOT
             self._engine_codec = EngineData(self.project_root / 'engine-artifacts', self.project_root / 'pipelines-artifacts')
         return self._engine_codec
 

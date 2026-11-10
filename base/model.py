@@ -304,12 +304,12 @@ class BaseModel(_SubprocessInferMixin, _ConcurrentMixin, Generic[_R], abc.ABC):
             from domains.engines.execution.worker_context import SETTINGS, relay_event
             from domains.engines.execution.message_data import EngineData
             from .gates import _current_cancel
-            from domains.engines.environments.profiles import ROOT
+            from domains.engines.environments.profiles import PROJECT_ROOT
             # The constructor parameters are captured by the clean cross-profile factory.
             session = WorkerSession(self.ENV, cpu_only=self.CPU_ONLY,
                 cancelled=_current_cancel()[0] or (lambda: False),
                 on_event=relay_event)
-            codec = EngineData(ROOT / 'data/engine-artifacts', ROOT / 'data/pipelines-artifacts')
+            codec = EngineData(PROJECT_ROOT / 'engine-artifacts', PROJECT_ROOT / 'pipelines-artifacts')
             try:
                 result = session.request('open', engine=type(self).__name__,
                     init=codec.encode(self._constructor_arguments()), settings=SETTINGS)
@@ -472,8 +472,8 @@ class BaseModel(_SubprocessInferMixin, _ConcurrentMixin, Generic[_R], abc.ABC):
             return self._rpc_infer(args, kwargs, quiet, suppress_logs, cancelled)
         if self._env_session is not None:
             from domains.engines.execution.message_data import EngineData
-            from domains.engines.environments.profiles import ROOT
-            codec = EngineData(ROOT / 'data/engine-artifacts', ROOT / 'data/pipelines-artifacts')
+            from domains.engines.environments.profiles import PROJECT_ROOT
+            codec = EngineData(PROJECT_ROOT / 'engine-artifacts', PROJECT_ROOT / 'pipelines-artifacts')
             return codec.decode(self._env_session.request('infer', args=codec.encode(args),
                 kwargs=codec.encode(dict(kwargs, quiet=quiet, suppress_logs=suppress_logs))))
         eng = self.__class__.__name__

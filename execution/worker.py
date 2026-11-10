@@ -53,8 +53,9 @@ def main():
     from domains.engines.base import cancellation_scope, heavy_inference_scope
     from domains.engines.control.catalog import discover
     from domains.engines.execution.message_data import EngineData
+    from domains.engines.environments.profiles import PROJECT_ROOT
     catalog = discover()
-    codec = EngineData(Path.cwd() / 'data/engine-artifacts', Path.cwd() / 'data/pipelines-artifacts')
+    codec = EngineData(PROJECT_ROOT / 'engine-artifacts', PROJECT_ROOT / 'pipelines-artifacts')
     engine = None
 
     def progress(done, total):

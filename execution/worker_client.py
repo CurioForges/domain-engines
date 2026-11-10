@@ -14,7 +14,7 @@ import subprocess
 import threading
 import queue
 import time
-from domains.engines.environments.profiles import ROOT, ensure_python, tool_paths_for
+from domains.engines.environments.profiles import CODE_ROOT, PROJECT_ROOT, RUNTIME_ROOT, ensure_python, tool_paths_for
 from domains.engines.config.runtime_settings import worker_environment
 
 
@@ -36,7 +36,7 @@ class WorkerSession:
         self._job = None
         self._owns_group = os.environ.get('ATELIER_ENGINE_WORKER_ACTIVE') != '1'
         runtime_environment = worker_environment(
-            {} if runtime_settings is None else runtime_settings, os.environ, ROOT)
+            {} if runtime_settings is None else runtime_settings, os.environ, RUNTIME_ROOT)
         self.profile = profile
         self._stage('preparing_environment')
         python = ensure_python(profile, cancelled=cancelled,
@@ -48,7 +48,7 @@ class WorkerSession:
                        if not k.startswith('ATELIER_IPC_') and k not in ('PYTHONHOME', 'PYTHONPATH')}
         environment.update(ATELIER_ENGINE_PROFILE=profile, ATELIER_ENGINE_WORKER_ACTIVE='1')
         # Worker 执行 engine-code 里的 sourceless .pyc，不读取发布包中的源码目录。
-        engine_code = os.environ.get('ATELIER_ENGINE_CODE', '').strip()
+        engine_code = str(CODE_ROOT)
         if engine_code:
             inherited = os.environ.get('PYTHONPATH', '')
             environment['PYTHONPATH'] = os.pathsep.join(
@@ -57,7 +57,7 @@ class WorkerSession:
         tool_paths = tool_paths_for(profile)
         if tool_paths:
             environment['PATH'] = os.pathsep.join(tool_paths + [environment.get('PATH', '')])
-        environment.setdefault('PLAYWRIGHT_BROWSERS_PATH', str(ROOT / 'data/engine-browser-assets'))
+        environment.setdefault('PLAYWRIGHT_BROWSERS_PATH', str(PROJECT_ROOT / 'engine-browser-assets'))
         if cpu_only:
             environment['CUDA_VISIBLE_DEVICES'] = ''
         try:
@@ -67,7 +67,7 @@ class WorkerSession:
                 # Windows sockets must be duplicated for the child's actual PID;
                 # inheriting a POSIX descriptor number is not supported.
                 environment['ATELIER_ENGINE_WORKER_SOCKET_STDIN'] = '1'
-                self.process = subprocess.Popen(command, cwd=ROOT, env=environment,
+                self.process = subprocess.Popen(command, cwd=RUNTIME_ROOT, env=environment,
                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                     creationflags=subprocess.CREATE_NEW_PROCESS_GROUP)
                 from .windows_job import WindowsJob
@@ -102,7 +102,7 @@ class WorkerSession:
                 self.process.stdin.close()
             else:
                 environment['ATELIER_ENGINE_WORKER_FD'] = str(child.fileno())
-                self.process = subprocess.Popen(command, cwd=ROOT, env=environment,
+                self.process = subprocess.Popen(command, cwd=RUNTIME_ROOT, env=environment,
                     pass_fds=(child.fileno(),), start_new_session=self._owns_group,
                     stdout=subprocess.PIPE, stderr=subprocess.PIPE)
                 self.worker_pid = self.process.pid

@@ -69,8 +69,8 @@ def ingest_video(url, output_dir=None, config=None, outputs=None, output_formats
     temp_work = output_dir is None
     if temp_work:
         import os
-        base = Path(os.environ.get('ATELIER_PROJECT_ROOT') or Path.cwd())
-        work = base / '.work'
+        root = Path(os.environ.get('ATELIER_ROOT') or Path.cwd()).resolve()
+        work = root / 'data' / '.work'
         work.mkdir(parents=True, exist_ok=True)
         output_dir = tempfile.mkdtemp(prefix='ingest-', dir=str(work))
     meta, video, cover = YouTubeIngest(IngestConfig(**(config or {}))).ingest(url, Path(output_dir))
