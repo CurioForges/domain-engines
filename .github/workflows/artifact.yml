@@ -1,4 +1,4 @@
-﻿name: Build engines artifact
+name: Build engines artifact
 
 on:
   workflow_dispatch:
@@ -100,8 +100,23 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force stage\engine-root | Out-Null
-          repo\.venv\Scripts\python.exe repo\packaging\prepare_engine_runtime.py --repo-root (Resolve-Path .\repo).Path --engine-root stage\engine-root
-          $envSrc = Join-Path (Resolve-Path .\repo).Path 'domains\engines\environments'
+          $runtimeRepo = Join-Path (Resolve-Path .\stage).Path '.runtime-repo'
+          $engineDst = Join-Path $runtimeRepo 'domains\engines'
+          New-Item -ItemType Directory -Force $engineDst | Out-Null
+          $exclude = @('.git', '.github', '.venv', 'packaging', 'tests', 'docs', '__pycache__', '.pytest_cache', '.mypy_cache', '.ruff_cache')
+          Get-ChildItem (Resolve-Path .\repo).Path -Force | Where-Object { $_.Name -notin $exclude } | ForEach-Object {
+            if ($_.Name -eq 'media') {
+              $mediaDst = Join-Path $engineDst 'media'
+              New-Item -ItemType Directory -Force $mediaDst | Out-Null
+              Get-ChildItem $_.FullName -Force | Where-Object { $_.Name -ne 'indextts' } | ForEach-Object {
+                Copy-Item $_.FullName (Join-Path $mediaDst $_.Name) -Recurse -Force
+              }
+              return
+            }
+            Copy-Item $_.FullName (Join-Path $engineDst $_.Name) -Recurse -Force
+          }
+          repo\.venv\Scripts\python.exe repo\packaging\prepare_engine_runtime.py --repo-root $runtimeRepo --engine-root stage\engine-root
+          $envSrc = Join-Path $engineDst 'environments'
           $envDst = Join-Path (Resolve-Path .\stage).Path 'engine-root\domains\engines\environments'
           Get-ChildItem $envSrc -Recurse -File |
             Where-Object { $_.Extension -notin '.py', '.pyc' } |
@@ -149,6 +164,7 @@ jobs:
             gh release create $env:ARTIFACT_RELEASE --title "Atelier domain artifacts" --notes "Immutable per-domain build artifacts keyed by source SHA, kernel and SDK." --prerelease
           }
           gh release upload $env:ARTIFACT_RELEASE $asset "$asset.sha256" --clobber
+
 
 
 
