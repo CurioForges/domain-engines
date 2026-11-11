@@ -10,8 +10,12 @@
 - ``not_strict``(官方有,曾被移植删掉,现已按官方补回):真·无段外帧(最低概率 > threshold)时保留整段超长,**绝不因时长上限硬切**。
 - 严格模式"找不到两侧都 >min 的切点"兜底:官方复用 while 循环**最后一次尝试**(概率最高帧)的切分结果;本移植改为概率**最低**帧强切。
   ``not_strict=True`` 时不走该分支。
-- 默认参数偏离官方(官方 max 18 / min 0.2 / threshold 0.5,README 建议 max 14–18):本类默认 max 30 / min 2.0,调用方可显式传官方值。骨干 facebook/wav2vec2-xls-r-300m 与多语言
-分类头 ckpt 均在 checkpoints/(hf_cache / shas/)。任意域可调用(执行槽串行)。
+- 默认参数偏离官方(官方 max 18 / min 0.2 / threshold 0.5,README 建议 max 14–18):本类默认 max 30 / min 2.0,调用方可显式传官方值。
+
+权重来源(2026-11 起):分类头 ckpt 在 ``checkpoints/shas/multilingual.pt``,加载顺序
+本地 → **Atelier 模型镜像**(`atelier-models`,带 sha256;上游 Google Drive 链接已 404)→ 上游(仅历史兜底);
+三处都拿不到时**降级为能量切分**并打 WARN,不让整条任务失败(见 ``_load_impl`` / ``_energy_probs``)。
+骨干 ``facebook/wav2vec2-xls-r-300m`` 在 ``checkpoints/hf_cache/``。任意域可调用(执行槽串行)。
 """
 from __future__ import annotations
 
@@ -23,7 +27,7 @@ from typing import Optional, Union
 import numpy as np
 
 logger = logging.getLogger(__name__)
-from ..base import BaseModel, fetch_gdrive, load_local_first, models_dir
+from ..base import BaseModel, fetch_gdrive, fetch_model, load_local_first, models_dir
 
 _INPUT_SR = 16000
 _FRAME_RATE = 49.95        # XLS-R 输出帧率(16000/320,论文标定)
@@ -134,6 +138,22 @@ def _pdac(probs: np.ndarray, max_len: float, min_len: float, threshold: float,
     return out
 
 
+def _energy_probs(y: np.ndarray) -> np.ndarray:
+    """降级用:逐帧 RMS → 归一到 [0,1] 的"在段内"概率(静音≈0,说话≈1)。
+
+    与 ``_frame_probs`` 的输出同构(同一帧率),所以 ``_pdac`` 不用改:只是把"哪里像段界"
+    从模型判断换成"哪里最安静"。比 VAD 阈值法多一层递归切分,粗细够用。
+    """
+    hop = max(1, int(round(_INPUT_SR / _FRAME_RATE)))
+    frames = max(1, y.shape[0] // hop)
+    block = y[:frames * hop].astype("float64", copy=False).reshape(frames, hop)
+    rms = np.sqrt(np.mean(np.square(block), axis=1))
+    scale = float(np.percentile(rms, 95)) if rms.size else 0.0
+    if scale <= 0:
+        return np.zeros(frames, dtype="float32")
+    return np.clip(rms / scale, 0.0, 1.0).astype("float32")
+
+
 class SpeechSegmentEngine(BaseModel[list]):
     """单人纯人声轨 → [(start,end)] 语义单元(SHAS:XLS-R + 训练分类头 + pDAC,≤max_dur)。
     
@@ -171,7 +191,12 @@ class SpeechSegmentEngine(BaseModel[list]):
     ENV = 'speech'
 
     _CKPT = ("shas", "multilingual.pt")   # SHAS 多语言分类头 ckpt
-    _CKPT_GDRIVE_ID = "1GzwhzbHBFtwDmQPKoDOdAfESvWBrv_wB"   # mt-upc/SHAS 官方 multilingual 分类器(GDrive)
+    # Atelier 模型镜像(atelier-models)里的一份原样搬运:资产名 / sha256 / 字节数。
+    # 上游 GDrive 链接 2026-11 起 404(mt-upc/SHAS#7),镜像才是主下载路径。
+    _CKPT_MIRROR = ("shas-multilingual-3bbb8e8787e3.pt",
+                    "3bbb8e8787e3772512c47002a5d03b2897c96d8cfd85198201c1b3f7322fe212",
+                    67222289)
+    _CKPT_GDRIVE_ID = "1GzwhzbHBFtwDmQPKoDOdAfESvWBrv_wB"   # 上游原文件(已失效,仅留作历史兜底)
     _HF_CACHE_SUB = "hf_cache"            # XLS-R 骨干缓存(checkpoints/hf_cache)
 
     _MAX_DUR = 30.0            # 段长硬顶
@@ -182,19 +207,43 @@ class SpeechSegmentEngine(BaseModel[list]):
 
     def __init__(self, device_id: Optional[int] = None) -> None:
         super().__init__()
+        self._degraded = False     # 分类头不可用 → 能量切分兜底(见 _load_impl)
         if device_id is not None:
             self.device = f"cuda:{device_id}" if device_id >= 0 else "cpu"
 
     # ── 加载 ──────────────────────────────────────────────────────────────────
+    def _fetch_ckpt(self, dest: Path) -> None:
+        """分类头兜底下载:Atelier 镜像(带 sha256)优先,上游 GDrive 只作历史兜底。"""
+        asset, sha256, size = self._CKPT_MIRROR
+        try:
+            fetch_model(asset, dest, sha256, size=size, desc="SHAS 多语言分类头")
+            return
+        except Exception as exc:  # noqa: BLE001 —— 镜像不可用再试上游
+            logger.warning("镜像取分类头失败,回退上游 GDrive(该链接 2026-11 起已 404): %s",
+                           str(exc)[:200], extra={'layer': "ENGINES", 'component': "SpeechSegment"})
+        fetch_gdrive(self._CKPT_GDRIVE_ID, dest, desc="SHAS 多语言分类头")
+
     def _load_impl(self, device_id: Optional[str] = None) -> None:
+        ckpt_path = models_dir().joinpath(*self._CKPT)
+        try:
+            self._load_model(ckpt_path, device_id)
+        except Exception as exc:  # noqa: BLE001 —— 权重拿不到不该让整条任务失败
+            self.model = None
+            self._degraded = True
+            self._model_source = "degraded:energy-segmentation"
+            logger.warning(
+                "SHAS 分类头不可用,降级为能量切分(语段边界会变粗,不影响可跑):%s;"
+                "补装说明见 github.com/NomadAnget/atelier-models/models/shas-multilingual",
+                exc, extra={'layer': "ENGINES", 'component': "SpeechSegment"})
+
+    def _load_model(self, ckpt_path: Path, device_id: Optional[str]) -> None:
         import torch
         from transformers import Wav2Vec2FeatureExtractor, Wav2Vec2Model
 
-        ckpt_path = models_dir().joinpath(*self._CKPT)
         dev = str(device_id if device_id is not None else self.device)
-        ckpt = load_local_first(   # 本地优先:缺/坏则 torch.load 抛 → 兜底 GDrive 下载后重载
+        ckpt = load_local_first(   # 本地优先:缺/坏则兜底下载后重载(镜像 → 上游)
             lambda: torch.load(str(ckpt_path), map_location=dev, weights_only=False),
-            fetch=lambda: fetch_gdrive(self._CKPT_GDRIVE_ID, ckpt_path, desc="SHAS 多语言分类头"),
+            fetch=lambda: self._fetch_ckpt(ckpt_path),
             desc="SHAS 多语言分类头")
         args = ckpt["args"]
         model_name = getattr(args, "model_name", "facebook/wav2vec2-xls-r-300m")
@@ -233,13 +282,17 @@ class SpeechSegmentEngine(BaseModel[list]):
         if y.shape[0] < int(0.5 * _INPUT_SR):
             return []
 
-        probs = self._frame_probs(y)                      # 逐帧"在段内"概率(全轨,分窗重叠平均)
+        # 分类头缺失时走能量曲线:同样的 pDAC,只是"在段内"的概率换成归一化帧能量。
+        probs = _energy_probs(y) if self._degraded else self._frame_probs(y)
         segs = _pdac(probs, max_dur, min_dur, self._THRESHOLD, not_strict)
         out = [(round(s.start / _FRAME_RATE, 3), round(s.end / _FRAME_RATE, 3))
                for s in segs if s.duration >= self._NOISE_MIN]
         out.sort()
         n_over = sum(1 for a, b in out if b - a >= max_dur)
-        logger.info("SHAS 切分:%.0fs → %d 段(max=%.0fs min=%.1fs %s,超长保留 %d 段)", y.shape[0] / _INPUT_SR, len(out), max_dur, min_dur, "非严格" if not_strict else "严格", n_over, extra={'layer': "ENGINES", 'component': "SpeechSegment"})
+        logger.info("SHAS 切分%s:%.0fs → %d 段(max=%.0fs min=%.1fs %s,超长保留 %d 段)",
+                    "(能量降级)" if self._degraded else "",
+                    y.shape[0] / _INPUT_SR, len(out), max_dur, min_dur, "非严格" if not_strict else "严格", n_over,
+                    extra={'layer': "ENGINES", 'component': "SpeechSegment"})
         return out
 
     def _frame_probs(self, y: np.ndarray) -> np.ndarray:

@@ -130,6 +130,21 @@ def fetch_http_segmented(url: str, dest: Path, sha256: str, *, size: Optional[in
     return dest
 
 
+#: Atelier 模型镜像:上游发布渠道失效的权重在这里有一份带 sha256 的原样搬运。
+#: 资产命名、出处与许可见 https://github.com/NomadAnget/atelier-models
+MODELS_MIRROR = "https://github.com/NomadAnget/atelier-models/releases/download/model-artifacts/"
+
+
+def fetch_model(asset: str, dest: Path, sha256: str, *, size: Optional[int] = None,
+                desc: str = "") -> Path:
+    """引擎自管权重下载 —— 从 Atelier 模型镜像取单个文件:分段下载 + sha256 校验。
+
+    上游发布链接失效时(如 SHAS 多语言分类头的 Google Drive 已 404)这是首选兜底;
+    仓库公开,匿名直链,不需要任何令牌。
+    """
+    return fetch_http_segmented(MODELS_MIRROR + asset, dest, sha256, size=size, desc=desc or asset)
+
+
 @contextlib.contextmanager
 def hf_offline() -> Iterator[None]:
     """运行期**真**关闭 HuggingFace 联网(库已 import 之后也生效),退出时强制写回原值。
