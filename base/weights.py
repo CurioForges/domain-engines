@@ -82,29 +82,33 @@ def fetch_http_segmented(url: str, dest: Path, sha256: str, *, size: Optional[in
     if state["total"] != total:
         raise RuntimeError(f"远端大小变了({state['total']} → {total}),删掉 {part} 与 {state_f} 后重下")
     logger.info("自动下载权重(分段 ×%d)%s %.1fG → %s", len(state["segs"]), desc or url, total / 1e9, dest, extra={'layer': "ENGINES", 'component': "ModelFetch"})
-    fd = os.open(part, os.O_RDWR | os.O_CREAT)
-    os.ftruncate(fd, total)
+    # 预分配。Windows 上 os.ftruncate/os.pwrite 不可用(那是 POSIX 专属),
+    # 所以这里用带偏移的普通文件写:每段一个独立句柄,share 同一个文件不同偏移。
+    with open(part, "wb") as fh:
+        fh.truncate(total)
     lock = threading.Lock()
     errors: list[str] = []
 
     def work(i: int) -> None:
         _, end, pos = state["segs"][i]
-        for attempt in range(1, 21):
-            if pos >= end:
-                return
-            try:
-                with requests.get(url, headers={"Range": f"bytes={pos}-{end - 1}"}, stream=True, timeout=60) as r:
-                    if r.status_code != 206:
-                        raise RuntimeError(f"HTTP {r.status_code}")
-                    for b in r.iter_content(8 << 20):
-                        os.pwrite(fd, b, pos)
-                        pos += len(b)
-                        with lock:
-                            state["segs"][i][2] = pos
-                return
-            except Exception as e:  # noqa: BLE001 —— 网络抖动:从断点重连,20 次仍败才算失败
-                logger.warning("分段 %d 第 %d 次中断:%s", i, attempt, str(e)[:120], extra={'layer': "ENGINES", 'component': "ModelFetch"})
-                time.sleep(5)
+        with open(part, "r+b") as fh:
+            for attempt in range(1, 21):
+                if pos >= end:
+                    return
+                try:
+                    with requests.get(url, headers={"Range": f"bytes={pos}-{end - 1}"}, stream=True, timeout=60) as r:
+                        if r.status_code != 206:
+                            raise RuntimeError(f"HTTP {r.status_code}")
+                        for b in r.iter_content(8 << 20):
+                            fh.seek(pos)
+                            fh.write(b)
+                            pos += len(b)
+                            with lock:
+                                state["segs"][i][2] = pos
+                    return
+                except Exception as e:  # noqa: BLE001 —— 网络抖动:从断点重连,20 次仍败才算失败
+                    logger.warning("分段 %d 第 %d 次中断:%s", i, attempt, str(e)[:120], extra={'layer': "ENGINES", 'component': "ModelFetch"})
+                    time.sleep(5)
         errors.append(f"分段 {i} 重试 20 次仍失败")
 
     threads = [threading.Thread(target=work, args=(i,), daemon=True) for i in range(len(state["segs"]))]
@@ -114,7 +118,6 @@ def fetch_http_segmented(url: str, dest: Path, sha256: str, *, size: Optional[in
         time.sleep(15)
         with lock:
             state_f.write_text(json.dumps(state))
-    os.close(fd)
     state_f.write_text(json.dumps(state))
     if errors:
         raise RuntimeError(f"下载失败 {desc or url}:{'; '.join(errors)}")

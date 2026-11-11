@@ -69,9 +69,11 @@ from .quiet import (  # noqa: F401
 )
 from .weights import (  # noqa: F401
     _T,
+    MODELS_MIRROR,
     fetch_gdrive,
     fetch_hf,
     fetch_http_segmented,
+    fetch_model,
     hf_offline,
     load_local_first,
     models_dir,
