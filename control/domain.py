@@ -702,9 +702,12 @@ class EngineDomain:
             return {'invocations': await self.records(filter={'job_id': data['job_id']})}
         return self._slot_snapshot()
 
-    def _prewarm_log(self, level, text):
+    def _prewarm_log(self, level, text, env=None):
         try:
-            getattr(self.sdk.logger, level)(text, layer='ENGINES', component='Prewarm')
+            fields = {'layer': 'ENGINES', 'component': 'Prewarm', 'phase': 'env'}
+            if env is not None:
+                fields['env'] = env
+            getattr(self.sdk.logger, level)(text, **fields)
         except Exception:
             pass
 
@@ -750,23 +753,31 @@ class EngineDomain:
                 label, profile = self.prewarm_queue.pop(0)
             try:
                 ensure_python(profile, emit=lambda text: self._prewarm_log(
-                    'info', f'[PREWARM] {label} building: {text}'))
+                    'info', f'[PREWARM] {label} building: {text}', env=profile))
             except BaseException as error:
                 with self.prewarm_lock:
                     self.prewarm_state[label] = 'failed'
-                self._prewarm_log('warn', f'[PREWARM] {label} failed: {error}')
+                self._prewarm_log('warn', f'[PREWARM] {label} failed: {error}', env=profile)
             else:
                 with self.prewarm_lock:
                     self.prewarm_state[label] = 'ready'
-                self._prewarm_log('info', f'[PREWARM] {label} ready')
+                self._prewarm_log('info', f'[PREWARM] {label} ready', env=profile)
 
     def prewarm(self, msg):
         """统一预热处理器：非阻塞准备本域环境，重复请求幂等。
 
-        targets 省略 = 本域全部目标；引擎域接受 profile 名或引擎名。
+        targets/envs 省略 = 本域全部目标；引擎域接受 profile 名或引擎名。
         """
         from domains.engines.environments.profiles import EnvironmentUnavailable, python_for
-        targets = self._prewarm_targets((msg.data or {}).get('targets'))
+        data = msg.data or {}
+        if 'targets' in data:
+            raw_targets = data.get('targets')
+        elif 'envs' in data:
+            # 兼容 env 阶段旧载荷：envs 空数组表示全部。
+            raw_targets = data.get('envs') or None
+        else:
+            raw_targets = None
+        targets = self._prewarm_targets(raw_targets)
         started = 0
         with self.prewarm_lock:
             for label, profile in targets:
@@ -778,13 +789,13 @@ class EngineDomain:
                     self.prewarm_state[label] = 'building'
                     self.prewarm_queue.append((label, profile))
                     started += 1
-                    self._prewarm_log('info', f'[PREWARM] {label} building')
+                    self._prewarm_log('info', f'[PREWARM] {label} building', env=profile)
                 except Exception as error:
                     self.prewarm_state[label] = 'failed'
-                    self._prewarm_log('warn', f'[PREWARM] {label} failed: {error}')
+                    self._prewarm_log('warn', f'[PREWARM] {label} failed: {error}', env=profile)
                 else:
+                    # 已就绪时不写日志，避免每次更新重复出现 ready 行。
                     self.prewarm_state[label] = 'ready'
-                    self._prewarm_log('info', f'[PREWARM] {label} ready')
             if started and (self.prewarm_thread is None or not self.prewarm_thread.is_alive()):
                 self.prewarm_thread = threading.Thread(
                     target=self._prewarm_worker, name='engines-prewarm', daemon=True)

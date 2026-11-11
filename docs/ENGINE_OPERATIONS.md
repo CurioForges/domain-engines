@@ -23,10 +23,13 @@
 → {"started": 1}
 ```
 
-- `targets` 省略 = 本域全部目标；引擎域接受 profile 名或引擎名；
+- `targets` 省略 = 本域全部目标；兼容旧载荷 `envs`（空数组 = 全部）；
+- 引擎域接受 profile 名或引擎名；
 - 立即返回，不阻塞请求；环境在后台按队列构建；
 - 已 building/ready/failed 的目标重复调用返回 `started: 0`；
-- 每个目标固定日志前缀：`[PREWARM] <target> building|ready|failed`；
+- 已就绪时不重复写 ready 日志；只在真正构建成功时写一次；
+- 每个目标固定日志前缀：`[PREWARM] <target> building|ready|failed`，并带
+  `layer=ENGINES`、`phase=env`、`env=<profile>`；
 - 失败只记日志，不抛处理器错误。
 
 ## 观察独占执行槽
