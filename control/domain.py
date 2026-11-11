@@ -75,6 +75,10 @@ class EngineDomain:
         self.engines = discover() if catalog is None else catalog
         self.execution = asyncio.Lock()
         self.active = {}
+        self.prewarm_lock = threading.Lock()
+        self.prewarm_state: dict[str, str] = {}
+        self.prewarm_queue: list[tuple[str, str]] = []
+        self.prewarm_thread = None
         self.sessions: dict = {}
         self.session_lock = asyncio.Lock()
         # 最近一次 Kernel 域状态快照：用于判断来源域当前代际（instance_id）。
@@ -96,6 +100,7 @@ class EngineDomain:
         self.data = EngineData(self.project_root / 'engine-artifacts')
         for name, fn in [('ping', self.ping), ('catalog', self.catalog),
                          ('consumer_ready', self.consumer_ready),
+                         ('prewarm', self.prewarm),
                          ('inspect', self.inspect), ('cancel', self.cancel)]:
             self.sdk.handler(name)(fn)
         for declaration in self.engines.values():
@@ -696,6 +701,95 @@ class EngineDomain:
         if 'job_id' in data:
             return {'invocations': await self.records(filter={'job_id': data['job_id']})}
         return self._slot_snapshot()
+
+    def _prewarm_log(self, level, text):
+        try:
+            getattr(self.sdk.logger, level)(text, layer='ENGINES', component='Prewarm')
+        except Exception:
+            pass
+
+    def _prewarm_targets(self, raw):
+        from domains.engines.environments import profiles
+        aliases = {profile: profile for profile in profiles.EXECUTION_PROFILES}
+        for declaration in self.engines.values():
+            aliases[declaration.handler] = declaration.env
+            aliases['engines.' + declaration.handler] = declaration.env
+        if raw is None:
+            ordered = []
+            for declaration in self.engines.values():
+                if declaration.env not in ordered:
+                    ordered.append(declaration.env)
+            return [(profile, profile) for profile in ordered]
+        if not isinstance(raw, list):
+            self._prewarm_log('warn', '[PREWARM] <invalid> failed: targets 必须是数组')
+            return []
+        resolved = []
+        seen_profiles = set()
+        for value in raw:
+            if not isinstance(value, str) or not value.strip():
+                self._prewarm_log('warn', '[PREWARM] <invalid> failed: target 必须是非空字符串')
+                continue
+            name = value.strip()
+            profile = aliases.get(name)
+            if profile is None:
+                self._prewarm_log('warn', f'[PREWARM] {name} failed: 未知目标')
+                continue
+            if profile in seen_profiles:
+                continue
+            seen_profiles.add(profile)
+            resolved.append((name, profile))
+        return resolved
+
+    def _prewarm_worker(self):
+        from domains.engines.environments.profiles import ensure_python
+        while True:
+            with self.prewarm_lock:
+                if not self.prewarm_queue:
+                    self.prewarm_thread = None
+                    return
+                label, profile = self.prewarm_queue.pop(0)
+            try:
+                ensure_python(profile, emit=lambda text: self._prewarm_log(
+                    'info', f'[PREWARM] {label} building: {text}'))
+            except BaseException as error:
+                with self.prewarm_lock:
+                    self.prewarm_state[label] = 'failed'
+                self._prewarm_log('warn', f'[PREWARM] {label} failed: {error}')
+            else:
+                with self.prewarm_lock:
+                    self.prewarm_state[label] = 'ready'
+                self._prewarm_log('info', f'[PREWARM] {label} ready')
+
+    def prewarm(self, msg):
+        """统一预热处理器：非阻塞准备本域环境，重复请求幂等。
+
+        targets 省略 = 本域全部目标；引擎域接受 profile 名或引擎名。
+        """
+        from domains.engines.environments.profiles import EnvironmentUnavailable, python_for
+        targets = self._prewarm_targets((msg.data or {}).get('targets'))
+        started = 0
+        with self.prewarm_lock:
+            for label, profile in targets:
+                if self.prewarm_state.get(label) in ('building', 'ready', 'failed'):
+                    continue
+                try:
+                    python_for(profile)
+                except EnvironmentUnavailable:
+                    self.prewarm_state[label] = 'building'
+                    self.prewarm_queue.append((label, profile))
+                    started += 1
+                    self._prewarm_log('info', f'[PREWARM] {label} building')
+                except Exception as error:
+                    self.prewarm_state[label] = 'failed'
+                    self._prewarm_log('warn', f'[PREWARM] {label} failed: {error}')
+                else:
+                    self.prewarm_state[label] = 'ready'
+                    self._prewarm_log('info', f'[PREWARM] {label} ready')
+            if started and (self.prewarm_thread is None or not self.prewarm_thread.is_alive()):
+                self.prewarm_thread = threading.Thread(
+                    target=self._prewarm_worker, name='engines-prewarm', daemon=True)
+                self.prewarm_thread.start()
+        return {'started': started}
 
     def cancel(self, msg):
         """Cancel the queued or running invocation identified by call_id."""

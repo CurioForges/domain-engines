@@ -9,6 +9,40 @@
 | `unload` | 关闭会话、卸载模型 | — | 1 次 | 释放 |
 | `batch` | 一次发一批 item，**并发宽度由引擎决定**（多阶段引擎直接拒绝） | 见下 | 批次结束即卸载 | 本次占用 |
 
+## 统一预热处理器
+
+引擎域提供 `engines.prewarm`，与启动器统一约定一致：
+
+```json
+{}
+→ {"started": 8}
+```
+
+```json
+{"targets": ["speech", "fara"]}
+→ {"started": 1}
+```
+
+- `targets` 省略 = 本域全部目标；引擎域接受 profile 名或引擎名；
+- 立即返回，不阻塞请求；环境在后台按队列构建；
+- 已 building/ready/failed 的目标重复调用返回 `started: 0`；
+- 每个目标固定日志前缀：`[PREWARM] <target> building|ready|failed`；
+- 失败只记日志，不抛处理器错误。
+
+## 观察独占执行槽
+
+引擎域是全局独占执行槽，不属于某个 `job_id`。无参数查询 `engines.inspect` 即可观察当前槽：
+
+```json
+{}
+→ {
+  "slot": {"state":"idle","active":0,"running":0,"queued":0,"inference_concurrency":1},
+  "executions": []
+}
+```
+
+按任务审计仍可传 `job_id`；完整历史用 `log_state=true`。
+
 ## 模式一：单次推理（会话）
 
 调用方先 `load` 一次，随后连发多条 `infer` 复用同一个已载模型，任务结束发 `unload`。
