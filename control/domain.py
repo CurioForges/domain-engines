@@ -79,6 +79,11 @@ class EngineDomain:
         self.prewarm_state: dict[str, str] = {}
         self.prewarm_queue: list[tuple[str, str]] = []
         self.prewarm_thread = None
+        # 暖机：内核启动后后台把重 import 跑一遍，把冷载入成本挪到空闲时段。
+        self.warm_lock = threading.Lock()
+        self.warm_state: dict[str, str] = {}
+        self.warm_thread = None
+        self.warm_cancel = threading.Event()
         self.sessions: dict = {}
         self.session_lock = asyncio.Lock()
         # 最近一次 Kernel 域状态快照：用于判断来源域当前代际（instance_id）。
@@ -512,6 +517,16 @@ class EngineDomain:
         self.sdk.logger.info(message or f'{component} {done}/{total} 项',
                              component=component, layer='ENGINES', **fields)
 
+    def _log_call_end(self, state, message, component, call_id, record):
+        """调用收口行:失败走 error 级并带上原因——否则日志面板只有"失败"两字,得再去翻调用记录。"""
+        if state == 'fail':
+            reason = str(record.get('error') or '').strip().splitlines()
+            if reason and reason[0].strip():
+                message = f'{message}，error={reason[0].strip()[:200]}'
+            self.sdk.logger.error(message, component=component, layer='ENGINES', phase=f'call:{state}:{call_id}')
+        else:
+            self.sdk.logger.info(message, component=component, layer='ENGINES', phase=f'call:{state}:{call_id}')
+
     async def _execution_stage(self, call_id, event, record=None):
         entry = self.active[call_id]
         state = {key: event[key] for key in ('stage', 'stage_at', 'worker_pid', 'profile', 'operation') if key in event}
@@ -711,6 +726,74 @@ class EngineDomain:
         except Exception:
             pass
 
+    def _warm_log(self, level, text, env=None):
+        try:
+            fields = {'layer': 'ENGINES', 'component': 'Warmup', 'phase': 'warm'}
+            if env is not None:
+                fields['env'] = env
+            getattr(self.sdk.logger, level)(text, **fields)
+        except Exception:
+            pass
+
+    def _warm_one(self, profile):
+        """温暖一个环境：子进程 import 既定模块，只为了让页缓存/杀软扫描先付一次钱。"""
+        from domains.engines.environments import warm
+        with self.warm_lock:
+            if self.warm_state.get(profile) in ('warming', 'ready'):
+                return
+            self.warm_state[profile] = 'warming'
+        modules = ', '.join(warm.WARM_IMPORTS.get(profile, ())) or '无'
+        self._warm_log('info', f'[WARM] {profile} warming: {modules}', env=profile)
+        try:
+            result = warm.warm_profile(profile, cancelled=self.warm_cancel.is_set)
+        except BaseException as error:  # noqa: BLE001  暖机是尽力而为，不能影响域本身
+            with self.warm_lock:
+                self.warm_state[profile] = 'failed'
+            self._warm_log('warn', f'[WARM] {profile} failed: {error}', env=profile)
+            return
+        status = result.get('status')
+        with self.warm_lock:
+            self.warm_state[profile] = 'ready' if status == 'ready' else status
+        if status == 'ready':
+            self._warm_log('info', f"[WARM] {profile} ready {result.get('elapsed', 0):.1f} 秒（{warm.describe(result)}）", env=profile)
+        elif status == 'unavailable':
+            self._warm_log('info', f"[WARM] {profile} 跳过：{result.get('reason') or '环境未构建'}", env=profile)
+        elif status == 'cancelled':
+            self._warm_log('info', f'[WARM] {profile} cancelled', env=profile)
+        else:
+            self._warm_log('warn', f"[WARM] {profile} {status}：{warm.describe(result)}", env=profile)
+
+    def _warm_worker(self, profiles):
+        # 预算：暖机是后台整理，不能无限占着机器；超时就只暖已经暖完的那几个。
+        try:
+            budget = float(os.environ.get('ATELIER_ENGINE_WARM_BUDGET', '240') or 240)
+        except ValueError:
+            budget = 240.0
+        deadline = time.time() + budget
+        for profile in profiles:
+            if self.stopping or self.warm_cancel.is_set():
+                break
+            if time.time() >= deadline:
+                self._warm_log('info', f'[WARM] 预算 {budget:.0f} 秒用完，停止后续暖机', env=profile)
+                break
+            self._warm_one(profile)
+
+    def _start_warm(self):
+        """域就绪后后台暖机；环境没建好就跳过，不触发构建。"""
+        from domains.engines.environments import warm
+        if warm.disabled():
+            self._warm_log('info', '[WARM] 已关闭（ATELIER_ENGINE_WARM）')
+            return
+        needed = {declaration.env for declaration in self.engines.values()}
+        profiles = [profile for profile in warm.WARM_ORDER if profile in needed]
+        profiles += sorted(needed - set(profiles))
+        with self.warm_lock:
+            if self.warm_thread is not None and self.warm_thread.is_alive():
+                return
+            self.warm_thread = threading.Thread(target=self._warm_worker, args=(profiles,),
+                                                name='engines-warm', daemon=True)
+            self.warm_thread.start()
+
     def _prewarm_targets(self, raw):
         from domains.engines.environments import profiles
         aliases = {profile: profile for profile in profiles.EXECUTION_PROFILES}
@@ -762,6 +845,7 @@ class EngineDomain:
                 with self.prewarm_lock:
                     self.prewarm_state[label] = 'ready'
                 self._prewarm_log('info', f'[PREWARM] {label} ready', env=profile)
+                self._warm_one(profile)
 
     def prewarm(self, msg):
         """统一预热处理器：非阻塞准备本域环境，重复请求幂等。
@@ -1079,17 +1163,15 @@ class EngineDomain:
                         label = {'finish': '完成', 'cancel': '已取消', 'fail': '失败'}[state]
                         elapsed = record['finished_at'] - record['started_at']
                         _done = len(items) if record['status'] == 'succeeded' else min(int(record.get('completed_items') or 0), len(items))
-                        self.sdk.logger.info(f'引擎调用{label} {declaration.handler}，共 {len(items)} 项，完成 {_done}/{len(items)} 项，耗时 {elapsed:.2f} 秒',
-                                             component=declaration.handler, layer='ENGINES',
-                                             phase=f'call:{state}:{call_id}')
+                        self._log_call_end(state, f'引擎调用{label} {declaration.handler}，共 {len(items)} 项，完成 {_done}/{len(items)} 项，耗时 {elapsed:.2f} 秒',
+                                           declaration.handler, call_id, record)
                     elif record.get('started_at') is not None:
                         state = {'succeeded': 'finish', 'cancelled': 'cancel', 'failed': 'fail'}.get(record['status'], 'fail')
                         label = {'finish': '完成', 'cancel': '已取消', 'fail': '失败'}[state]
                         elapsed = record['finished_at'] - record['started_at']
                         _done = 1 if record['status'] == 'succeeded' else 0
-                        self.sdk.logger.info(f'引擎调用{label} {declaration.handler}，完成 {_done}/1 项，耗时 {elapsed:.2f} 秒',
-                                             component=declaration.handler, layer='ENGINES',
-                                             phase=f'call:{state}:{call_id}')
+                        self._log_call_end(state, f'引擎调用{label} {declaration.handler}，完成 {_done}/1 项，耗时 {elapsed:.2f} 秒',
+                                           declaration.handler, call_id, record)
                     await self.save(call_id, record)
             finally:
                 self.active.pop(call_id, None)
@@ -1275,6 +1357,7 @@ class EngineDomain:
         self.capability_publisher = asyncio.create_task(
             self._publish_capabilities_on_start(), name='engine-capability-publisher')
         self.sdk.logger.info(f'引擎域就绪，动态注册 {len(self.engines)} 个引擎，执行并发=1', layer='ENGINES', component='Assembly')
+        self._start_warm()
 
     def _watch_domain_state(self):
         """订阅域状态快照:来源域下线时自动卸载它占用的引擎会话。"""
@@ -1307,6 +1390,7 @@ class EngineDomain:
         self.stopping = True
         if self.capability_publisher is not None:
             self.capability_publisher.cancel()
+        self.warm_cancel.set()   # 停域时不再暖机（子进程会被 warm_profile 结束掉）
         for entry in self.active.values():
             entry['cancel'].set()
         self.tool_worker.close()

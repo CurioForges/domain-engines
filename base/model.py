@@ -50,6 +50,17 @@ def _summarize_infer_result(result: Any) -> str:
         return f"result_summary_error={exc}"
 
 
+def _summarize_error(exc: BaseException) -> str:
+    """失败摘要:类型 + 消息首行(压掉 traceback/换行,限长),失败日志不再只有 result=<none>。"""
+    try:
+        text = str(exc).strip()
+    except Exception:  # noqa: BLE001  __str__ 也可能炸
+        text = ""
+    first = text.splitlines()[0].strip() if text else ""
+    out = f"{type(exc).__name__}: {first}" if first else type(exc).__name__
+    return out if len(out) <= 400 else out[:397] + "..."
+
+
 class BaseModel(_SubprocessInferMixin, _ConcurrentMixin, Generic[_R], abc.ABC):
     """所有引擎的基类:统一接口、生命周期、并发规则(与原版契约一致)。
 
@@ -483,6 +494,7 @@ class BaseModel(_SubprocessInferMixin, _ConcurrentMixin, Generic[_R], abc.ABC):
         t0 = time.perf_counter()
         summary = "result=<none>"
         ok = False
+        error = ""
         scope = phase_scope("infer").enter()   # 执行期间的所有日志都归入这次调用的执行周期（id 由域边界补）
         try:
             if suppress_logs and _quiet_mod._PROXIES_INSTALLED:
@@ -504,12 +516,18 @@ class BaseModel(_SubprocessInferMixin, _ConcurrentMixin, Generic[_R], abc.ABC):
                 summary = _summarize_infer_result(result)
             ok = True
             return result
+        except BaseException as exc:   # noqa: BLE001  失败/取消都要在日志里留下原因(否则只剩 result=<none>)
+            error = _summarize_error(exc)
+            raise
         finally:
             scope.exit()
             self._infer_progress_hint = ""
             elapsed = time.perf_counter() - t0
             if not quiet and not self.MULTI_STAGE:
-                logger.info("%s,耗时 %.2f 秒 %s", "执行完成" if ok else "执行失败或中断", elapsed, summary, extra={'layer': "ENGINES", 'component': eng, 'phase': "infer:finish" if ok else "infer:fail"})
+                if ok:
+                    logger.info("执行完成,耗时 %.2f 秒 %s", elapsed, summary, extra={'layer': "ENGINES", 'component': eng, 'phase': "infer:finish"})
+                else:
+                    logger.error("执行失败,耗时 %.2f 秒 error=%s", elapsed, error or "未知中断", extra={'layer': "ENGINES", 'component': eng, 'phase': "infer:fail"})
             if self._RECLAIM_AFTER_INFER:
                 with contextlib.suppress(Exception):
                     self._reclaim_memory()
