@@ -3,6 +3,7 @@
 Outputs:
   <engine-root>/engine-catalog.json   public declarations from AST discovery
   <engine-root>/engine-code/domains/engines/**/*.pyc
+  <engine-root>/engine-code/domains/engines/media/indextts/**  vendored IndexTTS tree (source, not compiled)
 """
 from __future__ import annotations
 
@@ -66,7 +67,27 @@ def main() -> None:
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(path, target)
         assets += 1
-    print(f'catalog={catalog} entries={len(declarations)} pyc={compiled} assets={assets}')
+
+    # media/indextts 是 vendored 子模块（IndexTTS-2 声纹克隆），运行时由引擎子进程
+    # 按 ``media/indextts_tts.py::_REPO_DIR`` 导入,不是本域源码,所以不参与 pyc 编译,
+    # 但必须原样进包:缺了它 IndexTTSEngine 在 load 阶段就抛"子模块未初始化"。
+    vendor = source / 'media' / 'indextts'
+    vendored = 0
+    if vendor.is_dir():
+        skip_vendor = {'__pycache__', '.git', '.github', '.pytest_cache', '.mypy_cache', '.ruff_cache'}
+        dest = code / 'domains' / 'engines' / 'media' / 'indextts'
+        for path in sorted(vendor.rglob('*')):
+            if not path.is_file():
+                continue
+            parts = path.relative_to(vendor).parts
+            if any(part in skip_vendor for part in parts):
+                continue
+            target = dest / Path(*parts)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(path, target)
+            vendored += 1
+
+    print(f'catalog={catalog} entries={len(declarations)} pyc={compiled} assets={assets} vendored={vendored}')
 
 
 if __name__ == '__main__':

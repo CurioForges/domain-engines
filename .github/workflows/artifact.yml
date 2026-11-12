@@ -46,6 +46,7 @@ jobs:
           ref: ${{ inputs.source_sha != '' && inputs.source_sha || github.sha }}
           path: repo
           fetch-depth: 1
+          submodules: recursive
 
       - name: Check existing artifact
         id: existing
@@ -105,14 +106,6 @@ jobs:
           New-Item -ItemType Directory -Force $engineDst | Out-Null
           $exclude = @('.git', '.github', '.venv', 'packaging', 'tests', 'docs', '__pycache__', '.pytest_cache', '.mypy_cache', '.ruff_cache')
           Get-ChildItem (Resolve-Path .\repo).Path -Force | Where-Object { $_.Name -notin $exclude } | ForEach-Object {
-            if ($_.Name -eq 'media') {
-              $mediaDst = Join-Path $engineDst 'media'
-              New-Item -ItemType Directory -Force $mediaDst | Out-Null
-              Get-ChildItem $_.FullName -Force | Where-Object { $_.Name -ne 'indextts' } | ForEach-Object {
-                Copy-Item $_.FullName (Join-Path $mediaDst $_.Name) -Recurse -Force
-              }
-              return
-            }
             Copy-Item $_.FullName (Join-Path $engineDst $_.Name) -Recurse -Force
           }
           repo\.venv\Scripts\python.exe repo\packaging\prepare_engine_runtime.py --repo-root $runtimeRepo --engine-root stage\engine-root
