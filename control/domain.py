@@ -1382,15 +1382,28 @@ class EngineDomain:
         if not isinstance(init, dict):
             raise TypeError('init 必须是对象')
         system = _validate_system(data.get('system'))
+
+        def existing_reply(session):
+            if system is not None and session.system is not None and system != session.system:
+                raise ValueError('SYSTEM_CHANGED 会话已建立，不能更换系统提示词')
+            return {'op': 'load', 'session_id': session.session_id, 'engine': declaration.name,
+                    'reused': True, 'device': session.device, 'pid': session.pid,
+                    'infers': session.infers}
+
+        # 已有同名会话直接复用（无锁读快照即可）。
+        existing = self.sessions.get(key)
+        if existing is not None:
+            return existing_reply(existing)
+        # 等执行槽位时必须**放开** session_lock：槽位由另一个会话持有时这里会长时间排队，
+        # 而 unload 也要拿 session_lock —— 抱着锁等槽位会让整个引擎域自锁，
+        # 连 unload 都进不来（真实故障：一次多余的 load 把实例钉死，只能重启）。
+        await self.execution.acquire()
         async with self.session_lock:
+            # 排队期间可能已经有别的 load 建好了同名会话，检查一次并让出刚占的槽位。
             existing = self.sessions.get(key)
             if existing is not None:
-                if system is not None and existing.system is not None and system != existing.system:
-                    raise ValueError('SYSTEM_CHANGED 会话已建立，不能更换系统提示词')
-                return {'op': 'load', 'session_id': existing.session_id, 'engine': declaration.name,
-                        'reused': True, 'device': existing.device, 'pid': existing.pid,
-                        'infers': existing.infers}
-            await self.execution.acquire()
+                self._release_slot()
+                return existing_reply(existing)
             worker = None
             session = None
             from domains.engines.base import kernel_logging
