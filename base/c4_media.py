@@ -9,9 +9,12 @@
 """
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 # 逻辑后缀 → ffmpeg/soundfile 能用的格式名
 _SUFFIX_FORMAT = {
@@ -85,26 +88,21 @@ def format_of(meta: dict[str, Any]) -> str | None:
 async def resolve_input(sdk: Any, value: Any, *, owner: str | None = None) -> Resolved:
     """把文件引用解析成物理路径；原生路径原样返回（迁移期兼容）。
 
-    引用里通常已经带 ``physical_path``（``finish_output`` 写回时填的）。内核存储偶发
-    拒绝 ``StorageObjectGet`` 时（实测：probe_media 解析 concat 产物时报
-    ``DomainRequestError: execution_failed``），只要那个物理文件确实还在，就用引用里的
-    元数据继续——一次元数据查询失败不该让整步失败。文件不在时照旧抛。
+    解析失败**必须显式抛出**（宪法 B3：不静默兜底）。这里只在抛出前把内核给的
+    真实原因记进日志——``DomainRequestError`` 的文本只有 ``execution_failed``，
+    真正的原因在 ``.data``（``object_unknown`` / ``object_file_missing``）里，
+    没有这行日志就无法区分"身份不对"还是"文件没了"。
     """
     if is_ref(value):
         ref_owner = value.get('owner') or owner
         try:
             meta = await sdk.get_object(value['virtual_path'], ref_owner)
-        except Exception:
-            physical = str(value.get('physical_path') or '')
-            if not physical or not Path(physical).exists():
-                raise
-            meta = {
-                'owner': ref_owner,
-                'virtual_path': value['virtual_path'],
-                'physical_path': physical,
-                'size': value.get('size'),
-                'file_type': value.get('file_type'),
-            }
+        except Exception as exc:
+            logger.error(
+                'C4 文件对象解析失败 owner=%r virtual_path=%r status=%r data=%r',
+                ref_owner, value.get('virtual_path'),
+                getattr(exc, 'status', None), getattr(exc, 'data', None))
+            raise
         return Resolved(
             owner=meta['owner'], virtual_path=meta['virtual_path'],
             physical_path=meta['physical_path'], file_type=str(meta.get('file_type') or ''),
