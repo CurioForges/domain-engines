@@ -83,10 +83,28 @@ def format_of(meta: dict[str, Any]) -> str | None:
 
 
 async def resolve_input(sdk: Any, value: Any, *, owner: str | None = None) -> Resolved:
-    """把文件引用解析成物理路径；原生路径原样返回（迁移期兼容）。"""
+    """把文件引用解析成物理路径；原生路径原样返回（迁移期兼容）。
+
+    引用里通常已经带 ``physical_path``（``finish_output`` 写回时填的）。内核存储偶发
+    拒绝 ``StorageObjectGet`` 时（实测：probe_media 解析 concat 产物时报
+    ``DomainRequestError: execution_failed``），只要那个物理文件确实还在，就用引用里的
+    元数据继续——一次元数据查询失败不该让整步失败。文件不在时照旧抛。
+    """
     if is_ref(value):
         ref_owner = value.get('owner') or owner
-        meta = await sdk.get_object(value['virtual_path'], ref_owner)
+        try:
+            meta = await sdk.get_object(value['virtual_path'], ref_owner)
+        except Exception:
+            physical = str(value.get('physical_path') or '')
+            if not physical or not Path(physical).exists():
+                raise
+            meta = {
+                'owner': ref_owner,
+                'virtual_path': value['virtual_path'],
+                'physical_path': physical,
+                'size': value.get('size'),
+                'file_type': value.get('file_type'),
+            }
         return Resolved(
             owner=meta['owner'], virtual_path=meta['virtual_path'],
             physical_path=meta['physical_path'], file_type=str(meta.get('file_type') or ''),
