@@ -77,7 +77,9 @@ class RifeEngine(BaseModel):
     ENV = 'hf4-media'
     HEAVY_INFERENCE = True   # 载权重上 GPU:任意域可调用(执行槽串行)
     MODEL_PARALLEL = True    # 不可并发:单实例接管所有显卡(自带 24-worker 多卡池),批量宽度固定 1
-    VRAM_GB = 6.0            # 跨卡合计估算(单卡 flownet+帧缓冲约 3G×2);MODEL_PARALLEL 下按所有卡合计校验
+    # 这个数只是加载前的显存闸门(所有卡合计),不是预留。RIFE 只有 flownet(~20MB) + 帧缓冲,
+    # 2 GB 足够;原来按"单卡 3G×2"估的 6.0 会把空闲 5.8 GB 的机器误判成不够(实测踩过)。
+    VRAM_GB = 2.0
     SUBPROCESS_INFER = False # 留进程内:自带 24-worker 多卡子进程池,再套一层 spawn 会子进程嵌套 spawn
     SUBPROCESS_INFER_OPTOUT = "自带 24-worker 多卡子进程池,重工作已在其子进程内;再套 spawn 会嵌套"
 
