@@ -19,6 +19,7 @@ from domains.engines.execution.tool_worker import ToolWorker
 from domains.engines.execution.service_worker import SERVICE_ENGINES, ServiceWorker
 from domains.engines.execution.cancellation import Cancellation, ExecutionCancelled, execution_slot
 from domains.engines.control.catalog import discover
+from domains.engines.control import environment_plan
 from domains.engines.execution.message_data import EngineData
 
 
@@ -73,12 +74,25 @@ class EngineDomain:
     def __init__(self, sdk=None, catalog=None):
         self.sdk = sdk or AtelierDomain('engines')
         self.engines = discover() if catalog is None else catalog
+        # 环境规划：处理器 → 环境 的映射只来自 catalogue，不 import 任何模型依赖。
+        self.handler_environments = environment_plan.handler_environments(self.engines)
+        self.environment_requirements = None   # 最近一次管线声明快照（需求真源）
+        self.environment_plan = None           # 最近一次只读规划结果
+        self.env_progress_log = ''             # 最近一行构建输出（推给 web 当进度文本）
+        self.env_progress_payload = None       # 最近一次推给 web 的快照
+        self.env_rate = 0                      # 构建速率（字节/秒），磁盘剩余量采样
+        self.prewarm_active = False
+        self.prewarm_profiles: dict[str, str] = {}  # 环境名 → building/ready/failed
+        self.pipeline_revision = 0
         self.execution = asyncio.Lock()
         self.active = {}
         self.prewarm_lock = threading.Lock()
         self.prewarm_state: dict[str, str] = {}
-        self.prewarm_queue: list[tuple[str, str]] = []
+        self.prewarm_queue: list[tuple[str, str, tuple]] = []
         self.prewarm_thread = None
+        # 有人明确要过环境（启动器/接口调用过 prewarm）才允许构建；声明迟到时补建，
+        # 但不能因为管线声明刚到就替用户下载几个 G。
+        self.prewarm_requested = False
         # 暖机：内核启动后后台把重 import 跑一遍，把冷载入成本挪到空闲时段。
         self.warm_lock = threading.Lock()
         self.warm_state: dict[str, str] = {}
@@ -106,6 +120,7 @@ class EngineDomain:
         for name, fn in [('ping', self.ping), ('catalog', self.catalog),
                          ('consumer_ready', self.consumer_ready),
                          ('prewarm', self.prewarm),
+                         ('pipeline_registry_update', self.pipeline_registry_update),
                          ('inspect', self.inspect), ('cancel', self.cancel)]:
             self.sdk.handler(name)(fn)
         for declaration in self.engines.values():
@@ -601,6 +616,9 @@ class EngineDomain:
         return {'ready': self.ready, 'domain': 'engines', 'language': 'python', 'base': 'BaseModel',
                 'engine_count': len(self.engines), 'inference_concurrency': 1,
                 'owner_epoch': self.owner_epoch, 'revision': self.capability_revision,
+                'pipeline_revision': self.pipeline_revision,
+                'environment_plan': (self.environment_plan.as_dict(pipelines=False)
+                                     if self.environment_plan is not None else None),
                 'active_calls': len(self.active), 'checked_at': time.time(),
                 'execution_slot_held': self.execution.locked(),
                 'sessions': [{'engine': s.declaration.handler, 'owner': s.owner, 'owner_instance': s.owner_instance,
@@ -717,6 +735,133 @@ class EngineDomain:
             return {'invocations': await self.records(filter={'job_id': data['job_id']})}
         return self._slot_snapshot()
 
+    def _plan_log(self, level, text):
+        try:
+            getattr(self.sdk.logger, level)(text, layer='ENGINES',
+                                            component='EnvironmentPlan', phase='env')
+        except Exception:
+            pass
+
+    def environment_plan_snapshot(self, *, log=False, reason=None):
+        """只读规划：按最近一次管线声明算出需要哪些环境，不改任何构建状态。"""
+        from domains.engines.environments.profiles import EXECUTION_PROFILES
+        result = environment_plan.plan(
+            self.environment_requirements, self.handler_environments,
+            EXECUTION_PROFILES, ready=environment_plan.built())
+        self.environment_plan = result
+        if log:
+            self._plan_log('info', f'{result.summary()}（触发：{reason or "未知"}）')
+        return result
+
+    def environment_progress(self):
+        """当前环境供给快照：web 域 /api/environments 直接转给界面。"""
+        plan = self.environment_plan
+        needed = list(plan.needed) if plan is not None else []
+        missing = list(plan.missing) if plan is not None else []
+        states = dict(self.prewarm_profiles)
+        failed = [name for name in needed if states.get(name) == 'failed']
+        building = [name for name in needed if states.get(name) == 'building']
+        if failed:
+            stage = 'failed'
+        elif missing:
+            stage = 'building' if building else 'pending'
+        else:
+            stage = 'done' if needed else 'idle'
+        return {
+            'needed': needed,
+            'ready': len([name for name in needed if name not in missing]),
+            'total': len(needed),
+            'missing': missing,
+            'current': (building or missing or [None])[0],
+            'stage': stage,
+            'failed': failed,
+            'skipped': list(plan.skipped) if plan is not None else [],
+            'mode': environment_plan.mode(),
+            'rate': int(self.env_rate),
+            'log': self.env_progress_log,
+            'updated_at': time.time(),
+        }
+
+    def _sample_env_rate(self):
+        """构建期间采样安装盘剩余量换算写入速率；一次 syscall，绝不扫缓存目录。
+
+        uv 缓存是几万个文件，量体积在机械盘上要几十秒——那正是旧实现把界面卡住的原因。
+        """
+        import shutil
+        from domains.engines.environments.profiles import ROOT
+
+        def free():
+            try:
+                return shutil.disk_usage(ROOT / '.venvs').free
+            except OSError:
+                return None
+
+        before, at = free(), time.time()
+        while self.prewarm_active:
+            for _ in range(5):
+                if not self.prewarm_active:
+                    return
+                time.sleep(1)
+            now = free()
+            moment = time.time()
+            if now is not None and before is not None and moment > at:
+                delta = before - now
+                self.env_rate = int(delta / (moment - at)) if delta > 0 else 0
+            before, at = now, moment
+            self._notify_env_progress()
+
+    def _notify_env_progress(self):
+        """状态变化时把快照推给 web；线程里调用，调度到事件循环执行。"""
+        loop = getattr(self, 'loop', None)
+        if loop is None or loop.is_closed():
+            return
+        try:
+            loop.call_soon_threadsafe(
+                lambda: asyncio.ensure_future(self._publish_env_progress()))
+        except RuntimeError:
+            pass
+
+    async def _publish_env_progress(self):
+        payload = self.environment_progress()
+        self.env_progress_payload = payload
+        try:
+            info = (await self.sdk.query_runtime(domain='web')).get('domain')
+            if not info or info.get('status') != 'Active':
+                return {'skipped': 'web_not_running'}
+            return (await self.sdk.request(
+                'web.env_progress', 'Durable', data=payload, timeout=10))['data']
+        except Exception as error:  # noqa: BLE001 - 进度推送失败不能影响构建
+            self.sdk.logger.debug(f'环境进度推送失败: {error}',
+                                  layer='ENGINES', component='EnvironmentPlan')
+            return None
+
+    def pipeline_registry_update(self, msg):
+        """接收管线域推送的 Durable 声明快照，记录本域需要哪些环境。
+
+        需求只保存不执行：管线声明是"要建哪些环境"的真源，与引擎处理器当前是否
+        已就绪无关，否则会死锁（没环境→没处理器→管线被过滤→需求为空→不建环境）。
+        """
+        data = msg.data
+        if not isinstance(data, dict):
+            raise ValueError('管线声明快照必须为对象')
+        revision = data.get('revision')
+        if not isinstance(revision, int) or isinstance(revision, bool) or revision < 1:
+            raise ValueError('管线声明 revision 必须为正整数')
+        pipelines = data.get('pipelines')
+        if not isinstance(pipelines, list) or not all(
+                isinstance(item, dict) and isinstance(item.get('id'), str) for item in pipelines):
+            raise ValueError('pipelines 必须是含 id 的完整声明数组')
+        self.environment_requirements = data
+        self.pipeline_revision = revision
+        result = self.environment_plan_snapshot(log=True, reason='pipeline_registry_update')
+        # 声明比预热请求晚到（域启动顺序不固定）：补建缺的，不能让用户卡在"没环境"。
+        if (self.prewarm_requested and result.missing
+                and environment_plan.mode() == environment_plan.MODE_AUTO):
+            started = self._queue_prewarm([(name, name) for name in result.missing], result)
+            self._plan_log('info', f'[PREWARM] 声明晚到，补排 {started} 个：{list(result.missing)}')
+        self._notify_env_progress()
+        return {'accepted': True, 'environment_plan': result.as_dict(pipelines=False)}
+
     def _prewarm_log(self, level, text, env=None):
         try:
             fields = {'layer': 'ENGINES', 'component': 'Prewarm', 'phase': 'env'}
@@ -832,36 +977,35 @@ class EngineDomain:
             with self.prewarm_lock:
                 if not self.prewarm_queue:
                     self.prewarm_thread = None
+                    self.prewarm_active = False
+                    self.env_rate = 0
+                    self._notify_env_progress()
                     return
-                label, profile = self.prewarm_queue.pop(0)
+                label, profile, needed_by = self.prewarm_queue.pop(0)
+
+            def emit(text):
+                self.env_progress_log = text
+                self._prewarm_log('info', f'[PREWARM] {label} building: {text}', env=profile)
+
             try:
-                ensure_python(profile, emit=lambda text: self._prewarm_log(
-                    'info', f'[PREWARM] {label} building: {text}', env=profile))
+                ensure_python(profile, needed_by=needed_by, emit=emit)
             except BaseException as error:
                 with self.prewarm_lock:
                     self.prewarm_state[label] = 'failed'
+                    self.prewarm_profiles[profile] = 'failed'
                 self._prewarm_log('warn', f'[PREWARM] {label} failed: {error}', env=profile)
             else:
                 with self.prewarm_lock:
                     self.prewarm_state[label] = 'ready'
+                    self.prewarm_profiles[profile] = 'ready'
                 self._prewarm_log('info', f'[PREWARM] {label} ready', env=profile)
                 self._warm_one(profile)
+            self.environment_plan_snapshot()
+            self._notify_env_progress()
 
-    def prewarm(self, msg):
-        """统一预热处理器：非阻塞准备本域环境，重复请求幂等。
-
-        targets/envs 省略 = 本域全部目标；引擎域接受 profile 名或引擎名。
-        """
+    def _queue_prewarm(self, targets, plan):
+        """把目标排进构建队列；已就绪/已在队里的不再排。"""
         from domains.engines.environments.profiles import EnvironmentUnavailable, python_for
-        data = msg.data or {}
-        if 'targets' in data:
-            raw_targets = data.get('targets')
-        elif 'envs' in data:
-            # 兼容 env 阶段旧载荷：envs 空数组表示全部。
-            raw_targets = data.get('envs') or None
-        else:
-            raw_targets = None
-        targets = self._prewarm_targets(raw_targets)
         started = 0
         with self.prewarm_lock:
             for label, profile in targets:
@@ -871,20 +1015,54 @@ class EngineDomain:
                     python_for(profile)
                 except EnvironmentUnavailable:
                     self.prewarm_state[label] = 'building'
-                    self.prewarm_queue.append((label, profile))
+                    self.prewarm_profiles[profile] = 'building'
+                    self.prewarm_queue.append(
+                        (label, profile, tuple(plan.by_environment.get(profile, ()))))
                     started += 1
                     self._prewarm_log('info', f'[PREWARM] {label} building', env=profile)
                 except Exception as error:
                     self.prewarm_state[label] = 'failed'
+                    self.prewarm_profiles[profile] = 'failed'
                     self._prewarm_log('warn', f'[PREWARM] {label} failed: {error}', env=profile)
                 else:
                     # 已就绪时不写日志，避免每次更新重复出现 ready 行。
                     self.prewarm_state[label] = 'ready'
+                    self.prewarm_profiles[profile] = 'ready'
             if started and (self.prewarm_thread is None or not self.prewarm_thread.is_alive()):
                 self.prewarm_thread = threading.Thread(
                     target=self._prewarm_worker, name='engines-prewarm', daemon=True)
                 self.prewarm_thread.start()
-        return {'started': started}
+                if not self.prewarm_active:
+                    self.prewarm_active = True
+                    self.env_rate = 0
+                    threading.Thread(target=self._sample_env_rate,
+                                     name='engines-env-rate', daemon=True).start()
+        self._notify_env_progress()
+        return started
+
+    def prewarm(self, msg):
+        """统一预热处理器：非阻塞准备本域环境，重复请求幂等。
+
+        targets/envs 省略 = 按管线声明只建**缺的**（`ATELIER_ENV_PLAN=static` 时退回
+        静态清单全建）；显式 targets 仍然照办，引擎名与 profile 名都接受。
+        """
+        data = msg.data or {}
+        if 'targets' in data:
+            raw_targets = data.get('targets')
+        elif 'envs' in data:
+            # 兼容 env 阶段旧载荷：envs 空数组表示全部。
+            raw_targets = data.get('envs') or None
+        else:
+            raw_targets = None
+        targets = self._prewarm_targets(raw_targets)
+        plan = self.environment_plan_snapshot(reason='prewarm')
+        if raw_targets is None:
+            self.prewarm_requested = True
+            if environment_plan.mode() == environment_plan.MODE_AUTO:
+                targets = [(profile, profile) for profile in plan.missing]
+        self._plan_log('info', f'{plan.summary()}（触发：prewarm；本次构建 {len(targets)} 个：'
+                               f'{[profile for _, profile in targets]}）')
+        return {'started': self._queue_prewarm(targets, plan)}
 
     def cancel(self, msg):
         """Cancel the queued or running invocation identified by call_id."""
@@ -1357,6 +1535,8 @@ class EngineDomain:
         self.capability_publisher = asyncio.create_task(
             self._publish_capabilities_on_start(), name='engine-capability-publisher')
         self.sdk.logger.info(f'引擎域就绪，动态注册 {len(self.engines)} 个引擎，执行并发=1', layer='ENGINES', component='Assembly')
+        self.environment_plan_snapshot(log=True, reason='boot')
+        self._notify_env_progress()
         self._start_warm()
 
     def _watch_domain_state(self):

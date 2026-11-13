@@ -13,6 +13,9 @@ import threading
 import tomllib
 
 EXECUTION_PROFILES = ('hf4-media', 'speech', 'indextts', 'hf5-media', 'flux-nunchaku', 'paddle-ocr', 'fara', 'ui-venus')
+# 注意：这是**可建清单**（本平台发布了锁文件的环境），不是"必建清单"。
+# 该建哪些由管线声明决定，见 control/environment_plan.py；静态全建只是回滚开关
+# （ATELIER_ENV_PLAN=static）与手工维护命令 build_envs.py --env 的默认值。
 # 发布包以启动目录为引擎根：.venvs、sdk、模型缓存都落在可写根下。
 # 开发态未设置 ATELIER_ROOT 时沿用源码目录结构。
 _runtime = os.environ.get('ATELIER_ROOT', '').strip()
@@ -163,7 +166,7 @@ def _ensure_runtime_sdk(python, *, emit=print):
     _sdk_checked[key] = True
 
 
-def ensure_python(profile, *, cancelled=lambda: False, emit=print):
+def ensure_python(profile, *, cancelled=lambda: False, emit=print, needed_by=()):
     """Build a missing/stale locked project once; resume the original caller."""
     if cancelled():
         raise RuntimeError('引擎环境准备已取消')
@@ -188,7 +191,7 @@ def ensure_python(profile, *, cancelled=lambda: False, emit=print):
         try:
             from .build_envs import build
             emit(f'{project.registry_key}: 开始准备 Python {project.python_version} 与锁定依赖')
-            build(profile, emit=emit, cancelled=cancelled)
+            build(profile, emit=emit, cancelled=cancelled, needed_by=needed_by)
             built = python_for(profile)
             _ensure_runtime_sdk(built, emit=emit)
             pending.set_result(built)

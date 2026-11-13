@@ -130,16 +130,16 @@ dependencies = [
   "submitit==1.5.4",
   "sudachidict-core==20261015",
   "sudachipy==0.7.0",
-  "sympy==1.13.1",
+  "sympy==1.14.0",
   "thinc==8.3.13",
   "threadpoolctl==3.7.0",
   "tiktoken==0.14.0",
   "tokenizers==0.21.4",
   "toolwrapper==2.1.0",
-  "torch==2.5.1",
-  "torchaudio==2.5.1",
+  "torch==2.8.0",
+  "torchaudio==2.8.0",
   "torchinfo==1.8.0",
-  "torchvision==0.20.1",
+  "torchvision==0.23.0",
   "tqdm==4.70.1",
   "transformers==4.52.4",
   "treetable==0.2.6",
@@ -176,7 +176,7 @@ required-environments = ["sys_platform == 'win32' and platform_machine == 'AMD64
 
 [[tool.uv.index]]
 name = "pytorch-cuda"
-url = "https://download.pytorch.org/whl/cu124"
+url = "https://download.pytorch.org/whl/cu128"
 explicit = true
 
 [tool.atelier.environment]

@@ -147,7 +147,7 @@ dependencies = [
   "speechbrain==1.1.1",
   "sqlalchemy==2.1.6",
   "strenum==0.4.15",
-  "sympy==1.13.1",
+  "sympy==1.13.3",
   "tabulate==0.10.0",
   "tenacity==9.2.1",
   "tensorboard==2.21.0",
@@ -159,10 +159,10 @@ dependencies = [
   "tokenizers==0.21.4",
   "toml==0.10.2",
   "toolz==1.2.0",
-  "torch==2.6.0",
+  "torch==2.7.1",
   "torch-audiomentations==0.12.0",
   "torch-pitch-shift==1.2.5",
-  "torchaudio==2.6.0",
+  "torchaudio==2.7.1",
   "torchmetrics==1.9.0",
   "tqdm==4.70.1",
   "transformers==4.52.4",
@@ -194,7 +194,7 @@ required-environments = ["sys_platform == 'win32' and platform_machine == 'AMD64
 
 [[tool.uv.index]]
 name = "pytorch-cuda"
-url = "https://download.pytorch.org/whl/cu124"
+url = "https://download.pytorch.org/whl/cu128"
 explicit = true
 
 [tool.atelier.environment]

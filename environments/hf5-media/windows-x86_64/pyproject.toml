@@ -62,12 +62,12 @@ dependencies = [
   "shellingham==1.5.4",
   "soundfile==0.14.0",
   "soxr==1.1.0",
-  "sympy==1.13.1",
+  "sympy==1.14.0",
   "threadpoolctl==3.7.0",
   "tokenizers==0.23.3",
-  "torch==2.6.0",
-  "torchaudio==2.6.0",
-  "torchvision==0.21.0",
+  "torch==2.8.0",
+  "torchaudio==2.8.0",
+  "torchvision==0.23.0",
   "tqdm==4.70.1",
   "transformers==5.18.0",
   "typer==0.27.3",
@@ -92,7 +92,7 @@ required-environments = ["sys_platform == 'win32' and platform_machine == 'AMD64
 
 [[tool.uv.index]]
 name = "pytorch-cuda"
-url = "https://download.pytorch.org/whl/cu124"
+url = "https://download.pytorch.org/whl/cu128"
 explicit = true
 
 [tool.atelier.environment]

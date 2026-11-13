@@ -139,7 +139,7 @@ def _run(command, emit, *, env=None, cancelled=lambda: False, capture=False):
         reader.join(timeout=5)
 
 
-def build(env, force=False, emit=print, cancelled=lambda: False):
+def build(env, force=False, emit=print, cancelled=lambda: False, needed_by=()):
     project = project_for(env)
     VENVS.mkdir(parents=True, exist_ok=True)
     with _build_lock(cancelled):
@@ -203,7 +203,9 @@ def build(env, force=False, emit=print, cancelled=lambda: False):
         marker.unlink()
         registry[project.registry_key] = {'python': str(python), 'fingerprint': project.fingerprint,
             'platform': project.platform, 'python_version': project.python_version,
-            'project': str(project.directory), 'tool_paths': tool_paths, 'built_at': time.time()}
+            'project': str(project.directory), 'tool_paths': tool_paths, 'built_at': time.time(),
+            # 谁要的这个环境：管线声明驱动时写管线 id，静态清单全建时为空数组。
+            'needed_by': sorted({str(item) for item in needed_by if item})}
         temporary = REGISTRY.with_suffix('.new')
         temporary.write_text(json.dumps(registry, indent=2), encoding='utf-8')
         os.replace(temporary, REGISTRY)
@@ -217,6 +219,8 @@ def main():
     parser.add_argument('--check', action='store_true')
     parser.add_argument('--force', action='store_true')
     args = parser.parse_args()
+    # 手工维护命令：默认把可建清单全建一遍（预热的按需供给不走这里，
+    # 见 control/environment_plan.py）。--check 只体检，不构建。
     profiles = args.env or list(EXECUTION_PROFILES)
     if args.check:
         failed = False
