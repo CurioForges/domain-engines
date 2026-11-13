@@ -247,6 +247,15 @@ class EngineDomain:
                 output = await self._c4_finalize(output, c4_outputs)
             status = 'succeeded'
             return output
+        except BaseException as exc:
+            # 工具调用原来不记异常：内核只回 execution_failed，看不到抛的是什么，
+            # 现场（S07 收尾探测）查过一次才知道有多盲。这里把类型/消息/栈打进日志。
+            import traceback
+            detail = traceback.format_exc()
+            self.sdk.logger.error(
+                (f'工具调用失败 {operation}: {type(exc).__name__}: {exc}\n{detail[-1800:]}'),
+                component=operation, layer='ENGINES')
+            raise
         finally:
             try:
                 await self._execution_stage(call_id, {'stage': 'cancelled' if entry['cancel'].is_set() else status,
