@@ -40,6 +40,7 @@ jobs:
       - name: Checkout source
         uses: actions/checkout@v4
         with:
+          token: ${{ secrets.ATELIER_PAT }}
           ref: ${{ inputs.source_sha != '' && inputs.source_sha || github.sha }}
           path: repo
           fetch-depth: 1
