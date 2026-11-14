@@ -1,4 +1,4 @@
-﻿<#
+<#
 .SYNOPSIS
 Build one Python domain as a Nuitka standalone directory.
 
