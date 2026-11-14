@@ -1,0 +1,168 @@
+name: Build engines artifact
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_sha:
+        description: Domain source SHA to build; empty means this workflow revision
+        required: false
+        default: ""
+      kernel_version:
+        description: Atelier Kernel version
+        required: true
+        default: "0.5.2"
+      sdk_version:
+        description: Atelier SDK version
+        required: true
+        default: "0.5.2"
+      artifact_release:
+        description: Release tag that holds immutable domain artifacts
+        required: true
+        default: "domain-artifacts"
+      force:
+        description: Rebuild even when the asset already exists
+        type: boolean
+        default: false
+
+jobs:
+  build:
+    runs-on: windows-x64
+    env:
+      GITEA_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GITEA_URL: https://atelier.hurcaguari.top
+      KERNEL_VERSION: ${{ inputs.kernel_version }}
+      SDK_VERSION: ${{ inputs.sdk_version }}
+      ARTIFACT_RELEASE: ${{ inputs.artifact_release }}
+      FORCE: ${{ inputs.force }}
+      SOURCE_SHA: ${{ inputs.source_sha != '' && inputs.source_sha || github.sha }}
+      PYTHON_VERSION: "3.11"
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source_sha != '' && inputs.source_sha || github.sha }}
+          path: repo
+          fetch-depth: 1
+          submodules: recursive
+
+      - name: Prepare helper and python
+        shell: pwsh
+        run: |
+          Copy-Item repo\ci\gitea-release.ps1 .
+          . .\gitea-release.ps1 -Repo 'atelier-engines'
+          $py = 'F:\Atelier\_ci\_toolcache\Python\3.11.9\x64'
+          if (Test-Path $py) { "$py`n$py\Scripts" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append }
+          "python: $((& python --version) 2>&1)  pip: $((& python -m pip --version) 2>&1)"
+
+      - name: Check existing artifact
+        id: existing
+        shell: pwsh
+        run: |
+          . .\gitea-release.ps1 -Repo 'atelier-engines'
+          $asset = "AtelierEngines-k$env:KERNEL_VERSION-s$env:SDK_VERSION-$env:SOURCE_SHA.zip"
+          "asset=$asset" >> $env:GITHUB_OUTPUT
+          $names = Gitea-ReleaseAssetNames -Tag $env:ARTIFACT_RELEASE
+          if (($env:FORCE -ne 'true') -and ($names -contains $asset)) {
+            "skip=true" >> $env:GITHUB_OUTPUT
+          } else {
+            "skip=false" >> $env:GITHUB_OUTPUT
+          }
+          exit 0
+
+      - name: Download Python SDK
+        if: steps.existing.outputs.skip != 'true'
+        shell: pwsh
+        run: |
+          . .\gitea-release.ps1 -Repo 'atelier-engines'
+          New-Item -ItemType Directory -Force repo/sdk | Out-Null
+          $wheel = "atelier_sdk-$env:SDK_VERSION-py3-none-any.whl"
+          $out = Gitea-DownloadAsset -Repo 'Atelier-Kernel' -Tag "v$env:SDK_VERSION" -Name $wheel -OutDir repo/sdk
+          if (-not (Test-Path $out)) { throw "SDK wheel missing" }
+          "sdk: $out"
+
+      - name: Create build environment
+        if: steps.existing.outputs.skip != 'true'
+        shell: pwsh
+        run: |
+          python -m venv repo/.venv
+          repo\.venv\Scripts\python.exe -m pip install --upgrade pip
+          repo\.venv\Scripts\python.exe -m pip install (Get-ChildItem repo\sdk\atelier_sdk-*.whl).FullName
+          if (Test-Path repo\packaging\requirements-windows.txt) {
+            repo\.venv\Scripts\python.exe -m pip install -r repo\packaging\requirements-windows.txt
+          }
+          repo\.venv\Scripts\python.exe -m pip install nuitka ordered-set zstandard cython setuptools uv
+
+      - name: Build engines host
+        if: steps.existing.outputs.skip != 'true'
+        shell: pwsh
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File .\repo\packaging\build.ps1 -Domain engines -OutDir stage -RepoRoot (Resolve-Path .\repo).Path
+
+      - name: Build engine runtime
+        if: steps.existing.outputs.skip != 'true'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force stage\engine-root | Out-Null
+          $runtimeRepo = Join-Path (Resolve-Path .\stage).Path '.runtime-repo'
+          $engineDst = Join-Path $runtimeRepo 'domains\engines'
+          New-Item -ItemType Directory -Force $engineDst | Out-Null
+          $exclude = @('.git', '.github', '.gitea', '.venv', 'packaging', 'tests', 'docs', '__pycache__', '.pytest_cache', '.mypy_cache', '.ruff_cache')
+          Get-ChildItem (Resolve-Path .\repo).Path -Force | Where-Object { $_.Name -notin $exclude } | ForEach-Object {
+            Copy-Item $_.FullName (Join-Path $engineDst $_.Name) -Recurse -Force
+          }
+          repo\.venv\Scripts\python.exe repo\packaging\prepare_engine_runtime.py --repo-root $runtimeRepo --engine-root stage\engine-root
+          $envSrc = Join-Path $engineDst 'environments'
+          if (Test-Path $envSrc) {
+            $envDst = Join-Path (Resolve-Path .\stage).Path 'engine-root\domains\engines\environments'
+            Get-ChildItem $envSrc -Recurse -File |
+              Where-Object { $_.Extension -notin '.py', '.pyc' } |
+              ForEach-Object {
+                $rel = $_.FullName.Substring($envSrc.Length).TrimStart('\')
+                $target = Join-Path $envDst $rel
+                New-Item -ItemType Directory -Force (Split-Path -Parent $target) | Out-Null
+                Copy-Item $_.FullName $target -Force
+              }
+          }
+          if (Test-Path repo\.venv\Scripts\uv.exe) { Copy-Item repo\.venv\Scripts\uv.exe stage\engine-root\uv.exe -Force }
+          New-Item -ItemType Directory -Force stage\engine-root\sdk | Out-Null
+          Copy-Item repo\sdk\atelier_sdk-*.whl stage\engine-root\sdk -Force
+          if (Test-Path repo\packaging\requirements-windows.txt) {
+            repo\.venv\Scripts\python.exe -m pip install --target stage\runtime-site-packages -r repo\packaging\requirements-windows.txt
+          }
+
+      - name: Create artifact metadata
+        if: steps.existing.outputs.skip != 'true'
+        shell: pwsh
+        run: |
+          $payload = "stage/payload"
+          New-Item -ItemType Directory -Force $payload | Out-Null
+          Copy-Item stage/atelier-engines-host,stage/engine-root,stage/runtime-site-packages $payload -Recurse -Force
+          $meta = [ordered]@{
+            schema = 1
+            domain = 'engines'
+            source_sha = $env:SOURCE_SHA
+            kernel_version = $env:KERNEL_VERSION
+            sdk_version = $env:SDK_VERSION
+            python_version = $env:PYTHON_VERSION
+            platform = 'win-x64'
+            payload = 'payload'
+            built_at = (Get-Date).ToUniversalTime().ToString('o')
+          }
+          $meta | ConvertTo-Json -Depth 5 | Set-Content stage/artifact.json -Encoding UTF8
+          $asset = "${{ steps.existing.outputs.asset }}"
+          Compress-Archive -Path stage/artifact.json, $payload -DestinationPath $asset -Force
+          $hash = (Get-FileHash $asset -Algorithm SHA256).Hash.ToLowerInvariant()
+          $hash | Set-Content "$asset.sha256" -Encoding ASCII
+          "built $asset ($([math]::Round((Get-Item $asset).Length/1MB,1)) MB)"
+
+      - name: Publish artifact
+        if: steps.existing.outputs.skip != 'true'
+        shell: pwsh
+        run: |
+          . .\gitea-release.ps1 -Repo 'atelier-engines'
+          $asset = "${{ steps.existing.outputs.asset }}"
+          $null = Gitea-EnsureRelease -Tag $env:ARTIFACT_RELEASE -Title 'Atelier domain artifacts' -Notes 'Immutable per-domain build artifacts keyed by source SHA, kernel and SDK.' -Prerelease
+          $null = Gitea-UploadAsset -Tag $env:ARTIFACT_RELEASE -Path $asset -Clobber
+          $null = Gitea-UploadAsset -Tag $env:ARTIFACT_RELEASE -Path "$asset.sha256" -Clobber
+          "published: $asset"
+          "assets now: " + ((Gitea-ReleaseAssetNames -Tag $env:ARTIFACT_RELEASE) -join ', ')
