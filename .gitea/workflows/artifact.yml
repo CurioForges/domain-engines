@@ -1,0 +1,27 @@
+name: Build engines artifact
+
+# 只保留触发与参数，构建逻辑全部来自 ci-shared（改一处、所有域生效）。
+
+on:
+  push:
+    branches: [master]
+  workflow_dispatch:
+    inputs:
+      kernel_version:
+        description: Atelier Kernel version
+        required: false
+        default: ""
+      sdk_version:
+        description: Atelier SDK version
+        required: false
+        default: ""
+
+jobs:
+  build:
+    uses: self:Atelier/ci-shared/.gitea/workflows/domain-build.yml@master
+    with:
+      domain: engines
+      asset_prefix: AtelierEngines
+      kernel_version: ${{ inputs.kernel_version }}
+      sdk_version: ${{ inputs.sdk_version }}
+    secrets: inherit
