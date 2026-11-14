@@ -3,6 +3,11 @@ name: Build engines artifact
 on:
   push:
     branches: [master]
+    paths-ignore:
+      - '.gitea/**'
+      - '.atelier/**'
+      - 'docs/**'
+      - '**/*.md'
   workflow_dispatch:
     inputs:
       source_sha:
@@ -25,6 +30,10 @@ on:
         description: Rebuild even when the asset already exists
         type: boolean
         default: false
+
+concurrency:
+  group: build-${{ github.repository }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build:
