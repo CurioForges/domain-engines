@@ -1,3 +1,6 @@
+$ErrorActionPreference = 'Stop'
+powershell -NoProfile -ExecutionPolicy Bypass -File .\repo\packaging\build.ps1 -Domain engines -OutDir stage -RepoRoot (Resolve-Path .\repo).Path
+if ($LASTEXITCODE -ne 0) { throw 'engines build failed' }
 # engines 域特有：组装 engine-root 与 runtime-site-packages
 $ErrorActionPreference = 'Stop'
 New-Item -ItemType Directory -Force stage\engine-root | Out-Null
