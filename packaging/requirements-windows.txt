@@ -1,3 +1,4 @@
 # Windows uses the shared base dependencies plus the IANA time zone database.
 -r requirements-base.txt
 tzdata==2026.5; sys_platform == "win32"
+# verify scoped end-to-end 2026-11-14
