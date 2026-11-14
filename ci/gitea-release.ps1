@@ -18,8 +18,15 @@ function Gitea-GetRelease {
   param([string]$Tag)
   try {
     return Invoke-RestMethod -Uri "$script:GiteaApi/releases/tags/$([uri]::EscapeDataString($Tag))" -Headers $script:GiteaHeaders -TimeoutSec 30
-  } catch [System.Net.WebException] {
-    if ($_.Exception.Response.StatusCode.value__ -eq 404) { return $null }
+  } catch {
+    # PS 5.1 -> WebException, PS 7 -> HttpResponseException；两种都要识别 404
+    $code = 0
+    if ($_.Exception.Response) {
+      try { $code = [int]$_.Exception.Response.StatusCode } catch { $code = 0 }
+    } elseif ($_.Exception.PSObject.Properties['StatusCode']) {
+      $code = [int]$_.Exception.StatusCode
+    }
+    if ($code -eq 404) { return $null }
     throw
   }
 }
