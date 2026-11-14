@@ -50,7 +50,7 @@ jobs:
         shell: pwsh
         run: |
           Copy-Item repo\ci\gitea-release.ps1 .
-          . .\gitea-release.ps1 -Repo 'atelier-engines'
+          . .\gitea-release.ps1 -Repo 'domain-engines'
           $py = 'F:\Atelier\_ci\_toolcache\Python\3.11.9\x64'
           if (Test-Path $py) { "$py`n$py\Scripts" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append }
           "python: $((& python --version) 2>&1)  pip: $((& python -m pip --version) 2>&1)"
@@ -59,7 +59,7 @@ jobs:
         id: existing
         shell: pwsh
         run: |
-          . .\gitea-release.ps1 -Repo 'atelier-engines'
+          . .\gitea-release.ps1 -Repo 'domain-engines'
           $asset = "AtelierEngines-k$env:KERNEL_VERSION-s$env:SDK_VERSION-$env:SOURCE_SHA.zip"
           "asset=$asset" >> $env:GITHUB_OUTPUT
           $names = Gitea-ReleaseAssetNames -Tag $env:ARTIFACT_RELEASE
@@ -74,10 +74,10 @@ jobs:
         if: steps.existing.outputs.skip != 'true'
         shell: pwsh
         run: |
-          . .\gitea-release.ps1 -Repo 'atelier-engines'
+          . .\gitea-release.ps1 -Repo 'domain-engines'
           New-Item -ItemType Directory -Force repo/sdk | Out-Null
           $wheel = "atelier_sdk-$env:SDK_VERSION-py3-none-any.whl"
-          $out = Gitea-DownloadAsset -Repo 'Atelier-Kernel' -Tag "v$env:SDK_VERSION" -Name $wheel -OutDir repo/sdk
+          $out = Gitea-DownloadAsset -Repo 'core-kernel' -Tag "v$env:SDK_VERSION" -Name $wheel -OutDir repo/sdk
           if (-not (Test-Path $out)) { throw "SDK wheel missing" }
           "sdk: $out"
 
@@ -160,7 +160,7 @@ jobs:
         if: steps.existing.outputs.skip != 'true'
         shell: pwsh
         run: |
-          . .\gitea-release.ps1 -Repo 'atelier-engines'
+          . .\gitea-release.ps1 -Repo 'domain-engines'
           $asset = "${{ steps.existing.outputs.asset }}"
           $null = Gitea-EnsureRelease -Tag $env:ARTIFACT_RELEASE -Title 'Atelier domain artifacts' -Notes 'Immutable per-domain build artifacts keyed by source SHA, kernel and SDK.' -Prerelease
           $null = Gitea-UploadAsset -Tag $env:ARTIFACT_RELEASE -Path $asset -Clobber
