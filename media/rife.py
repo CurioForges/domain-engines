@@ -4,7 +4,7 @@
 DEBUG(5s 节流)仅收尾一行 INFO 汇总;权重路径改 CWD 相对 checkpoints/rife/。)
 """
 import logging
-from ..base import BaseModel, models_dir
+from ..base import BaseModel, fetch_model, load_local_first, models_dir
 from .ffmpeg_tool import FfmpegTool, resolve_output_format
 logger = logging.getLogger(__name__)
 from typing import Any, Optional, Union
@@ -87,6 +87,11 @@ class RifeEngine(BaseModel):
     _MODEL_NAME   = "rife-v4"
     _CODE_DIR     = Path(__file__).parent / "rife_hdv3"   # 模型代码包(sys.path 注入加载;避免与本模块同名)
     _CKPT_PATH    = models_dir() / "rife" / "flownet.pkl"   # import 时定值:组装点已先导出 env
+    # 模型镜像(Gitea meta-models release model-artifacts)里的一份原样搬运:
+    # 资产名 / sha256 / 字节数。上游 hzwer/ECCV2022-RIFE 只发 Google Drive,取不到。
+    _CKPT_ASSET   = "rife-flownet-fe854fc89965.pkl"
+    _CKPT_SHA256  = "fe854fc8996547c953f732aaa3b78cae76cc0a12833ae856ea0749c4c570d7d8"
+    _CKPT_BYTES   = 12186817
     _SCALE_LIST   = [8.0, 4.0, 2.0]
     _ENCODER_FALLBACK = "libx264"
     # 实测甜点：单卡 6 路约 80fps（再高收益变小还可能争用），无需再拉高并发。
@@ -123,11 +128,8 @@ class RifeEngine(BaseModel):
         self._warmup_video = Path(warmup_video) if warmup_video is not None else None
 
     def _load_impl(self, device_id: Optional[str] = None) -> None:
-        """加载 RIFE IFNet flownet。"""
+        """加载 RIFE IFNet flownet（本地优先，缺则从模型镜像取，带 sha256 校验）。"""
         local_device = device_id if device_id is not None else self.device
-
-        if not self._CKPT_PATH.exists():
-            raise FileNotFoundError(f"RIFE 权重不存在: {self._CKPT_PATH}")
 
         # IFNet_HDv3 依赖 model/ 子目录，需将 code_dir 和其 model/ 都加入 path
         for p in [str(self._CODE_DIR.absolute()), str((self._CODE_DIR / "model").absolute())]:
@@ -136,8 +138,18 @@ class RifeEngine(BaseModel):
 
         from IFNet_HDv3 import IFNet  # type: ignore[import]
 
+        def _fetch() -> None:
+            # 权重原本是人工拷进 checkpoints/rife/ 的，缺了就直接抛错跑不下去；
+            # 这里接上模型镜像（GitLab 主 / Gitea 兜底），装完即用。
+            self._CKPT_PATH.parent.mkdir(parents=True, exist_ok=True)
+            fetch_model(self._CKPT_ASSET, self._CKPT_PATH, self._CKPT_SHA256,
+                        size=self._CKPT_BYTES, desc="RIFE flownet")
+
+        local_state = load_local_first(
+            lambda: torch.load(str(self._CKPT_PATH), map_location=local_device, weights_only=True),
+            fetch=_fetch, desc="RIFE flownet")
+
         local_flownet = IFNet()
-        local_state   = torch.load(str(self._CKPT_PATH), map_location=local_device, weights_only=True)
         local_state   = {k.replace("module.", ""): v for k, v in local_state.items()}
         local_flownet.load_state_dict(local_state)
         local_flownet.to(local_device)
