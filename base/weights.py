@@ -148,6 +148,82 @@ def fetch_model(asset: str, dest: Path, sha256: str, *, size: Optional[int] = No
     return fetch_http_segmented(MODELS_MIRROR + asset, dest, sha256, size=size, desc=desc or asset)
 
 
+#: NGC 模型目录(公开模型可匿名下载)。
+#: NeMo 的 ``from_pretrained`` 会把地址拼成 ``versions/1.0/files/<模型名>.nemo``;
+#: 但真实版本与文件名是服务端登记的(``nvidia/nemo/langid_ambernet`` 实际是
+#: ``1.12.0`` / ``ambernet.nemo``),于是那条兜底永远 404 —— 报错表现为
+#: ``ValueError: Not able to download url right now, please try again.``。
+#: 这里改成先查目录元数据再下载,服务端改版本号/文件名都不会失效。
+NGC_MODELS = "https://api.ngc.nvidia.com/v2/models"
+
+
+def _ngc_pick_version(meta: dict) -> str:
+    """从 NGC 模型元数据里取最新版本号。
+
+    新版接口在 ``model.latestVersionIdStr`` 给版本;老版只列 ``modelVersions``,
+    取第一条(UPDATE 时间倒序)。都没有则返回空串,由调用方报错。
+    """
+    model = meta.get("model") or {}
+    version = str(model.get("latestVersionIdStr") or "").strip()
+    if version:
+        return version
+    for item in meta.get("modelVersions") or []:
+        value = str((item or {}).get("versionId") or "").strip()
+        if value:
+            return value
+    return ""
+
+
+def fetch_ngc(org: str, team: str, name: str, dest: Path, *, desc: str = "",
+              timeout: float = 120.0) -> Path:
+    """引擎自管权重下载 —— 从 NGC 模型目录直接取(如 NeMo 的 ``.nemo``)。
+
+    版本号与文件名**都从服务端读**,不写死在代码里:先查最新版本,再列该版本的文件,
+    按服务端给的文件名下载并校验字节数。这样上游升级版本、或把文件改名,都不会让
+    最终用户卡在一条 404 上。
+    """
+    base = f"{NGC_MODELS}/{org}/{team}/{name}"
+    meta = requests.get(base, timeout=timeout)
+    if meta.status_code != 200:
+        raise RuntimeError(f"NGC 目录不可用: {org}/{team}/{name} -> HTTP {meta.status_code}")
+    version = _ngc_pick_version(meta.json())
+    if not version:
+        raise RuntimeError(f"NGC 上没有 {org}/{team}/{name} 的可用版本")
+    listing = requests.get(f"{base}/versions/{version}/files", timeout=timeout)
+    if listing.status_code != 200:
+        raise RuntimeError(f"NGC 文件清单不可用: {name} {version} -> HTTP {listing.status_code}")
+    files = listing.json().get("modelFiles") or []
+    if not files:
+        raise RuntimeError(f"NGC {name} {version} 没有可下载文件")
+    entry = files[0]
+    path = str(entry.get("path") or "").strip("/")
+    if not path:
+        raise RuntimeError(f"NGC {name} {version} 的文件清单缺路径")
+    size = int(entry.get("sizeInBytes") or 0)
+    url = f"{base}/versions/{version}/files/{path}"
+
+    dest = Path(dest)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    part = Path(str(dest) + ".part")
+    logger.info("从 NGC 下载权重 %s %s (%.1f MB) → %s", desc or name, version,
+                size / 1e6 if size else 0.0, dest,
+                extra={'layer': "ENGINES", 'component': "ModelFetch"})
+    got = 0
+    with requests.get(url, stream=True, timeout=timeout) as resp:
+        resp.raise_for_status()
+        with open(part, "wb") as fh:
+            for chunk in resp.iter_content(8 << 20):
+                if chunk:
+                    fh.write(chunk)
+                    got += len(chunk)
+    if size and got != size:
+        part.unlink(missing_ok=True)
+        raise RuntimeError(f"NGC 权重不完整: {path} 期望 {size} 实得 {got} 字节")
+    part.rename(dest)
+    logger.info("NGC 权重就绪 → %s", dest, extra={'layer': "ENGINES", 'component': "ModelFetch"})
+    return dest
+
+
 @contextlib.contextmanager
 def hf_offline() -> Iterator[None]:
     """运行期**真**关闭 HuggingFace 联网(库已 import 之后也生效),退出时强制写回原值。

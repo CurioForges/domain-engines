@@ -74,6 +74,7 @@ from .weights import (  # noqa: F401
     fetch_hf,
     fetch_http_segmented,
     fetch_model,
+    fetch_ngc,
     hf_offline,
     load_local_first,
     models_dir,

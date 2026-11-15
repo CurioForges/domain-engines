@@ -5,8 +5,9 @@
   [[WhisperEngine]](专用 LID 比 Whisper 自判更稳,且 AmberNet/Whisper 同用 ISO-639 短码)。
 - NeMo `EncDecSpeakerLabelModel`。(原先与 Canary 配合按语种路由;Canary 因整段吞内容
   已删,现统一 Whisper——LID 仍保留定源语言。详见 [[project_asr_engine_eval]]。)
-- 权重:本地 `checkpoints/langid/langid_ambernet.nemo`。**HF 仓库 gated**,经 NeMo
-  ``from_pretrained``(走 NGC)下载后 ``save_to`` 到规范路径(见下方缺失提示)。
+- 权重:本地 `<models_dir>/langid/langid_ambernet.nemo`。HF 仓 gated,**只能走 NGC**:
+  由 ``base.weights.fetch_ngc`` 查 NGC 目录拿真实版本号与文件名再下载(NeMo 自带
+  ``from_pretrained`` 的地址写死了 ``versions/1.0`` 已 404,只作最后兜底)。
 - 输出:BCP-47/ISO-639 短码字符串(如 "en"/"es"/"zh")。
 """
 
@@ -17,7 +18,7 @@ from pathlib import Path
 from typing import Optional, Union
 
 logger = logging.getLogger(__name__)
-from ..base import BaseModel, load_local_first, models_dir
+from ..base import BaseModel, fetch_ngc, load_local_first, models_dir
 
 
 class LangIdEngine(BaseModel):
@@ -76,10 +77,17 @@ class LangIdEngine(BaseModel):
         local_device = str(device_id if device_id is not None else self.device)
 
         def _fetch() -> None:
-            # HF 仓 gated,改经 NeMo from_pretrained 走 NGC(公开)拉取后另存为规范 .nemo。
-            logger.info("AmberNet LID 经 NeMo from_pretrained(NGC)下载…", extra={'layer': "ENGINES", 'component': "LangId"})
+            # HF 仓 gated，且 NeMo from_pretrained 的 NGC 地址写死了
+            # `versions/1.0/files/langid_ambernet.nemo`（实际是 1.12.0 / ambernet.nemo），
+            # 所以优先走我们自己的目录下载器——版本号与文件名都从 NGC API 读；
+            # 只有它整体失败时才回落 NeMo 那条（保留给上游把地址修好的情况）。
             nemo_path.parent.mkdir(parents=True, exist_ok=True)
-            EncDecSpeakerLabelModel.from_pretrained("langid_ambernet").save_to(str(nemo_path))
+            try:
+                fetch_ngc("nvidia", "nemo", "langid_ambernet", nemo_path, desc="AmberNet LID")
+            except Exception as exc:  # noqa: BLE001 兜底链路：任何失败都该继续试下一条
+                logger.warning("NGC 目录下载失败（%s），退回 NeMo from_pretrained", str(exc)[:200],
+                               extra={'layer': "ENGINES", 'component': "LangId"})
+                EncDecSpeakerLabelModel.from_pretrained("langid_ambernet").save_to(str(nemo_path))
 
         # 本地优先:.nemo 自包含,restore_from 纯本地;缺/坏才兜底 NGC 下载后重载。
         self.model = load_local_first(
