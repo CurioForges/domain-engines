@@ -152,11 +152,14 @@ $script:NoFollowMore = @(
 $nuitkaArgs = @(
     '-m', 'nuitka',
     '--standalone',
+    "--jobs=$([Environment]::ProcessorCount)",
     '--assume-yes-for-downloads',
     "--output-dir=$OutDir",
     "--output-filename=$($spec.Filename)",
     '--windows-console-mode=force',
     '--no-deployment-flag=excluded-module-usage',
+    '--include-module=ctypes.util',
+    '--include-module=_ctypes',
     '--remove-output'
 ) + $spec.Include + $script:NoFollowMore + @($entry)
 
