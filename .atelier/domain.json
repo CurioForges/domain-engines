@@ -1,4 +1,5 @@
 {
     "asset_prefix":  "AtelierEngines",
-    "domain":  "engines"
+    "domain":  "engines",
+    "kind":  "domain"
 }
