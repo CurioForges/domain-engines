@@ -48,6 +48,29 @@ class ProgressCollapseTests(unittest.TestCase):
         self.assertIs(kl.collapse_progress(info), info)
         retry = {'level': 'WARNING', 'message': 'Downloading: x failed, reason: timeout will retry'}
         self.assertIs(kl.collapse_progress(retry), retry, '不是进度条形状就不能折')
+        pct = {'level': 'INFO', 'message': '比例 5%|3'}
+        self.assertIs(kl.collapse_progress(pct), pct, '只有 5%| 没有进度条结构也不能折')
+
+    def test_library_agnostic_shapes(self):
+        """不是只有 modelscope 一种写法：HF hub 无前缀、tqdm 小写单位都要认。"""
+        cases = {
+            'model.safetensors: 33%|###3| 380M/1.11G [01:15<01:02, 12.7MB/s]': 'model.safetensors',
+            '100%|##########| 4.17k/4.17k [00:00<00:00, 10.6kB/s]': '模型权重',
+        }
+        for text, expected in cases.items():
+            kl._PROGRESS_SEEN.clear()
+            out = kl.collapse_progress({'level': 'WARNING', 'message': text})
+            self.assertIsNotNone(out, text)
+            self.assertEqual(out['key'], f'download:{expected}', text)
+            self.assertNotIn('\x1b', out['message'])
+
+    def test_multi_frame_line_uses_latest(self):
+        """tqdm 在管道里偶尔不换行，一行会拼两帧：要取最后一个（最新进度）。"""
+        line = (_bar('README.md', 100, '4.17k', '4.17k')
+                + _bar('README.md', 5, '0.2k', '4.17k'))
+        out = kl.collapse_progress({'level': 'WARNING', 'message': line})
+        self.assertAlmostEqual(out['frac'], 0.05, msg='应该取行内最后一帧')
+        self.assertFalse(out['done'])
 
 
 if __name__ == '__main__':

@@ -169,11 +169,15 @@ def normalize(payload: Any) -> tuple[str, str, dict]:
 
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
-# modelscope / huggingface_hub 的 tqdm 行,形如:
-#   Downloading [gpt.pth]:  39%|###9      | 227M/579M [02:25<00:33, 11.1MB/s]
+# 通用 tqdm 字节进度条。常见写法（前缀可省）：
+#   Downloading [gpt.pth]:  39%|###9      | 227M/579M [02:25<00:33, 11.1MB/s]   ← modelscope
+#   model.safetensors: 33%|###3| 380M/1.11G [01:15<01:02, 12.7MB/s]            ← huggingface_hub
+#   100%|##########| 4.17k/4.17k [00:00<00:00, 10.6kB/s]                      ← 无前缀 + 小写单位
+# 只认"NN%|bar| 已传/总量 [已用<剩余, 速率]"这种结构，普通日志不会被误伤。
 _PROGRESS_RE = re.compile(
-    r"^Downloading \[(?P<name>[^\]]+)\]:\s*(?P<pct>\d+)%\|[^|]*\|\s*"
-    r"(?P<done>[0-9.]+[KMGTP]?B?)/(?P<total>[0-9.]+[KMGTP]?B?)"
+    r"(?:(?P<label>[^:\r\n]{1,120}?):\s*)?"
+    r"(?P<pct>\d{1,3})%\|[^|]*\|\s*"
+    r"(?P<done>[0-9.]+[kKmMgGtTpP]?[bB]?)/(?P<total>[0-9.]+[kKmMgGtTpP]?[bB]?)"
     r"\s*\[(?P<eta>[^,\]]*)(?:,\s*(?P<rate>[^\]]+))?\]"
 )
 _PROGRESS_LOCK = threading.Lock()
@@ -190,19 +194,25 @@ def collapse_progress(payload: dict) -> dict | None:
     这里把它压成 ``key='download:<文件>'`` 的 ephemeral 行:前端只有一行原地刷新,
     落库也只留最后一次。返回 None 表示这次重绘不值得发(1 秒内且进度没涨 1%)。
 
-    只认 tqdm 那种带 ``%|`` 的进度条;其它日志原样返回,不改变语义。
+    只认通用的 tqdm 字节进度条结构（``NN%|bar| 已传/总量 [已用<剩余, 速率]``）；
+    其它日志原样返回，不改变语义。一行里若拼了多帧，取**最后一个**（最新进度）。
     """
     if not isinstance(payload, dict):
         return payload
     message = str(payload.get("message") or "")
-    if "Downloading [" not in message:
+    if "%|" not in message:
         return payload
     text = _ANSI_RE.sub("", message).replace("\r", " ")
-    match = _PROGRESS_RE.match(text.strip())
-    if not match:
+    matches = list(_PROGRESS_RE.finditer(text))
+    if not matches:
         return payload
+    match = matches[-1]
 
-    name = match.group("name").strip()
+    label = (match.group("label") or "").strip()
+    if label.startswith("Downloading ["):
+        name = label[len("Downloading ["):].rstrip("]").strip()
+    else:
+        name = label or "模型权重"
     pct = max(0, min(100, int(match.group("pct"))))
     key = f"download:{name}"
     now = time.time()
