@@ -134,12 +134,13 @@ def fetch_http_segmented(url: str, dest: Path, sha256: str, *, size: Optional[in
 
 
 #: Atelier 模型镜像:上游发布渠道失效的权重在这里有一份带 sha256 的原样搬运。
-#: 主镜像挂在自建 Gitea 的 ``Atelier/meta-models`` release ``model-artifacts`` 上
-#: （公网可匿名直连、支持 Range）。资产名/出处/许可见 SHA256SUMS 随资产附带。
-MODELS_MIRROR = "https://atelier.hurcaguari.top/Atelier/meta-models/releases/download/model-artifacts/"
-#: 历史镜像（GitHub ``NomadAnget/atelier-models``）——该账号已不存在，仅留作最后兜底，
-#: 正常情况永远走不到；保留是为了老环境里可能还有 DNS/代理把它映射到别处。
-MODELS_MIRROR_LEGACY = "https://github.com/NomadAnget/atelier-models/releases/download/model-artifacts/"
+#:
+#: 主镜像在 **GitLab** ``AtelierAll/Models`` 的 generic package 里,走公网 CDN;
+#: 自建 Gitea 只做兜底 —— 它的出网要花流量钱,只有在主镜像拿不到时才允许退过去。
+#: 顺序就是这两条,别再往后加"历史 GitHub 镜像":``NomadAnget/atelier-models``
+#: 这个账号已经不存在,加进链路只会白等一轮 404。
+MODELS_MIRROR = "https://gitlab.com/api/v4/projects/88934168/packages/generic/atelier-models/model-artifacts/"
+MODELS_MIRROR_FALLBACK = "https://atelier.hurcaguari.top/Atelier/meta-models/releases/download/model-artifacts/"
 
 
 def fetch_model(asset: str, dest: Path, sha256: str, *, size: Optional[int] = None,
@@ -147,11 +148,13 @@ def fetch_model(asset: str, dest: Path, sha256: str, *, size: Optional[int] = No
     """引擎自管权重下载 —— 从 Atelier 模型镜像取单个文件:分段下载 + sha256 校验。
 
     上游发布链接失效时(如 SHAS 多语言分类头的 Google Drive 已 404)这是首选兜底;
-    镜像公开、匿名直链、不需要任何令牌。按 ``MODELS_MIRROR`` → 历史镜像顺序试,
-    前一个失败才换下一个（每个都自带 sha256 校验，换源不会放过坏文件）。
+    镜像公开、匿名直链、不需要任何令牌。
+
+    取源顺序:**GitLab 主镜像 → Gitea 兜底**。每个源都做 sha256 校验,换源不会放过坏文件;
+    主镜像拿不到才动 Gitea(那条路要花流量钱,能不用就不用)。
     """
     last: Exception | None = None
-    for base in (MODELS_MIRROR, MODELS_MIRROR_LEGACY):
+    for base in (MODELS_MIRROR, MODELS_MIRROR_FALLBACK):
         try:
             return fetch_http_segmented(base + asset, dest, sha256, size=size, desc=desc or asset)
         except Exception as exc:  # noqa: BLE001 —— 换下一个镜像
