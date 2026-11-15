@@ -23,9 +23,12 @@ class _ForwardingHandler(logging.Handler):
         if getattr(record, "console_only", False):
             return
         try:
-            from .kernel_logging import record_to_payload
+            from .kernel_logging import collapse_progress, record_to_payload
 
-            self._sink(record_to_payload(record, identity=self._identity))
+            payload = collapse_progress(record_to_payload(record, identity=self._identity))
+            if payload is None:      # 进度条重绘被节流掉:不进队列,省 IPC
+                return
+            self._sink(payload)
         except Exception:  # noqa: BLE001 - 日志转发失败不能影响子进程业务
             pass
 

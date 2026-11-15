@@ -10,6 +10,8 @@ import contextvars
 import logging
 import math
 import re
+import threading
+import time
 from typing import Any
 
 _LEVEL_METHOD = {
@@ -166,6 +168,71 @@ def normalize(payload: Any) -> tuple[str, str, dict]:
     return method, message, fields
 
 
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+# modelscope / huggingface_hub 的 tqdm 行,形如:
+#   Downloading [gpt.pth]:  39%|###9      | 227M/579M [02:25<00:33, 11.1MB/s]
+_PROGRESS_RE = re.compile(
+    r"^Downloading \[(?P<name>[^\]]+)\]:\s*(?P<pct>\d+)%\|[^|]*\|\s*"
+    r"(?P<done>[0-9.]+[KMGTP]?B?)/(?P<total>[0-9.]+[KMGTP]?B?)"
+    r"\s*\[(?P<eta>[^,\]]*)(?:,\s*(?P<rate>[^\]]+))?\]"
+)
+_PROGRESS_LOCK = threading.Lock()
+_PROGRESS_SEEN: dict[str, tuple[float, int]] = {}
+_PROGRESS_INTERVAL = 1.0   # 同一文件最快 1 秒一条
+_PROGRESS_STEP = 1         # 或者进度涨 1%
+
+
+def collapse_progress(payload: dict) -> dict | None:
+    """把下载进度条折成**一条**可原地刷新的 ephemeral 记录。
+
+    modelscope 的 ``tqdm(desc='Downloading [文件]')`` 每重绘一次就经日志桥进一条记录
+    (实测 17–20 条/秒,一次 3G 权重就是几万条),把运行日志和历史一起冲掉。
+    这里把它压成 ``key='download:<文件>'`` 的 ephemeral 行:前端只有一行原地刷新,
+    落库也只留最后一次。返回 None 表示这次重绘不值得发(1 秒内且进度没涨 1%)。
+
+    只认 tqdm 那种带 ``%|`` 的进度条;其它日志原样返回,不改变语义。
+    """
+    if not isinstance(payload, dict):
+        return payload
+    message = str(payload.get("message") or "")
+    if "Downloading [" not in message:
+        return payload
+    text = _ANSI_RE.sub("", message).replace("\r", " ")
+    match = _PROGRESS_RE.match(text.strip())
+    if not match:
+        return payload
+
+    name = match.group("name").strip()
+    pct = max(0, min(100, int(match.group("pct"))))
+    key = f"download:{name}"
+    now = time.time()
+    with _PROGRESS_LOCK:
+        last = _PROGRESS_SEEN.get(key)
+        if last and pct < 100 and (now - last[0]) < _PROGRESS_INTERVAL and (pct - last[1]) < _PROGRESS_STEP:
+            return None
+        if pct >= 100:
+            _PROGRESS_SEEN.pop(key, None)
+        else:
+            _PROGRESS_SEEN[key] = (now, pct)
+
+    detail = [f"{pct}%", f"{match.group('done')}/{match.group('total')}"]
+    rate = (match.group("rate") or "").strip()
+    if rate:
+        detail.append(rate)
+    collapsed = dict(payload)
+    collapsed.update(
+        message=f"下载 {name} " + ", ".join(detail),
+        level="INFO" if pct >= 100 else payload.get("level", "WARNING"),
+        component="Download",
+        ephemeral=True,
+        key=key,
+        frac=pct / 100.0,
+        waiting=pct < 100,
+        done=pct >= 100,
+    )
+    return collapsed
+
+
 def emit(sdk: Any, payload: Any) -> None:
     """把一条记录交给内核；任何异常都不允许影响调用方（日志不能反噬业务）。
 
@@ -192,7 +259,9 @@ class KernelLogHandler(logging.Handler):
 
     def emit(self, record: logging.LogRecord) -> None:
         try:
-            payload = record_to_payload(record)
+            payload = collapse_progress(record_to_payload(record))
+            if payload is None:      # 进度条重绘被节流掉:这条不值得记录
+                return
             emit(self._sdk, payload)
         except Exception:  # noqa: BLE001 - 日志失败只走 logging 自身的错误处理
             self.handleError(record)
