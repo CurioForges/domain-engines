@@ -26,7 +26,8 @@ class ProgressCollapseTests(unittest.TestCase):
         self.assertEqual(out['key'], 'download:gpt.pth')
         self.assertTrue(out['ephemeral'])
         self.assertAlmostEqual(out['frac'], 0.39)
-        self.assertTrue(out['waiting'])
+        self.assertFalse(out['waiting'], 'waiting 是"排队等资源"，下载在跑不能置真')
+        self.assertFalse(out['done'])
         self.assertIn('gpt.pth', out['message'])
         self.assertNotIn('\x1b', out['message'], 'ANSI 控制码必须剥掉')
 

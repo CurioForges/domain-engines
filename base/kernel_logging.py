@@ -227,7 +227,9 @@ def collapse_progress(payload: dict) -> dict | None:
         ephemeral=True,
         key=key,
         frac=pct / 100.0,
-        waiting=pct < 100,
+        # waiting 的语义是"排队等资源"：前端见到它就显示「等待资源」且不看 frac。
+        # 下载是在跑不是等资源，必须留 false，进度条才按 frac 画、徽标显示「执行中」。
+        waiting=False,
         done=pct >= 100,
     )
     return collapsed
