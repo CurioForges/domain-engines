@@ -222,7 +222,7 @@ def collapse_progress(payload: dict) -> dict | None:
     collapsed = dict(payload)
     collapsed.update(
         message=f"下载 {name} " + ", ".join(detail),
-        level="INFO" if pct >= 100 else payload.get("level", "WARNING"),
+        level="INFO",          # 进度不是告警:折过来的行统一按进度记录走
         component="Download",
         ephemeral=True,
         key=key,

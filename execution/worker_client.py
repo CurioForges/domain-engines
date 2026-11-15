@@ -147,12 +147,22 @@ class WorkerSession:
             raise RuntimeError(f'Worker 在执行收口前退出，退出码={code}')
 
     def _diagnostics(self, stream, level):
+        # 惰性导入:本模块的契约是"只用标准库、不在控制器里加载引擎",不要在模块顶层拉 base 包。
+        from domains.engines.base.kernel_logging import collapse_progress
         try:
             for line in iter(stream.readline, b''):
                 text = line.decode('utf-8', errors='replace').rstrip()
-                if text:
-                    self.on_event({'event': 'log', 'record': {'level': level, 'layer': 'ENGINES',
-                        'component': 'Worker', 'message': text, 'phase': ''}})
+                if not text:
+                    continue
+                # 这里的每一行都是 worker 的原始 stdout/stderr:第三方库（modelscope 的 tqdm）
+                # 会把下载进度刷在上面,一次 3G 权重上万行,直接把运行日志和历史冲掉。
+                # 进度行不进"运行日志",而是折成内核的进度日志（ephemeral + key + frac）:
+                # 前端只有一行原地刷新,重复重绘返回 None 时直接丢弃、不产生任何记录。
+                record = collapse_progress({'level': level, 'layer': 'ENGINES',
+                                            'component': 'Worker', 'message': text, 'phase': ''})
+                if record is None:
+                    continue
+                self.on_event({'event': 'log', 'record': record})
         finally:
             stream.close()
 
