@@ -1,6 +1,9 @@
-﻿# Project base environment: complete 40-package closure; Linux / CPython 3.11.
+# Project base environment: complete 40-package closure; Linux / CPython 3.11.
 # Direct dependencies (9): atelier-sdk, pydantic, numpy, yt-dlp, pillow, librosa, ruptures, scipy, soundfile
 # Publishers excluded; model dependencies belong to the engine profile files.
+# numpy 必须钉 1.26.4，和 environments/speech 里那份保持一致：宿主把 pyannote-audio 3.1.1
+# bundle 进 exe（numpy 走 --nofollow-import-to 不打包），运行期 numpy 从这里取；pyannote 3.1.1
+# 仍在用 np.NaN，NumPy 2 已删除该别名，这里一旦给 2.x 就会在 import 期炸掉 OverlapDetectEngine。
 annotated-types==0.8.0
 audioread==3.1.0
 certifi==2026.7.22
@@ -18,7 +21,7 @@ llvmlite==0.50.0
 msgpack==1.2.3
 narwhals==2.27.1
 numba==0.68.0
-numpy==2.4.6
+numpy==1.26.4
 packaging==26.3
 pillow==13.0.0
 platformdirs==4.13.5
