@@ -8,6 +8,7 @@ import abc
 import contextlib
 import logging
 import os
+import sys
 import threading
 import time
 from contextlib import AbstractContextManager, nullcontext
@@ -301,6 +302,13 @@ class BaseModel(_SubprocessInferMixin, _ConcurrentMixin, Generic[_R], abc.ABC):
                     h.removeFilter(tf_filter)
             elapsed = time.perf_counter() - t0
             if not self.MULTI_STAGE:
+                if not ok:
+                    # 只记「载入失败」时第三方库吞掉的真因完全不可见（例：ClearVoice 缺权重时
+                    # snapshot_download 被离线模式拒绝 → 裸 except → 构造“成功”但模型为空）。
+                    # 原因单独记一条 ERROR，用户可见消息保持简短。
+                    err = sys.exc_info()[1]
+                    if err is not None:
+                        logger.error("载入失败原因 %s: %r", eng, err, extra={'layer': "ENGINES", 'component': eng, 'phase': "load:fail"})
                 logger.info("%s,耗时 %.2f 秒 device=%s source=%s cache=%s", "载入完成" if ok else "载入失败", elapsed, device_label, self._model_source or "unset", self._model_cache_path or "unset", extra={'layer': "ENGINES", 'component': eng, 'phase': "load:finish" if ok else "load:fail"})
 
     @abc.abstractmethod

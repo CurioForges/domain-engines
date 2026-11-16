@@ -301,7 +301,7 @@ _T = TypeVar("_T")
 
 
 def load_local_first(load: Callable[[], _T], *, fetch: Optional[Callable[[], Any]] = None,
-                     desc: str = "") -> _T:
+                     desc: str = "", verify: Optional[Callable[[_T], None]] = None) -> _T:
     """引擎权重载入**唯一入口**:先纯本地载入;本地载入失败才兜底下载再载。
 
     1. ``hf_offline()`` 下调 ``load()``——本地齐全则零联网成功,断网/网络抖动都不影响;
@@ -316,7 +316,12 @@ def load_local_first(load: Callable[[], _T], *, fetch: Optional[Callable[[], Any
     """
     try:
         with hf_offline():
-            return load()
+            value = load()
+            # 上游库可能「静默失败」：构造成功但模型为空（ClearVoice 缺权重时就是这样）。
+            # verify 不通过就当作本地失败，交给下面的兜底逻辑。
+            if verify is not None:
+                verify(value)
+            return value
     except Exception as exc:  # noqa: BLE001 — 本地缺/残/坏 → 兜底下载
         local_err = repr(exc)
         logger.warning("本地载入失败,兜底下载后重载 %s: %s", desc, local_err, extra={'layer': "ENGINES", 'component': "ModelFetch"})
@@ -326,7 +331,10 @@ def load_local_first(load: Callable[[], _T], *, fetch: Optional[Callable[[], Any
     try:
         if fetch is not None:
             fetch()
-        return load()
+        value = load()
+        if verify is not None:
+            verify(value)
+        return value
     except Exception as fetch_exc:  # noqa: BLE001
         raise RuntimeError(
             f"{desc or '模型'} 载入失败:本地载入失败({local_err});"

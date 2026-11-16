@@ -147,6 +147,7 @@ class SpeechSeparationEngine(BaseModel):
         # (复用现有权重、不散落到各变体 CWD)。CWD 恰为权重根父目录时(本地/CWD==models_dir)自动跳过。
         _shared = (models_dir() / self._MODEL_NAME).resolve()
         _local = (Path("checkpoints") / self._MODEL_NAME).absolute()
+        self._ensure_weights(_shared)      # 权重必须先到位：见 _ensure_weights 里的说明
         if _local != _shared:
             _shared.mkdir(parents=True, exist_ok=True)
             _local.parent.mkdir(parents=True, exist_ok=True)
@@ -159,11 +160,20 @@ class SpeechSeparationEngine(BaseModel):
             elif not _local.exists():
                 os.symlink(_shared, _local)
             elif _local.resolve() != _shared:
-                raise RuntimeError(f'ClearVoice 权重目录与共享根不一致: {_local} → {_local.resolve()}')
+                if _local.is_dir() and not any(_local.iterdir()):
+                    # 上次失败可能留下一个空目录（ClearVoice 会先 makedirs）。空目录是"没权重"，
+                    # 不是"配置冲突"——清掉重建链接，别让它把引擎永久卡死。
+                    _local.rmdir()
+                    os.symlink(_shared, _local)
+                    logger.info('清理空的权重残留目录并重建链接 %s → %s', _local, _shared, extra={'layer': 'ENGINES', 'component': 'SpeechSeparationEngine'})
+                else:
+                    raise RuntimeError(f'ClearVoice 权重目录与共享根不一致: {_local} → {_local.resolve()}')
 
         # 本地优先:检查点齐则离线构造;缺/坏才联网构造(ClearVoice 构造内自行 snapshot_download 补齐)
         self.model = load_local_first(
             lambda: ClearVoice(task="speech_separation", model_names=[self._MODEL_NAME]),
+            fetch=lambda: self._ensure_weights(_shared, force=True),
+            verify=self._verify_loaded,
             desc=f"ClearVoice {self._MODEL_NAME}")
         # ClearVoice 自己靠 `nvidia-smi`(get_free_gpu)选卡:systemd 服务 PATH 不含 WSL 的
         # /usr/lib/wsl/lib 时找不到 nvidia-smi → 静默 return None → **退 CPU**(生产实测:GPU 0%、
@@ -184,6 +194,52 @@ class SpeechSeparationEngine(BaseModel):
             m.decode = types.MethodType(_decode, m)
         self._model_source     = f"clearvoice/{self._MODEL_NAME}"
         self._model_cache_path = str((models_dir() / "hf_cache").resolve())
+
+    # ── 权重 ──────────────────────────────────────────────────────────────────
+
+    _WEIGHT_MARKER = 'last_best_checkpoint'
+
+    def _ensure_weights(self, shared, *, force: bool = False) -> None:
+        """确保 ClearVoice 权重就位（这一步必须在 hf_offline() 之外做）。
+
+        为什么不能交给 ClearVoice 自己下载：它的 ``download_model`` 是
+
+            try:     snapshot_download(repo_id=..., local_dir=...)
+            except:  return False                      # 裸 except，真因丢弃
+
+        ``load_local_first`` 的本地尝试跑在 ``hf_offline()`` 里，离线模式下 snapshot_download
+        直接被拒 → 上面吞掉 → ``load_model`` 只 print 一行 warning 就 return，构造"成功"但模型
+        为空；于是上层认为本地载入成功，联网兜底永远轮不到。所以下载由我们显式做，失败要带原因。
+        """
+        from pathlib import Path
+
+        shared = Path(shared)
+        shared.mkdir(parents=True, exist_ok=True)
+        marker = shared / self._WEIGHT_MARKER
+        if marker.is_file() and not force:
+            return
+        from huggingface_hub import snapshot_download
+        logger.info('下载权重 %s → %s', self._MODEL_NAME, shared,
+                    extra={'layer': 'ENGINES', 'component': 'SpeechSeparationEngine'})
+        try:
+            snapshot_download(repo_id=f'alibabasglab/{self._MODEL_NAME}', local_dir=str(shared))
+        except Exception as exc:  # noqa: BLE001 — 下载失败要给可执行的提示
+            raise RuntimeError(
+                f'ClearVoice {self._MODEL_NAME} 权重下载失败: {exc!r}；权重根 {shared}。'
+                f'可联网手动补齐：snapshot_download(repo_id="alibabasglab/{self._MODEL_NAME}", '
+                f'local_dir=r"{shared}")') from exc
+        if not marker.is_file():
+            raise RuntimeError(f'ClearVoice {self._MODEL_NAME} 权重不完整：下载后仍缺 {marker}')
+
+    @staticmethod
+    def _verify_loaded(model) -> None:
+        """构造"成功"不等于权重在：ClearVoice 缺权重时会静默返回空模型。"""
+        models = getattr(model, 'models', None)
+        if not models:
+            raise RuntimeError('ClearVoice 返回空模型列表（权重未载入）')
+        inner = getattr(models[0], 'model', None)
+        if inner is None:
+            raise RuntimeError('ClearVoice 模型对象未载入权重')
 
     # ── 推理 ──────────────────────────────────────────────────────────────────
 
