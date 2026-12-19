@@ -250,7 +250,7 @@ def _kind_news(spec: dict) -> str:
     out = []
     if tag:
         out.append(_fly(f'<div class="tag">{_html.escape(tag)}</div>', 0.0, "down"))
-    img_src = image if image.startswith(("http://", "https://")) else Path(image).resolve().as_uri()
+    img_src = image if image.lower().startswith(("http://", "https://")) else Path(image).resolve().as_uri()
     img_html = (_fly(f'<div class="pic"><img src="{_html.escape(img_src)}"></div>',
                      0.20, "right", "right") if image else '<div class="pic"></div>')
     out.append(

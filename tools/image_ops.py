@@ -1,6 +1,7 @@
 """General image conversion and export, backed by the existing implementations."""
 from pathlib import Path
 from domains.engines.media.ffmpeg_tools import FfmpegTools
+from domains.engines.media.ffmpeg_tool import resolve_output_format
 
 
 def image_tool(operation,source,output,seek=0,width=None,height=None,output_format=None):
@@ -14,7 +15,7 @@ def image_tool(operation,source,output,seek=0,width=None,height=None,output_form
         with Image.open(source) as image:
             if image.size!=(width,height):image=image.resize((width,height),Image.Resampling.LANCZOS)
             pil_format = {'MJPEG': 'JPEG', 'JPG': 'JPEG', 'JPEG': 'JPEG',
-                          'PNG': 'PNG', 'WEBP': 'WEBP'}.get((output_format or 'JPEG').upper(), 'JPEG')
+                          'PNG': 'PNG', 'WEBP': 'WEBP'}.get(resolve_output_format(output, output_format, 'jpeg').upper(), 'JPEG')
             flatten_rgba(image).save(output, pil_format, quality=95)
     else:raise ValueError(f'未知图像操作: {operation}')
     return {'path':str(output)}

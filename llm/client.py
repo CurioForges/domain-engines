@@ -42,18 +42,14 @@ def endpoint(host):
 
 
 def _image_url(value):
-    if isinstance(value, str) and value.startswith(('data:', 'http://', 'https://')):
+    if isinstance(value, str) and value.lower().startswith(('data:', 'http://', 'https://')):
         return value
     mime = None
-    if isinstance(value, (str, Path)):
-        try:
-            path = Path(value)
-            if path.is_file():
-                mime = mimetypes.guess_type(path.name)[0]
-                value = path.read_bytes()
-        except OSError:
-            pass  # A base64 payload is not a filesystem path.
-    raw = value if isinstance(value, bytes) else base64.b64decode(str(value), validate=True)
+    if isinstance(value, Path):
+        mime = mimetypes.guess_type(value.name)[0]
+        raw = value.read_bytes()
+    else:
+        raw = value if isinstance(value, bytes) else base64.b64decode(value, validate=True)
     if mime is None:
         mime = ('image/jpeg' if raw.startswith(b'\xff\xd8') else
                 'image/gif' if raw.startswith(b'GIF8') else
@@ -275,6 +271,14 @@ class LLMClient:
     def chat(self, model, messages, *, options=None, think=True, stream=False):
         options = options or {}
         if self.native:
+            messages = [
+                {**message, 'images': [
+                    base64.b64decode(image, validate=True)
+                    if isinstance(image, str) and not image.lower().startswith(('http://', 'https://', 'data:'))
+                    else image
+                    for image in message['images']
+                ]} if message.get('images') else message for message in messages
+            ]
             response = self._native_call(self._client.chat, model=model, messages=messages,
                                          options=options, think=think, stream=stream)
             if not stream:

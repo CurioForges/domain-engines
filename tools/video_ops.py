@@ -1,6 +1,7 @@
 """General video tools; timeline planning belongs to callers."""
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
+from pathlib import Path
 
 from domains.engines.media.ffmpeg_tools import FfmpegTools
 from domains.engines.media.ffmpeg_tool import FfmpegTool
@@ -27,9 +28,14 @@ def extract_video_slice(source,output,span,reencode=False,output_format=None):
     return {'path':str(output)}
 
 
-def concat_videos(concat_list_path,output_path,progress_key='',progress_total=0,output_format=None):
-    FfmpegTools.concat_videos(concat_list_path,output_path,progress_key=progress_key,progress_total=progress_total,output_format=output_format)
-    return {'path':str(output_path)}
+def concat_videos(clips, output_path, progress_key='', progress_total=0, output_format=None):
+    # Only SDK-resolved paths enter the concat demuxer manifest.
+    manifest = Path(output_path).with_suffix('.ffconcat')
+    entries = [Path(clip).as_posix().replace("'", "'\\''") for clip in clips]
+    manifest.write_text("".join(f"file '{entry}'\n" for entry in entries), encoding='utf-8')
+    FfmpegTools.concat_videos(manifest, output_path, progress_key=progress_key,
+                             progress_total=progress_total, output_format=output_format)
+    return {'path': str(output_path)}
 
 
 def compress_videos(items):

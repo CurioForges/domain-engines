@@ -86,4 +86,6 @@
 
 ## 视频源探测
 
-新建任务输入使用 `engines.probe_source`：只读探测远端单视频URL或服务器本地视频，复用本域采集设置，不下载媒体、不调用模型、不占重推理锁。完整输入/结果/错误契约见 [SOURCE_PROBE.md](docs/SOURCE_PROBE.md)。
+新建任务输入使用 `engines.probe_source`：只读探测远端单视频 URL 或本地 C4 视频对象，复用本域采集设置，不下载媒体、不调用模型、不占重推理锁。完整输入/结果/错误契约见 [SOURCE_PROBE.md](docs/SOURCE_PROBE.md)。
+
+公开处理器的 C4 文件字段、批量示例与调用方迁移清单见 [C4 文件契约](docs/plans/c4-file-contracts.md)。

@@ -9,8 +9,9 @@ from uuid import uuid4
 
 
 class EngineData:
-    def __init__(self, root, input_root=None):
+    def __init__(self, root, input_root=None, *, resolved_by_host=False):
         self.root = Path(root).resolve()
+        self.resolved_by_host = resolved_by_host
         self.input_root = Path(input_root).resolve() if input_root is not None else self.root
 
     def new_file(self, suffix):
@@ -74,9 +75,11 @@ class EngineData:
         if value.get('version') != 1:
             raise ValueError('不支持的引擎数据版本')
         path = Path(value['path']).resolve()
-        if not (path.is_relative_to(self.root) or path.is_relative_to(self.input_root)):
+        if not (self.resolved_by_host or path.is_relative_to(self.root) or path.is_relative_to(self.input_root)):
             raise ValueError('引擎数据引用必须指向本域或消息来源域的授权产物目录')
         kind = value['$engine_data']
+        if kind == 'llm-image' and self.resolved_by_host:
+            return path
         if kind == 'image':
             from PIL import Image
             with Image.open(path) as image:

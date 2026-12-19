@@ -6,7 +6,6 @@ import contextlib
 import json
 import logging
 import os
-from pathlib import Path
 
 logger = logging.getLogger(__name__)
 import signal
@@ -55,7 +54,8 @@ def main():
     from domains.engines.execution.message_data import EngineData
     from domains.engines.environments.profiles import PROJECT_ROOT
     catalog = discover()
-    codec = EngineData(PROJECT_ROOT / 'engine-artifacts', PROJECT_ROOT / 'pipelines-artifacts')
+    # Native input paths in this private IPC have already been resolved by the host.
+    codec = EngineData(PROJECT_ROOT / 'engine-artifacts', resolved_by_host=True)
     engine = None
 
     def progress(done, total):
@@ -103,8 +103,6 @@ def main():
                         from domains.engines.base.ipc import set_identity
                         set_identity(cls.__name__)
                         logger.info('执行进程就绪 engine=%s pid=%s', cls.__name__, os.getpid())
-                        # Input authority is selected by the parent from the message sender.
-                        codec.input_root = Path(request.get('input_root') or codec.root).resolve()
                         engine = cls(**codec.decode(request.get('init', {})))
                         engine._in_worker = True
                         engine.__enter__()
@@ -120,7 +118,6 @@ def main():
                     elif operation == 'map_concurrent':
                         prepare(request.get('settings', {}))
                         cls = resolve(request['engine'])
-                        codec.input_root = Path(request.get('input_root') or codec.root).resolve()
                         from domains.engines.execution.batch_results import call_inference, collect_inference
                         result = codec.encode(cls.map_concurrent(codec.decode(request['items']),
                             work=collect_inference if request.get('collect_errors') else call_inference,
@@ -133,7 +130,6 @@ def main():
                         module = request['module']
                         if module not in modules or request['operation'].startswith('_'):
                             raise ValueError('未知执行工具')
-                        codec.input_root = Path(request.get('input_root') or codec.root).resolve()
                         function = getattr(importlib.import_module('domains.engines.tools.' + module), request['operation'])
                         result = codec.encode(function(**codec.decode(request.get('kwargs', {}))))
                     elif operation == 'unload':

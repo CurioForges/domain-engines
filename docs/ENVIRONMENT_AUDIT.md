@@ -153,7 +153,7 @@
 
 ### 消息数据与工具
 
-- `message_data.EngineData.encode/decode` 会在调用方导入 Torch、NumPy、PIL。大对象转换、文件读写应在生产/消费 worker 内完成；宿主只校验和转发 JSON、路径引用及元数据。保持现有对外 `$engine_data` 消息形状，不把 Tensor/ndarray/PIL 或实例 pickle 回宿主。
+- `message_data.EngineData.encode/decode` 会在调用方导入 Torch、NumPy、PIL。大对象转换、文件读写应在生产/消费 worker 内完成；宿主只校验和转发 JSON、路径引用及元数据。对外 `$engine_data` 负载以 C4 `owner/virtual_path` 标识文件，原生路径仅用于私有 worker IPC，不把 Tensor/ndarray/PIL 或实例 pickle 回宿主。
 - `_audio_tool` 当前在宿主线程调用音视频函数；改为工具 worker。
 - `best_device`、`reclaim_memory` 中的 Torch 路径只能在 worker 使用；宿主显存查询用已有 nvidia-smi 路径，失败显式报告，不能为查设备再次 import Torch。
 - 清理、异常、取消、批量执行等冷门分支也必须遵守同样边界。

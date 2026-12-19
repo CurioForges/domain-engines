@@ -61,36 +61,19 @@ def normalize_video(input_path, output_path, output_format=None):
     return {'path': str(FfmpegTools.normalize_source_to_sdr8(Path(input_path), Path(output_path), output_format=output_format))}
 
 
-def ingest_video(url, output_dir=None, config=None, outputs=None, output_formats=None):
+def ingest_video(url, output_dir, config=None, outputs=None, output_formats=None):
     import shutil
-    import tempfile
     from dataclasses import asdict
     from domains.engines.media.youtube_ingest import YouTubeIngest, IngestConfig
-    temp_work = output_dir is None
-    if temp_work:
-        import os
-        root = Path(os.environ.get('ATELIER_ROOT') or Path.cwd()).resolve()
-        work = root / 'data' / '.work'
-        work.mkdir(parents=True, exist_ok=True)
-        output_dir = tempfile.mkdtemp(prefix='ingest-', dir=str(work))
+
     meta, video, cover = YouTubeIngest(IngestConfig(**(config or {}))).ingest(url, Path(output_dir))
-    video_path = Path(video)
-    cover_path = Path(cover) if cover else None
-    if outputs:
-        if 'video' in outputs:
-            dst = Path(outputs['video'])
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.move(str(video_path), str(dst))
-            video_path = dst
-        if cover_path is not None and 'cover' in outputs:
-            dst = Path(outputs['cover'])
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.move(str(cover_path), str(dst))
-            cover_path = dst
-    if temp_work:
-        shutil.rmtree(output_dir, ignore_errors=True)
-    return {'metadata': asdict(meta), 'video': str(video_path),
-            'cover': str(cover_path) if cover_path else None}
+    result = {'metadata': asdict(meta)}
+    for role, source in (('video', video), ('cover', cover)):
+        destination = (outputs or {}).get(role)
+        if source and destination:
+            shutil.move(str(source), destination)
+        result[role] = (destination or str(source)) if source else None
+    return result
 
 
 def probe_media(path):
@@ -105,5 +88,5 @@ def mux_media(video_path, audio_path, output_path, progress_key='', progress_tot
                                         progress_key=progress_key, progress_total=progress_total,
                                         output_format=output_format)
     if isinstance(result, dict):
-        result['path'] = str(output_path)
+        result.update(path=str(output_path), output=str(output_path))
     return result

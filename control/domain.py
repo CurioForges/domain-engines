@@ -19,9 +19,12 @@ from domains.engines.execution.tool_worker import ToolWorker
 from domains.engines.execution.service_worker import SERVICE_ENGINES, ServiceWorker
 from domains.engines.execution.cancellation import Cancellation, ExecutionCancelled, execution_slot
 from domains.engines.control.catalog import discover
-from domains.engines.handler_contracts import FIXED, engine_contract
+from domains.engines.base.c4_media import MediaCall, reference, resolve_input
+from domains.engines.handler_contracts import (
+    C4_ENGINES, ENGINE_INIT, ENGINE_RESULTS, FIXED,
+    engine_contract, inference_fields, obj,
+)
 from domains.engines.control import environment_plan
-from domains.engines.execution.message_data import EngineData
 
 
 EngineCancelled = ExecutionCancelled
@@ -115,9 +118,6 @@ class EngineDomain:
         BaseModel.sdk = self.sdk           # 模型池/子进程中继线程用它把记录交回内核
         self.capability_publisher = None
         self.settings_locations = {}
-        from domains.engines.environments.profiles import PROJECT_ROOT
-        self.project_root = PROJECT_ROOT
-        self.data = EngineData(self.project_root / 'engine-artifacts')
         for name, contract in FIXED.items():
             fn = self.media_metadata if name == 'FfmpegTool' else getattr(self, name)
             self.sdk.handler(name, contract)(fn)
@@ -132,15 +132,22 @@ class EngineDomain:
             log=lambda message: self.sdk.logger.info(message, layer='ENGINES', component='ServiceWorker'))
 
     async def probe_source(self, msg):
-        """只读探测单个视频来源。data={source:string}；返回ok/kind/source/title/thumbnail/duration/video或error，不下载媒体。"""
+        """只读探测单个 HTTP(S) 视频 URL 或 C4 视频对象，不下载媒体。"""
         if not self.ready or self.stopping:
             raise RuntimeError('引擎域未就绪或正在关闭')
         source = msg.data.get('source')
-        if not isinstance(source, str) or not source.strip() or len(source) > 8192 or '\x00' in source:
-            raise ValueError('source 必须是非空视频URL或服务器本地路径（最多8192字符）')
-        source = source.strip()
-        # 独立 CPU 元数据 worker 池：不与模型执行锁互斥，也不限制并发。
-        config = await self.settings('ingest') if source.lower().startswith(('http://', 'https://')) else {}
+        if isinstance(source, str):
+            source = source.strip()
+            if not source.lower().startswith(('http://', 'https://')) or len(source) > 8192 or '\x00' in source:
+                raise ValueError('source 须为 HTTP(S) 视频 URL 或 C4 对象')
+            native = source
+            config = await self.settings('ingest')
+            local = False
+        else:
+            native = (await resolve_input(self.sdk, source))["physical_path"]
+            source = reference(source)
+            config = {}
+            local = True
         runtime_settings = await self.settings('general')
         cancelled = Cancellation()
         entry = {'source': msg.source_domain, 'cancel': cancelled,
@@ -153,14 +160,19 @@ class EngineDomain:
         def run():
             return self.tool_worker.call(
                 runtime_settings, cancelled.is_set,
-                lambda event: None, call_id, 'source_probe', 'probe_source',
-                {'source': source, 'config': config}, None)
+                lambda event: None, call_id, 'source_probe', 'local' if local else 'probe_source',
+                {'source': native} if local else {'source': native, 'config': config}, None)
 
         work = asyncio.create_task(asyncio.to_thread(run))
         try:
-            return await asyncio.shield(work)   # 不设墙钟；取消走 engines.cancel
+            result = await asyncio.shield(work)   # 不设墙钟；取消走 engines.cancel
+            if local:
+                result['source'] = source
+                if result.get('title_source') == 'filename':
+                    result['title'] = Path(source['virtual_path']).name
+            return result
         except WorkerCancelled:
-            return {'ok': False, 'kind': 'remote' if config or source.startswith(('http://', 'https://')) else 'local',
+            return {'ok': False, 'kind': 'local' if local else 'remote',
                     'source': source, 'error': {'code': 'CANCELLED', 'message': '视频来源探测已取消'}}
         finally:
             cancelled.set()
@@ -202,7 +214,7 @@ class EngineDomain:
         return await self._audio_tool(msg,'extract_video_slice',module='video_ops')
 
     async def concat_videos(self,msg):
-        """无损拼接 CFR 视频。kwargs: concat_list_path、output_path、progress_key、progress_total；返回 path。"""
+        """无损拼接 CFR 视频。kwargs: clips、output_path、progress_key、progress_total；返回 path。"""
         return await self._audio_tool(msg,'concat_videos',module='video_ops')
 
     async def _audio_tool(self,msg,operation,kwargs=None,module='audio_ops',*,runtime_settings=None):
@@ -213,26 +225,30 @@ class EngineDomain:
         entry.update(message_id=msg.message_id, logical_id=getattr(msg, 'logical_id', None))
         self.active[call_id]=entry
         status = 'failed'
+        media = MediaCall(self.sdk)
         try:
             await self._execution_stage(call_id, {'stage': 'queued', 'stage_at': time.time()})
             if entry['cancel'].is_set():raise EngineCancelled('调用已取消')
             if runtime_settings is None:
                 runtime_settings = await self.settings('general')
-            from domains.engines.base import c4_media
+            handler = 'FfmpegTool' if operation == 'media_metadata' else operation
+            contract = FIXED[handler]['messages'][0]
+            schema = contract['data_schema']
             call_kwargs = dict(msg.data.get('kwargs', {}) if kwargs is None else kwargs)
-            c4_outputs = {}
-            if c4_media.has_ref(call_kwargs):
-                call_kwargs, c4_outputs = await self._c4_prepare(operation, call_kwargs)
+            call_kwargs = await media.input(call_kwargs, schema['properties'].get('kwargs', schema))
+            if operation == 'ingest_video':
+                call_kwargs['output_dir'] = media.scratch()
             loop = asyncio.get_running_loop()
             def run():
                 return self.tool_worker.call(
                     runtime_settings, entry['cancel'].is_set, self._worker_events(call_id, loop),
-                    call_id, module, operation, call_kwargs,
-                    str(self.project_root / 'pipelines-artifacts')
-                        if msg.source_domain == 'pipelines' else str(self.data.root))
+                    call_id, module, operation, call_kwargs, None)
             output = await self._run_worker(run, entry)
-            if c4_outputs:
-                output = await self._c4_finalize(output, c4_outputs)
+            if operation == 'normalize_video' and output['path'] == call_kwargs['input_path']:
+                # The existing SDR fast path returns the source without producing an output.
+                output = {'path': reference(msg.data['kwargs']['input_path'])}
+            else:
+                output = await media.result(output, contract['result_schema'])
             status = 'succeeded'
             return output
         except BaseException as exc:
@@ -250,136 +266,7 @@ class EngineDomain:
                                                        'stage_at': time.time()})
             finally:
                 self.active.pop(call_id,None)
-
-    # ── C4 文件对象桥（B2）───────────────────────────────────────────────
-    _C4_INPUT_KEYS = ('input_path', 'path', 'source', 'video_path', 'image_path',
-                      'audio', 'audio_path', 'source_audio', 'concat_list_path', 'input_data',
-                      'image', 'mixture', 'video', 'wav', 'audio_file',
-                      'reference_audio', 'emotion_audio')
-    _C4_OUTPUT_KEYS = ('output_path', 'output')
-    _C4_REF_OUTPUT_OPS = {'extract_audio', 'extract_audio_segment', 'concat_audio', 'mix_stems',
-                         'fit_audio_duration', 'normalize_video', 'extract_video_slice',
-                         'concat_videos', 'mux_media', 'retime_video_batch', 'compress_videos',
-                         'DemucsEngine', 'image_tool', 'RifeEngine', 'TextEraseEngine',
-                         'IndexTTSEngine', 'SpeechSeparationEngine', 'ImageGenEngine', 'SlideEngine',
-                         'ingest_video'}
-
-    async def _c4_prepare(self, operation, kwargs):
-        """把 kwargs 里的文件引用解析成原生路径；输出引用先建对象并给显式格式。"""
-        from domains.engines.base import c4_media
-        clean = dict(kwargs)
-        outputs = {}
-        for key in self._C4_INPUT_KEYS:
-            if c4_media.is_ref(clean.get(key)):
-                clean[key] = (await c4_media.resolve_input(self.sdk, clean[key])).physical_path
-        for key in ('chunks', 'stems', 'audio', 'images'):
-            value = clean.get(key)
-            if isinstance(value, (list, tuple)) and any(c4_media.is_ref(x) for x in value):
-                clean[key] = [(await c4_media.resolve_input(self.sdk, x)).physical_path for x in value]
-        for key in self._C4_OUTPUT_KEYS:
-            value = clean.get(key)
-            if not c4_media.is_ref(value):
-                continue
-            resolved = await self._c4_output(operation, value)
-            clean[key] = resolved.physical_path
-            if resolved.format:
-                clean.setdefault('output_format', resolved.format)
-            outputs[resolved.physical_path] = resolved
-        outputs_map = clean.get('outputs')
-        if isinstance(outputs_map, dict):
-            resolved_outputs = {}
-            formats = {}
-            for name, ref in outputs_map.items():
-                if not c4_media.is_ref(ref):
-                    resolved_outputs[name] = ref
-                    continue
-                resolved = await self._c4_output(operation, ref)
-                resolved_outputs[name] = resolved.physical_path
-                if resolved.format:
-                    formats[name] = resolved.format
-                outputs[resolved.physical_path] = resolved
-            if formats:
-                if len(set(formats.values())) == 1:
-                    clean.setdefault('output_format', next(iter(formats.values())))
-                else:
-                    clean.setdefault('output_formats', formats)
-            clean['outputs'] = resolved_outputs
-        output_paths = clean.get('output_paths')
-        if isinstance(output_paths, (list, tuple)) and any(c4_media.is_ref(x) for x in output_paths):
-            resolved_list = []
-            for ref in output_paths:
-                if not c4_media.is_ref(ref):
-                    resolved_list.append(ref)
-                    continue
-                resolved = await self._c4_output(operation, ref)
-                resolved_list.append(resolved.physical_path)
-                outputs[resolved.physical_path] = resolved
-                if resolved.format:
-                    clean.setdefault('output_format', resolved.format)
-            clean['output_paths'] = resolved_list
-        for key in ('segments', 'items'):
-            value = clean.get(key)
-            if not isinstance(value, list):
-                continue
-            items = []
-            for item in value:
-                if not isinstance(item, dict):
-                    items.append(item)
-                    continue
-                item = dict(item)
-                if c4_media.is_ref(item.get('source')):
-                    item['source'] = (await c4_media.resolve_input(self.sdk, item['source'])).physical_path
-                if c4_media.is_ref(item.get('output')):
-                    resolved = await self._c4_output(operation, item['output'])
-                    item['output'] = resolved.physical_path
-                    if resolved.format:
-                        item['output_format'] = resolved.format
-                    outputs[resolved.physical_path] = resolved
-                items.append(item)
-            clean[key] = items
-
-        async def walk(value):
-            # 兜底：任何残留的文件对象引用都当作输入解析（输出引用上面已换成物理路径）
-            if c4_media.is_ref(value):
-                return (await c4_media.resolve_input(self.sdk, value)).physical_path
-            if isinstance(value, dict):
-                return {key: await walk(item) for key, item in value.items()}
-            if isinstance(value, list):
-                return [await walk(item) for item in value]
-            if isinstance(value, tuple):
-                return tuple([await walk(item) for item in value])
-            return value
-
-        clean = await walk(clean)
-        return clean, outputs
-
-    async def _c4_output(self, operation, ref):
-        from domains.engines.base import c4_media
-        if operation not in self._C4_REF_OUTPUT_OPS:
-            raise ValueError(f'{operation} 尚未接入 C4 输出引用（先传原生路径）')
-        return await c4_media.create_output(self.sdk, ref['owner'], ref['virtual_path'])
-
-    async def _c4_finalize(self, output, outputs):
-        """工具写完后刷新对象元数据，把结果里的原生路径换成文件对象。"""
-        from domains.engines.base import c4_media
-        if not outputs:
-            return output
-        mapping = {}
-        for physical, resolved in outputs.items():
-            mapping[physical] = await c4_media.finish_output(self.sdk, resolved)
-
-        def walk(value):
-            if isinstance(value, str):
-                return mapping.get(value, value)
-            if isinstance(value, dict):
-                return {item_key: walk(item_value) for item_key, item_value in value.items()}
-            if isinstance(value, list):
-                return [walk(item) for item in value]
-            if isinstance(value, tuple):
-                return tuple(walk(item) for item in value)
-            return value
-
-        return walk(output)
+                media.close()
 
     async def extract_audio(self,msg):
         """提取真实 PCM 音轨。data.kwargs: {input_path, output_path}；返回 {path}。"""
@@ -473,14 +360,14 @@ class EngineDomain:
         return await self._audio_tool(msg,'translate_terms',kwargs,module='llm_ops')
 
     async def ingest_video(self,msg):
-        """yt-dlp 采集视频、封面和元数据。kwargs: url、output_dir。配置由 Web 域统一保存。"""
+        """yt-dlp 采集视频、封面和元数据。kwargs: url、outputs。配置由 Web 域统一保存。"""
         kwargs=dict(msg.data.get('kwargs',{}))
         if 'config' in kwargs:raise ValueError('采集配置由引擎域管理')
         kwargs['config']=await self.settings('ingest')
         return await self._audio_tool(msg,'ingest_video',kwargs)
 
     async def media_metadata(self,msg):
-        """读取视频宽高，复用本域原 FfmpegTool；与模型调用共享串行执行锁。data: {path: 视频路径}。"""
+        """读取视频宽高，复用本域原 FfmpegTool；与模型调用共享串行执行锁。data: {path: C4 视频对象}。"""
         return await self._audio_tool(msg, 'media_metadata', {'path': msg.data['path']}, module='worker_tools')
 
     async def _run_worker(self, run, entry):
@@ -729,7 +616,12 @@ class EngineDomain:
             result.update(self._slot_snapshot())
             return result
         if 'job_id' in data:
-            return {'invocations': await self.records(filter={'job_id': data['job_id']})}
+            records = await self.records(filter={'job_id': data['job_id']})
+            return {'invocations': [
+                {key: value for key, value in record.items() if key != 'output'}
+                if record.get('engine') in C4_ENGINES and not record.get('c4_files') else record
+                for record in records
+            ]}
         return self._slot_snapshot()
 
     def _plan_log(self, level, text):
@@ -1151,37 +1043,11 @@ class EngineDomain:
                     raise ValueError('batch 项的 args 必须是数组、kwargs 必须是对象')
         elif items is not None:
             raise ValueError('只有 batch 操作接受 items')
-        fingerprint = hashlib.sha256(json.dumps([declaration.handler, mode, init, args, kwargs, items, collect_errors, progress],
-                                                sort_keys=True, allow_nan=False).encode()).hexdigest()
-        # 管线传参用引擎数据引用（$engine_data）表达图片/数组：先还原成真实对象，
-        # 否则下面给 worker 重新编码时会撞上"保留字段"校验。
-        codec = self._codec()
-        try:
-            init, args, kwargs = codec.decode(init), codec.decode(args), codec.decode(kwargs)
-            if items is not None:
-                items = codec.decode(items)
-        except Exception as exc:  # noqa: BLE001
-            raise ValueError(f'引擎参数中的数据引用无法解析: {exc}') from exc
-        from domains.engines.base import c4_media
-        c4_outputs = {}
-        if c4_media.has_ref(kwargs):
-            kwargs, c4_outputs = await self._c4_prepare(declaration.handler, kwargs)
-        if isinstance(items, list) and any(
-                isinstance(item, dict) and c4_media.has_ref(item.get('kwargs') or {})
-                for item in items):
-            prepared_items = []
-            for item in items:
-                entry = dict(item)
-                item_kwargs = entry.get('kwargs') or {}
-                if c4_media.has_ref(item_kwargs):
-                    entry['kwargs'], extra = await self._c4_prepare(
-                        declaration.handler, dict(item_kwargs))
-                    c4_outputs.update(extra)
-                prepared_items.append(entry)
-            items = prepared_items
-
-        async def c4_finish(value):
-            return await self._c4_finalize(value, c4_outputs) if c4_outputs else value
+        name = declaration.handler
+        request = [name, mode, init, args, kwargs, items, collect_errors, progress]
+        if name in C4_ENGINES:
+            request.append('c4-files')
+        fingerprint = hashlib.sha256(json.dumps(request, sort_keys=True, allow_nan=False).encode()).hexdigest()
 
         entry = {'cancel': Cancellation(), 'engine': declaration.handler, 'status': 'queued',
                  'source': msg.source_domain, 'message_id': msg.message_id,
@@ -1189,6 +1055,7 @@ class EngineDomain:
                  'log_state': {'component': declaration.handler}}
         self.active[call_id] = entry  # Reserve before any await, including storage I/O.
         record = None
+        media = MediaCall(self.sdk)
         try:
             runtime_settings = await self.settings('general')
             settings = {key: value for key, value in runtime_settings.items()
@@ -1202,11 +1069,21 @@ class EngineDomain:
                 if old[0]['status'] == 'succeeded':
                     return old[0]['output']
                 raise ValueError('该业务调用已终止，重试请使用新 call_id')
+            init = await media.input(init, ENGINE_INIT.get(name))
+            call_schema = obj(inference_fields(name))
+            if mode == 'batch':
+                items = [await self._prepare_inference(media, name, item, call_schema) for item in items]
+            else:
+                call = await self._prepare_inference(media, name, {'args': args, 'kwargs': kwargs}, call_schema)
+                args, kwargs = call['args'], call['kwargs']
+
             record = {key: data[key] for key in ('job_id', 'attempt', 'step') if key in data}
             record.update(call_id=call_id, engine=declaration.handler, request_hash=fingerprint,
                           status='queued', message_id=msg.message_id, logical_id=getattr(msg, 'logical_id', None),
                           source_domain=msg.source_domain, queued_at=time.time(), domain_pid=os.getpid())
             record.update(op=mode, batch_size=len(items) if mode == 'batch' else 1)
+            if name in C4_ENGINES:
+                record['c4_files'] = True
             record.update(stage='queued', stage_at=record['queued_at'])
             await self.save(call_id, record)
             await self._execution_stage(call_id, {'stage': 'queued', 'stage_at': record['queued_at']}, record)
@@ -1265,10 +1142,7 @@ class EngineDomain:
 
                 def run():
                     event = self._worker_events(call_id, loop, record, on_progress)
-                    codec = self._codec()
-                    common = {'engine': declaration.name, 'init': codec.encode(init), 'settings': settings,
-                        'input_root': str(self.project_root / 'pipelines-artifacts')
-                            if msg.source_domain == 'pipelines' else str(self.data.root)}
+                    common = {'engine': declaration.name, 'init': init, 'settings': settings}
                     if mode == 'session':
                         # 会话模式:槽位与 worker 由 load 持有,这里只发推理,不卸载。
                         # 每个 infer 切换 call_id,让 worker 内部日志挂到当前调用卡。
@@ -1278,7 +1152,7 @@ class EngineDomain:
                             try:
                                 output = session.worker.request(
                                     'infer', call_id=call_id,
-                                    args=codec.encode(args), kwargs=codec.encode(kwargs))
+                                    args=args, kwargs=kwargs)
                             finally:
                                 session.current_call_id = session.load_call_id
                         json.dumps(output, allow_nan=False)
@@ -1291,10 +1165,10 @@ class EngineDomain:
                                 payload = [{'args': item.get('args', []), 'kwargs': item.get('kwargs', {})}
                                            for item in items]
                                 output = worker.request('map_concurrent', **common,
-                                    items=codec.encode(payload), collect_errors=collect_errors, auto_width=True)
+                                    items=payload, collect_errors=collect_errors, auto_width=True)
                             else:
                                 worker.request('open', **common)
-                                output = worker.request('infer', args=codec.encode(args), kwargs=codec.encode(kwargs))
+                                output = worker.request('infer', args=args, kwargs=kwargs)
                             try:
                                 worker.request('unload')   # 只卸载引擎，常驻进程继续复用
                             except Exception:
@@ -1312,17 +1186,27 @@ class EngineDomain:
                             payload = [{'args': item.get('args', []), 'kwargs': item.get('kwargs', {})}
                                        for item in items]
                             output = worker.request('map_concurrent', **common,
-                                items=codec.encode(payload), collect_errors=collect_errors, auto_width=True)
+                                items=payload, collect_errors=collect_errors, auto_width=True)
                         else:
                             worker.request('open', **common)
-                            output = worker.request('infer', args=codec.encode(args), kwargs=codec.encode(kwargs))
+                            output = worker.request('infer', args=args, kwargs=kwargs)
                         worker.finish()
                         json.dumps(output, allow_nan=False)
                         return output
 
                 output = await self._run_worker(run, entry)
+                result_schema = ENGINE_RESULTS.get(name)
+                if mode == 'batch':
+                    output = [
+                        ({**item, 'data': await media.result(item['data'], result_schema)}
+                         if item['ok'] else item) if collect_errors
+                        else await media.result(item, result_schema)
+                        for item in output
+                    ]
+                else:
+                    output = await media.result(output, result_schema)
                 record.update(status='succeeded', output=output)
-                return await c4_finish(output)
+                return output
         except BaseException as exc:
             if record is not None:
                 record.update(status='cancelled' if entry['cancel'].is_set() or isinstance(exc, asyncio.CancelledError)
@@ -1350,13 +1234,23 @@ class EngineDomain:
                     await self.save(call_id, record)
             finally:
                 self.active.pop(call_id, None)
+                media.close()
 
     # ── 会话模式(load / infer / unload)──────────────────────────────────────
 
-    def _codec(self):
-        if getattr(self, '_engine_codec', None) is None:
-            self._engine_codec = EngineData(self.project_root / 'engine-artifacts', self.project_root / 'pipelines-artifacts')
-        return self._engine_codec
+    @staticmethod
+    async def _prepare_inference(media, name, item, schema):
+        call = await media.input(item, schema)
+        if name in ('DemucsEngine', 'SpeechSeparationEngine', 'IndexTTSEngine'):
+            # Give each batch item an independent scratch location for implicit outputs.
+            args, kwargs = call.get('args', []), call.setdefault('kwargs', {})
+            index = 2 if name == 'IndexTTSEngine' else 1
+            if index < len(args):
+                if args[index] is None:
+                    args[index] = media.scratch()
+            elif kwargs.get('output_dir') is None:
+                kwargs['output_dir'] = media.scratch()
+        return call
 
     @staticmethod
     def _engine_settings(declaration, runtime_settings):
@@ -1379,6 +1273,7 @@ class EngineDomain:
         if not isinstance(init, dict):
             raise TypeError('init 必须是对象')
         system = _validate_system(data.get('system'))
+        init = await MediaCall(self.sdk).input(init, ENGINE_INIT.get(declaration.handler))
 
         def existing_reply(session):
             if system is not None and session.system is not None and system != session.system:
@@ -1428,11 +1323,8 @@ class EngineDomain:
                 worker = WorkerSession(declaration.env, cpu_only=declaration.cpu_only,
                     cancelled=lambda: False, on_event=on_event, call_id=call_id,
                     runtime_settings=runtime_settings)
-                codec = self._codec()
                 info = await asyncio.to_thread(worker.request, 'open', engine=declaration.name,
-                    init=codec.encode(init), settings=settings,
-                    input_root=str(self.project_root / 'pipelines-artifacts')
-                    if msg.source_domain == 'pipelines' else str(self.data.root))
+                    init=init, settings=settings)
                 session = _Session(key, declaration, worker, msg.source_domain, info,
                                    await self._owner_instance(msg.source_domain), system=system,
                                    load_call_id=call_id)

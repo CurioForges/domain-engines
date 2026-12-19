@@ -6,7 +6,7 @@
 
 线性注意力沿用 Transformers 的原生 delta-rule 算子，按原有 chunk 顺序分组运行并传递 recurrent state，降低完整历史预填充的临时张量峰值。截图、历史和文本输入保持完整；不改变权重精度。
 
-输入：`instruction`、`screenshot` / `screenshot_base64`、完整 `history`、`scale_factor`。
+输入：`instruction`、`screenshot`（C4 对象，历史帧同型） / `screenshot_base64`、完整 `history`、`scale_factor`。
 返回：原始 `prediction`、`nativeToolCalls`、`parsedPredictions`、`protocol`、模型版本及 `screenContext`。
 
 `protocol.py` 保留官方浏览器 `PROMPT` 和 `parse_action`，来源提交及 SHA-256 见 `provenance.json`。原生输出格式为 `<think>…</think><action>Click(point=(x,y))</action>`，浏览器坐标按官方 1000 空间归一化。推理历史保留每轮截图、任务正文、原始输出和实际执行反馈，不沿用示例程序只保留少量历史图片的选项。

@@ -14,7 +14,7 @@
         plan = d.infer(input_data={
             "brand": "科技日报·AI 简报", "date": "2026.07.04 · 星期六", "episode": 12,
             "items": [{"title": "...", "summary": "...", "source": "机器之心",
-                       "image": "可选路径", "numbers": [["5月",1.1],["6月",1.8]]}, ...],
+                       "image": "可选 C4 对象或 URL", "numbers": [["5月",1.1],["6月",1.8]]}, ...],
         })
     # plan = {"segments": [{"spec": {...SlideEngine input_data...},
     #                        "narration": "口播文本", "fly_out": bool}, ...]}
@@ -201,7 +201,7 @@ class DirectorEngine(BaseModel):
                 "index": (i, n),
             }
             if it.get("image"):
-                spec["image"] = str(it["image"])
+                spec["image"] = it["image"]
             if kind == "stat":
                 spec["stat"] = str(s.get("stat") or "").strip()
                 nums = it.get("numbers") or []          # data 只来自素材,防 LLM 编造

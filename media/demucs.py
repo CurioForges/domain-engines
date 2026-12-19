@@ -207,7 +207,6 @@ class DemucsEngine(BaseModel[dict[str, str]]):
         out_dir = Path(output_dir) if output_dir else path.parent / f"{path.stem}_stems"
         if outputs is None:
             out_dir.mkdir(parents=True, exist_ok=True)
-        fmt = (output_format or "WAV").upper()
         if outputs is not None:
             missing = set(self.model.sources) - set(outputs)
             if missing:
@@ -215,6 +214,7 @@ class DemucsEngine(BaseModel[dict[str, str]]):
         result: dict[str, str] = {}
         for i, stem in enumerate(self.model.sources):
             op = Path(outputs[stem]) if outputs is not None else out_dir / f"{path.stem}_{stem}.wav"
+            fmt = (output_format or op.suffix.lstrip(".") or "WAV").upper()
             sf.write(str(op), sources[i].cpu().numpy().T, sr, format=fmt)         # (ch,samples) → (samples,ch)
             if stem == "vocals":
                 self._apply_vocals_gate(op)

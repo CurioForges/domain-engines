@@ -40,7 +40,7 @@ class FfmpegTools:
 
         C4：物理文件名没有扩展名，输出格式必须由文件对象显式给出（缺省按路径后缀）。
         """
-        fmt = output_format or (Path(str(output_path)).suffix.lstrip(".").lower() or "wav")
+        fmt = resolve_output_format(output_path, output_format, "wav")
         return FfmpegTool.run([
             "-i", str(video_path),
             "-vn", "-acodec", "pcm_s16le", "-ar", "44100", "-ac", "2",
