@@ -19,6 +19,7 @@ from domains.engines.execution.tool_worker import ToolWorker
 from domains.engines.execution.service_worker import SERVICE_ENGINES, ServiceWorker
 from domains.engines.execution.cancellation import Cancellation, ExecutionCancelled, execution_slot
 from domains.engines.control.catalog import discover
+from domains.engines.handler_contracts import FIXED, engine_contract
 from domains.engines.control import environment_plan
 from domains.engines.execution.message_data import EngineData
 
@@ -117,23 +118,11 @@ class EngineDomain:
         from domains.engines.environments.profiles import PROJECT_ROOT
         self.project_root = PROJECT_ROOT
         self.data = EngineData(self.project_root / 'engine-artifacts')
-        for name, fn in [('ping', self.ping), ('catalog', self.catalog),
-                         ('consumer_ready', self.consumer_ready),
-                         ('prewarm', self.prewarm),
-                         ('pipeline_registry_update', self.pipeline_registry_update),
-                         ('inspect', self.inspect), ('cancel', self.cancel)]:
-            self.sdk.handler(name)(fn)
+        for name, contract in FIXED.items():
+            fn = self.media_metadata if name == 'FfmpegTool' else getattr(self, name)
+            self.sdk.handler(name, contract)(fn)
         for declaration in self.engines.values():
             self.register(declaration)
-        self.sdk.handler('FfmpegTool')(self.media_metadata)
-        for name in ('extract_audio','detect_pauses','normalize_video','ingest_video','probe_media','split_support','mux_media',
-                     'term_capabilities','translate_terms','probe_llm','language_name','voice_ref_metrics','extract_audio_segment',
-                     'score_audio_span','concat_audio','fit_audio_duration','mix_stems','measure_loudness'):
-            self.sdk.handler(name)(getattr(self,name))
-        for name in ('retime_video_batch','extract_video_slice','concat_videos','compress_videos'):
-            self.sdk.handler(name)(getattr(self,name))
-        self.sdk.handler('image_tool')(self.image_tool)
-        self.sdk.handler('configure_ingest')(self.configure_ingest)
         self.ingest_config_lock = asyncio.Lock()
         self.tool_worker = ToolWorker(
             'hf4-media',
@@ -141,7 +130,6 @@ class EngineDomain:
         self.service_worker = ServiceWorker(
             'hf4-media',
             log=lambda message: self.sdk.logger.info(message, layer='ENGINES', component='ServiceWorker'))
-        self.sdk.handler('probe_source')(self.probe_source)
 
     async def probe_source(self, msg):
         """只读探测单个视频来源。data={source:string}；返回ok/kind/source/title/thumbnail/duration/video或error，不下载媒体。"""
@@ -618,7 +606,7 @@ class EngineDomain:
         async def invoke(msg):
             return await self.invoke(declaration, msg)
         invoke.__doc__ = declaration.description
-        self.sdk.handler(declaration.handler)(invoke)
+        self.sdk.handler(declaration.handler, engine_contract(declaration))(invoke)
 
     def ping(self, msg):
         """Engine domain readiness and execution policy, not model readiness."""
