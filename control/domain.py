@@ -1426,7 +1426,8 @@ class EngineDomain:
                 runtime_settings = await self.settings('general')
                 settings = self._engine_settings(declaration, runtime_settings)
                 worker = WorkerSession(declaration.env, cpu_only=declaration.cpu_only,
-                    cancelled=lambda: False, on_event=on_event, call_id=call_id)
+                    cancelled=lambda: False, on_event=on_event, call_id=call_id,
+                    runtime_settings=runtime_settings)
                 codec = self._codec()
                 info = await asyncio.to_thread(worker.request, 'open', engine=declaration.name,
                     init=codec.encode(init), settings=settings,

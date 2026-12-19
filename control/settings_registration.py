@@ -3,7 +3,7 @@ import asyncio
 import types
 from typing import Union
 from dataclasses import fields as dataclass_fields
-from typing import get_args, get_origin
+from typing import get_args, get_origin, get_type_hints
 
 from domains.engines.config.ingest_config import IngestConfig
 from domains.engines.schema import EngineSettings
@@ -49,14 +49,16 @@ _INGEST_LABELS = {
     'pot_base_url': ('POT 服务地址', 'url', False, 'bgutil POT 供给器地址'),
 }
 def _ingest_fields():
+    annotations = get_type_hints(IngestConfig)
     result = []
     for item in dataclass_fields(IngestConfig):
         if item.name == 'cookie_refresher': continue
         label, widget, secret, help_text = _INGEST_LABELS[item.name]
-        kind = _type(item.type)
+        annotation = annotations[item.name]
+        kind = _type(annotation)
         if widget == 'textarea': kind = 'textarea'
         elif widget == 'url': kind = 'url'
-        field = {'name': item.name, 'label': label, 'type': kind, 'nullable': type(None) in get_args(item.type)}
+        field = {'name': item.name, 'label': label, 'type': kind, 'nullable': type(None) in get_args(annotation)}
         if help_text: field['help'] = help_text
         if secret: field['secret'] = True
         field['default'] = None

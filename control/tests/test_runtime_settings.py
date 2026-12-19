@@ -3,15 +3,97 @@ import asyncio
 import json
 import os
 from pathlib import Path
+import sys
 import tempfile
 import subprocess
+from types import SimpleNamespace
 import unittest
+from unittest.mock import AsyncMock, Mock, patch
 
+from domains.engines.base import BaseModel
 from domains.engines.config.runtime_settings import worker_environment
+from domains.engines.control.catalog import load_catalog
+from domains.engines.control.domain import EngineDomain
 from domains.engines.control.settings_registration import _model_fields, register_settings
 from domains.engines.schema import EngineSettings
 from domains.engines.execution.worker_client import WorkerSession
 from domains.engines.environments.profiles import ROOT, python_for, EnvironmentUnavailable
+
+
+class _EnvironmentFixtureEngine(BaseModel):
+    ENV = 'hf4-media'
+    CPU_ONLY = True
+    RAM_GB = 0.1
+
+    def __init__(self):
+        super().__init__()
+        # Sample the launch environment before BaseModel sets up its own caches.
+        self.environment = {
+            'models_dir': os.environ['GCP_MODELS_DIR'],
+            'hub_cache': os.environ['HF_HUB_CACHE'],
+            'torch_cache': os.environ['TORCH_HOME'],
+            'hf_token_matches': all(os.environ.get(key) == 'fixture-hf-token'
+                                    for key in ('HF_TOKEN', 'HUGGINGFACE_TOKEN')),
+            'ollama_token_matches': os.environ.get('OLLAMA_API_KEY') == 'fixture-ollama-token',
+        }
+
+    def _load_impl(self, device_id=None):
+        pass
+
+    def _infer_impl(self):
+        return self.environment
+
+
+class SessionRuntimeSettingsTests(unittest.IsolatedAsyncioTestCase):
+    async def test_session_and_one_shot_workers_receive_the_same_general_settings(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            weights = root / 'weights with spaces'
+            catalog_path = root / 'engine-root' / 'engine-catalog.json'
+            catalog_path.parent.mkdir()
+            name = _EnvironmentFixtureEngine.__name__
+            catalog_path.write_text(json.dumps([{
+                'module': 'domains.engines.control.tests.test_runtime_settings',
+                'name': name, 'handler': name, 'description': '',
+                'env': _EnvironmentFixtureEngine.ENV, 'cpu_only': True,
+            }]), encoding='utf-8')
+            declaration = load_catalog(catalog_path)[name]
+            domain = EngineDomain.__new__(EngineDomain)
+            domain.ready, domain.stopping = True, False
+            domain.execution, domain.session_lock = asyncio.Lock(), asyncio.Lock()
+            domain.active, domain.sessions = {}, {}
+            domain.project_root = root / 'data'
+            domain.domain_state = {'domains': [{'domain_id': 'pipelines', 'instance_id': 1}]}
+            domain.settings_locations = {'general': {'domain': 'web', 'category': 'settings', 'record_id': 'general'}}
+            snapshot = {'models_dir': str(weights), 'huggingface_token': 'fixture-hf-token',
+                        'ollama_token': 'fixture-ollama-token'}
+            domain.sdk = SimpleNamespace(logger=Mock(), telemetry=Mock(),
+                                         storage_query=AsyncMock(return_value={'items': [{'data': snapshot}]}))
+            domain.records = AsyncMock(return_value=[])
+            domain.save = AsyncMock()
+
+            async def invoke(op, call_id):
+                return await domain.invoke(declaration, SimpleNamespace(
+                    data={'op': op}, message_id=call_id, source_domain='pipelines'))
+
+            with (patch.dict(os.environ, {'ATELIER_ROOT': str(root), 'GCP_MODELS_DIR': str(root / 'inherited'),
+                                         'HF_HOME': str(root / 'inherited-cache'), 'HF_TOKEN': 'inherited-fixture',
+                                         'HUGGINGFACE_TOKEN': 'inherited-fixture', 'OLLAMA_API_KEY': 'inherited-fixture'}),
+                  patch('domains.engines.execution.worker_client.RUNTIME_ROOT', root),
+                  patch('domains.engines.execution.worker_client.CODE_ROOT', Path(__file__).absolute().parents[4]),
+                  patch('domains.engines.execution.worker_client.ensure_python', return_value=sys.executable),
+                  patch('domains.engines.execution.worker_client.tool_paths_for', return_value=[])):
+                one_shot = await invoke('infer', 'one-shot')
+                await invoke('load', 'session-load')
+                try:
+                    session = await invoke('infer', 'session-infer')
+                finally:
+                    await invoke('unload', 'session-unload')
+
+            self.assertEqual(session, one_shot)
+            self.assertEqual(session, {'models_dir': str(weights), 'hub_cache': str(weights / 'hf_cache'),
+                                       'torch_cache': str(weights / 'torch_cache'), 'hf_token_matches': True,
+                                       'ollama_token_matches': True})
 
 
 class RuntimeSettingsTests(unittest.TestCase):
@@ -23,15 +105,42 @@ class RuntimeSettingsTests(unittest.TestCase):
         self.assertEqual(fields['models_dir']['label'],'模型权重目录')
         self.assertEqual(fields['models_dir']['default'],'')
 
-    def test_registration_includes_the_new_fields_without_copying_environment_secrets(self):
+    def test_registration_preserves_field_metadata_and_ingest_json_values(self):
+        ingest_values = {'cookies_from_browser': ['firefox', 'chromium'],
+                         'remote_components': ['ejs:github'],
+                         'extractor_args': {'youtube': {'player_client': ['web']}}}
+
         class Sdk:
-            async def storage_query_async(self,**kwargs): return {'items':[]}
-            async def request(self,target,kind,**kwargs):
-                self.data=kwargs['data']; return {'data':{'registered':['general','ingest'],'locations':{}}}
-        sdk=Sdk(); asyncio.run(register_settings(sdk))
-        general=next(section for section in sdk.data['sections'] if section['id']=='general')
-        self.assertIn('models_dir',{field['name'] for field in general['fields']})
-        self.assertEqual(sdk.data['initial_values']['general']['huggingface_token'],'')
+            async def storage_query(self, *, category, **kwargs):
+                if category == 'engines_ingest_settings':
+                    return {'items': [{'data': ingest_values}]}
+                if category == 'web_settings_values':
+                    return {'items': [{'data': self.data['initial_values']['ingest']}]}
+                return {'items': []}
+
+            async def request(self, target, kind, *, data, timeout):
+                self.data = json.loads(json.dumps(data, allow_nan=False))
+                return {'data': {'locations': {'ingest': {
+                    'domain': 'web', 'category': 'web_settings_values', 'record_id': 'values.engines.ingest',
+                }}}}
+
+        sdk = Sdk()
+        domain = EngineDomain.__new__(EngineDomain)
+        domain.sdk = sdk
+        domain.settings_locations = asyncio.run(register_settings(sdk))['locations']
+        sections = {section['id']: section for section in sdk.data['sections']}
+        self.assertIn('models_dir', {field['name'] for field in sections['general']['fields']})
+        self.assertEqual(sdk.data['initial_values']['general']['huggingface_token'], '')
+        ingest = {field['name']: field for field in sections['ingest']['fields']}
+        self.assertEqual({name: field['type'] for name, field in ingest.items()}, {
+            'cookie_text': 'textarea', 'cookie_file': 'string', 'cookies_from_browser': 'string_list',
+            'merge_format': 'string', 'extractor_args': 'json', 'js_runtime_node': 'string',
+            'remote_components': 'string_list', 'pot_base_url': 'url',
+        })
+        self.assertEqual({name for name, field in ingest.items() if field.get('secret')},
+                         {'cookie_text', 'cookie_file'})
+        self.assertTrue(all(field['nullable'] and field['default'] is None for field in ingest.values()))
+        self.assertEqual(asyncio.run(domain.settings('ingest')), ingest_values)
 
     def test_settings_override_both_token_aliases_and_resolve_model_directory(self):
         inherited={'HUGGINGFACE_TOKEN':'old-fixture','HF_TOKEN':'other-fixture','GCP_MODELS_DIR':'previous'}
