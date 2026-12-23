@@ -12,7 +12,7 @@ import subprocess
 import threading
 import tomllib
 
-EXECUTION_PROFILES = ('hf4-media', 'speech', 'indextts', 'hf5-media', 'flux-nunchaku', 'paddle-ocr', 'fara', 'ui-venus')
+EXECUTION_PROFILES = ('hf4-media', 'speech', 'indextts', 'hf5-media', 'flux-nunchaku', 'paddle-ocr', 'fara', 'ui-venus', 'h3')
 # 注意：这是**可建清单**（本平台发布了锁文件的环境），不是"必建清单"。
 # 该建哪些由管线声明决定，见 control/environment_plan.py；静态全建只是回滚开关
 # （ATELIER_ENV_PLAN=static）与手工维护命令 build_envs.py --env 的默认值。
