@@ -278,6 +278,19 @@ class H3DenoiseEngine(BaseModel):
         torch.save({"state": state, "scheduler": scheduler, "audio_scheduler": audio_scheduler, "table": table,
                     "workflow": workflow, "turbo": self.turbo, "steps": tuple(steps) if steps else None,
                     "variant": self.variant, "adaptive": adaptive}, stage)
+        t0 = time.monotonic()
+        import torch.distributed as dist
+        if not dist.is_nccl_available():
+            # Windows stock torch has no NCCL and its distributed backends cannot
+            # initialise.  Keep both cards useful by splitting the 50 transformer
+            # blocks across GPU0/GPU1 in one process (layer, not sequence, parallel).
+            if not C.dual_gpu():
+                raise RuntimeError("H3 去噪无 NCCL 时需要恰好两张可见 GPU 做按层分片")
+            logger.info("H3 去噪:tensor.distributed 无 NCCL，改走两卡按层分片", **_KW)
+            res = _layer_split(stage)
+            stage.unlink(missing_ok=True)
+            res["wall_s"] = round(time.monotonic() - t0, 1)
+            return res
         with socket.socket() as s:
             s.bind(("127.0.0.1", 0))
             port = s.getsockname()[1]
@@ -286,7 +299,6 @@ class H3DenoiseEngine(BaseModel):
                    USE_LIBUV="0",   # PyTorch Windows built without libuv: torchrun TCPStore needs this
                    PYTHONPATH=str(root) + os.pathsep + os.environ.get("PYTHONPATH", ""))
         log = work / "h3_denoise_worker.log"
-        t0 = time.monotonic()
         with open(log, "w") as lf:
             rc = subprocess.run([sys.executable, "-m", "torch.distributed.run",
                                  f"--nproc_per_node={2 if C.dual_gpu() else 1}",      # 非双卡:单进程
@@ -303,6 +315,55 @@ class H3DenoiseEngine(BaseModel):
 
 
 # ── worker(torchrun 每卡一个进程执行本模块) ──────────────────────────────────
+
+def _layer_split(stage: Path) -> dict:
+    """Two-GPU layer-parallel H3 denoise without torch.distributed.
+
+    Accelerate's ``send_to_device`` is used as a forward pre-hook: every
+    transformer block lives on one card and moves the (small) hidden-state /
+    AdaLN / rotary arguments to its own card.  The CPU-built model is moved
+    block by block; all other submodules stay on GPU0 and ``norm_out`` pulls the
+    last block's output back to GPU0 after the loop.  This is the original
+    pre-ContextParallel two-card layout (the fallback when NCCL is unavailable).
+    """
+    import time
+
+    import torch
+    from accelerate.utils import send_to_device
+
+    from . import _common as C
+
+    pack = torch.load(stage, weights_only=False)
+    model = _build_core(pack["table"], pack["turbo"], pack.get("variant", "fl2va"))
+    torch.cuda.set_device(0)
+    for name, child in model.named_children():
+        if name != "transformer_blocks":
+            child.to("cuda:0")
+    split = len(model.transformer_blocks) // 2
+    for i, block in enumerate(model.transformer_blocks):
+        dev = torch.device("cuda", 0 if i < split else 1)
+        block.to(dev)
+
+        def _hook(module, args, dev=dev):
+            return send_to_device(args, dev)
+
+        block.register_forward_pre_hook(_hook)
+    model.norm_out.register_forward_pre_hook(lambda m, args: send_to_device(args, torch.device("cuda", 0)))
+    torch.cuda.synchronize()
+    state = pack["state"]
+    C.state_to(state, "cuda:0")
+    pipe = C.sub_pipeline(pack["workflow"], pack.get("steps") or C.DENOISE_STEPS)
+    pipe.update_components(scheduler=pack["scheduler"], audio_scheduler=pack["audio_scheduler"],
+                           **{C.VARIANTS[pack.get("variant", "fl2va")]["component"]: model})
+    t1 = time.monotonic()
+    state = pipe(state=state)
+    info = {"rank": 0, "layers": [0, split, len(model.transformer_blocks)], "layer_split": True,
+            "seconds": round(time.monotonic() - t1, 1),
+            "peak_allocated_G": [round(torch.cuda.max_memory_allocated(i) / 2**30, 2) for i in (0, 1)]}
+    logger.info("H3 两卡按层分片去噪完成:%s", info, **_KW)
+    C.state_to(state, "cpu")
+    return {"state": state, "workers": [info]}
+
 
 def _worker(stage: Path) -> None:
     import datetime
