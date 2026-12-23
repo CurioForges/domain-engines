@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import logging
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Optional
 
@@ -33,6 +34,21 @@ from ...base import BaseModel
 
 logger = logging.getLogger(__name__)
 _KW = {"extra": {"layer": "ENGINES", "component": "VideoGenEngine"}}
+
+
+@contextmanager
+def _stage(engine):
+    """Run an H3 stage in the legacy pickle RPC subprocess, not a WorkerSession.
+
+    The stage engines are already in the h3 worker's environment and exchange
+    PipelineState/scheduler/tensor dictionaries, which the cross-environment
+    JSON codec cannot represent.  Clearing the instance ENV skips the nested
+    WorkerSession and lets BaseModel's single-infer subprocess keep the original
+    pickle transport and process-scoped GPU cleanup.
+    """
+    engine.ENV = ""
+    with engine as loaded:
+        yield loaded
 
 
 def _sigma_grid(start: float):
@@ -199,12 +215,12 @@ class VideoGenEngine(BaseModel):
                             prompt = f"{inst}\n\n{prompt}"
                 sts.append(st)
             t0 = time.monotonic()
-            with H3TextEncodeEngine() as te:                 # ① 编码
+            with _stage(H3TextEncodeEngine()) as te:         # ① 编码
                 sts = [te.infer(state=st, workflow=mode, prompt=prompt) for st in sts]
             timings["encode_s"] = round(time.monotonic() - t0, 1)
             if steps["kf"]:                                  # ①* 关键帧 / 参考图 VAE 编码
                 t0 = time.monotonic()
-                with H3KeyframeEncodeEngine() as kf:
+                with _stage(H3KeyframeEncodeEngine()) as kf:
                     sts = [kf.infer(state=st, workflow=mode) for st in sts]
                 timings["keyframe_s"] = round(time.monotonic() - t0, 1)
             return sts
@@ -262,7 +278,7 @@ class VideoGenEngine(BaseModel):
 
         # ②' 调制表(两遍的时间步一次算齐)
         t0 = time.monotonic()
-        with H3ModulationEngine(variant=variant) as mod:
+        with _stage(H3ModulationEngine(variant=variant)) as mod:
             table = mod.infer(timesteps=need_t)
         timings["modulation_s"] = round(time.monotonic() - t0, 1)
 
@@ -277,7 +293,7 @@ class VideoGenEngine(BaseModel):
                         "放大修整" if upscale else "同尺寸重修", **_KW)
         else:
             t0 = time.monotonic()
-            with H3DenoiseEngine(turbo=first_pass != "adaptive", variant=variant) as dn:
+            with _stage(H3DenoiseEngine(turbo=first_pass != "adaptive", variant=variant)) as dn:
                 res = dn.infer(state=state, scheduler=prep1.scheduler, audio_scheduler=prep1.audio_scheduler,
                                table=table, workflow=mode, workdir=workdir, adaptive=first_adaptive)
             state = res["state"]
@@ -296,7 +312,7 @@ class VideoGenEngine(BaseModel):
         t0 = time.monotonic()
         lat = state.get("latents")
         if upscale:
-            with H3LatentUpscaleEngine() as up:
+            with _stage(H3LatentUpscaleEngine()) as up:
                 big = up.infer(latents=lat, height=height // 16, width=width // 16)
         else:
             big = lat.float()                                                      # 同尺寸重修:不放大
@@ -326,7 +342,7 @@ class VideoGenEngine(BaseModel):
                 adaptive = {"grid": (w.end - w.start, height // 16, width // 16),
                             "sigmas": [float(x) for x in adaptive_grid], "rtol": float(adaptive_rtol),
                             "atol": float(adaptive_atol), "first": 0.05}
-            with H3DenoiseEngine(turbo=refine_mode == "lora", variant=variant) as dn:   # adaptive 不挂 LoRA
+            with _stage(H3DenoiseEngine(turbo=refine_mode == "lora", variant=variant)) as dn:   # adaptive 不挂 LoRA
                 r = dn.infer(state=wst, scheduler=prep2.scheduler, audio_scheduler=prep2.audio_scheduler,
                              table=table, workflow=mode, workdir=workdir, steps=("denoise.denoise",),
                              adaptive=adaptive)
@@ -343,7 +359,7 @@ class VideoGenEngine(BaseModel):
 
         # ④ 解码 + 落盘
         t0 = time.monotonic()
-        with H3DecodeEngine() as dec:
+        with _stage(H3DecodeEngine()) as dec:
             result = dec.infer(state=state, workflow=mode, out_path=str(out))
         timings["decode_s"] = round(time.monotonic() - t0, 1)
         timings["total_s"] = round(time.monotonic() - t_all, 1)

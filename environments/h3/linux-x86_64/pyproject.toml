@@ -5,6 +5,7 @@ requires-python = "==3.11.15"
 dependencies = [
   "accelerate>=1.13",
   "av>=14",
+  "cloudpickle>=3.1",
   "comfy-kitchen==0.2.35",
   "diffusers==0.40.0",
   "peft>=0.21",
