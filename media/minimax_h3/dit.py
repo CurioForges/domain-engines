@@ -283,6 +283,7 @@ class H3DenoiseEngine(BaseModel):
             port = s.getsockname()[1]
         root = Path(__file__).resolve().parents[4]           # 变体根
         env = dict(os.environ, NCCL_CUMEM_ENABLE="0", NCCL_P2P_DISABLE="1", OMP_NUM_THREADS="4",
+                   USE_LIBUV="0",   # PyTorch Windows built without libuv: torchrun TCPStore needs this
                    PYTHONPATH=str(root) + os.pathsep + os.environ.get("PYTHONPATH", ""))
         log = work / "h3_denoise_worker.log"
         t0 = time.monotonic()
