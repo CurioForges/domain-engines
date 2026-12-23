@@ -148,7 +148,7 @@ class RealCatalogueTests(unittest.TestCase):
         required = self._video_requirements()
         result = ep.plan(snapshot(required), environments, EXECUTION_PROFILES)
         self.assertEqual(result.needed, ('hf4-media', 'speech', 'indextts', 'hf5-media'))
-        self.assertEqual(result.skipped, ('flux-nunchaku', 'paddle-ocr', 'fara', 'ui-venus'))
+        self.assertEqual(result.skipped, ('flux-nunchaku', 'paddle-ocr', 'fara', 'ui-venus', 'h3'))
         self.assertEqual(len(required), 38)
         self.assertIn('probe_media', result.unknown)
         self.assertEqual(len(result.unknown), 22)

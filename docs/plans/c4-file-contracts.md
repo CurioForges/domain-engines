@@ -74,7 +74,7 @@
 | `term_capabilities` | 无 |
 | `translate_terms` | 无 |
 
-## 动态注册清单（34）
+## 动态注册清单（41）
 
 | 处理器 | 文件与大对象字段 |
 | --- | --- |
@@ -84,6 +84,12 @@
 | `EmbeddingEngine` | 文本入参 → C4 NumPy |
 | `FaraEngine` | `screenshot`、`history[].screenshot`，内联 `screenshot_base64` 保留 → 动作数据 |
 | `FireRedDiffuseEngine` | `image`、嵌入载荷、可选 `output` → C4 图像载荷和可选 `output` |
+| `H3DecodeEngine` | `state` 内部载荷、`out_path` → 视频 / 音频 / 无损末帧文件 |
+| `H3DenoiseEngine` | `state`、调度器与调制表内部载荷、`workdir` → 去噪后的 state |
+| `H3KeyframeEncodeEngine` | `state` 条件图 → C4 `condition_latents` |
+| `H3LatentUpscaleEngine` | `latents` 内部载荷 → C4 潜变量 |
+| `H3ModulationEngine` | `timesteps` 时间步 → AdaLN 调制表 |
+| `H3TextEncodeEngine` | `state`、`prompt` → `prompt_embeds` / `text_token_tags` |
 | `ImageGenEngine` | `images[]`、`outputs[ratio]` → C4 `images[ratio]` 载荷与 `outputs[ratio]`。多阶段，批量画幅用 `ratios` |
 | `IndexTTSEngine` | `reference_audio`、可选 `emotion_audio/output_path`，`output_dir` 单文件别名 → `path` |
 | `LLMBaseEngine` | 通用消息 `messages[].images[]`；C4、URL 和内联 base64 → 文本 |
@@ -111,6 +117,7 @@
 | `TextEraseEngine` | `input_data`、可选 `output` → C4 图像载荷和可选 `output` |
 | `TranslationEngine` | 无 |
 | `UIVenusEngine` | `screenshot`、`history[].screenshot`，内联 `screenshot_base64` 保留 → 动作数据 |
+| `VideoGenEngine` | `first_frame` / `last_frame` / `references[]`，`output` 前缀 → `video` / `audio` / `last_frame` 文件 |
 | `WhisperEngine` | `input_data` → 转写数据 |
 
 `BgmEngine`、`Qwen35GuiEngine` 和 UI-TARS 辅助代码没有独立注册入口。公开处理器清单以 `EngineDomain` 的固定注册和实际发现的动态目录为准。
