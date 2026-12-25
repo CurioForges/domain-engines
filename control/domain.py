@@ -570,10 +570,16 @@ class EngineDomain:
         return {'engines': [item.public() for item in self.engines.values()], 'inference_concurrency': 1}
 
     async def records(self, **filters):
-        data = await self.sdk.storage_query(category='engines_invocations', limit=2000, **filters)
-        if len(data['items']) >= 2000:
-            raise RuntimeError('调用审计查询超过当前窗口，请缩小查询范围')
-        return [item['data'] for item in data['items']]
+        # Use the kernel's existing byte-bounded cursor pagination. The audit
+        # view projects metadata only after the underlying records are read.
+        query = {'category': 'engines_invocations', 'page': True, **filters}
+        records = []
+        while True:
+            data = await self.sdk.storage_query(**query)
+            records.extend(item['data'] for item in data['items'])
+            if not data['has_more']:
+                return records
+            query['cursor'] = data['next_cursor']
 
     def _slot_snapshot(self):
         """当前独占执行槽快照；不读存储，也不占推理锁。"""
