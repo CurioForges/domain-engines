@@ -52,14 +52,62 @@ inline int fail_json(const std::string & message, char ** out_json) {
     return 1;
 }
 
-inline void check_fields(const json & object, std::initializer_list<std::string_view> fields) {
+struct Parameter {
+    std::string_view name;
+    const char * type;
+    bool required = false;
+};
+
+using Parameters = std::initializer_list<Parameter>;
+
+inline void check_fields(const json & object, Parameters fields) {
     if (!object.is_object()) {
         throw std::runtime_error("native parameters must be a JSON object");
     }
     for (auto item = object.begin(); item != object.end(); ++item) {
-        if (std::find(fields.begin(), fields.end(), item.key()) == fields.end()) {
+        if (std::none_of(fields.begin(), fields.end(), [&](const Parameter & field) {
+                return field.name == item.key();
+            })) {
             throw std::runtime_error("unsupported native parameter: " + item.key());
         }
+    }
+}
+
+struct ParameterScope {
+    const char * name;
+    Parameters fields;
+};
+
+struct InferenceCapabilities {
+    bool progress = false;
+    bool cooperative_stop = false;
+    bool stream = false;
+};
+
+inline int write_contract(char ** output, std::initializer_list<ParameterScope> scopes,
+                          InferenceCapabilities capabilities = {}) {
+    try {
+        json parameters = json::object();
+        for (const auto & scope : scopes) {
+            json fields = json::object();
+            for (const auto & field : scope.fields) {
+                fields[std::string(field.name)] = {{"type", field.type}, {"required", field.required}};
+            }
+            parameters[scope.name] = std::move(fields);
+        }
+        *output = malloc_json({
+            {"inference", {
+                {"progress", capabilities.progress},
+                {"cooperative_stop", capabilities.cooperative_stop},
+                {"stream", capabilities.stream}
+            }},
+            {"parameters", std::move(parameters)}
+        });
+        return *output == nullptr ? fail_json("cannot serialize native contract", output) : 0;
+    } catch (const std::exception & error) {
+        return fail_json(error.what(), output);
+    } catch (...) {
+        return fail_json("native contract failed", output);
     }
 }
 

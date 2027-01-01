@@ -251,7 +251,44 @@ void run_dgl_preload(sd_dgl_ctx_t * context, const json & config) {
 
 }  // namespace
 
+namespace {
+
+const atelier_engine::Parameters load_parameters = {
+    {"model_path", "string", true},
+    {"defaults", "object"},
+    {"unit_mode", "string"},
+    {"dgl_settings", "object"},
+    {"dgl_preload_script", "string"},
+    {"model_version", "string"},
+    {"n_threads", "integer"},
+    {"context_options", "object"}
+};
+
+const atelier_engine::Parameters infer_dgl_parameters = {
+    {"dgl_script", "string", true},
+    {"dgl_inputs", "array"}
+};
+
+const atelier_engine::Parameters infer_parameters = {
+    {"prompt", "string", true},
+    {"negative_prompt", "string"},
+    {"output_path", "string", true},
+    {"width", "integer"},
+    {"height", "integer"},
+    {"seed", "integer"},
+    {"steps", "integer"},
+    {"cfg_scale", "number"},
+    {"options", "object"}
+};
+
+}  // namespace
+
 extern "C" {
+
+int atelier_backend_contract(char ** result_json) {
+    return atelier_engine::write_contract(result_json, {{"load", load_parameters}, {"infer_dgl", infer_dgl_parameters}, {"infer", infer_parameters}});
+}
+
 
 uint32_t atelier_backend_abi_version(void) {
     return ATELIER_BACKEND_ABI_VERSION;
@@ -284,8 +321,7 @@ atelier_backend_handle * atelier_backend_create(const char * config_json) {
             throw std::runtime_error("config_json is null");
         }
         const json config = json::parse(config_json);
-        atelier_engine::check_fields(config, {"model_path", "defaults", "unit_mode", "dgl_settings", "dgl_preload_script",
-                                              "model_version", "n_threads", "context_options"});
+        atelier_engine::check_fields(config, load_parameters);
         auto handle = std::make_unique<atelier_backend_handle>();
         handle->model_path = atelier_engine::require_string(config, "model_path");
         handle->defaults = config.value("defaults", json::object());
@@ -356,7 +392,7 @@ int atelier_backend_infer(
             if (!request.is_object()) {
                 throw std::runtime_error("DGL request must be a JSON object");
             }
-            atelier_engine::check_fields(request, {"dgl_script", "dgl_inputs"});
+            atelier_engine::check_fields(request, infer_dgl_parameters);
             const std::string source = atelier_engine::require_string(request, "dgl_script");
             std::vector<sd_dgl_input_t> inputs;
             std::vector<std::string> input_names;
@@ -425,7 +461,7 @@ int atelier_backend_infer(
             merged[it.key()] = it.value();
         }
 
-        atelier_engine::check_fields(merged, {"prompt", "negative_prompt", "output_path", "width", "height", "seed", "steps", "cfg_scale", "options"});
+        atelier_engine::check_fields(merged, infer_parameters);
         const std::string prompt = atelier_engine::require_string(merged, "prompt");
         const std::string negative_prompt =
             atelier_engine::optional_string(merged, "negative_prompt", "");

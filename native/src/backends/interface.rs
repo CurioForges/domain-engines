@@ -23,80 +23,10 @@ use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use super::adapter;
+use super::{adapter, BackendId, ModelDiscoveryRequest};
 
-pub const CONTROL_INTERFACE_VERSION: u32 = 2;
-pub const BACKEND_ABI_VERSION: u32 = 1;
-
-/// The six native backend identities; module directory names mirror the
-/// `src/backends/<dir>` layout.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum BackendId {
-    Llama,
-    Diffusion,
-    Audio,
-    Whisper,
-    Vision,
-    Onnx,
-}
-
-impl BackendId {
-    pub const ALL: [BackendId; 6] = [
-        BackendId::Llama,
-        BackendId::Diffusion,
-        BackendId::Audio,
-        BackendId::Whisper,
-        BackendId::Vision,
-        BackendId::Onnx,
-    ];
-
-    pub const fn module_dir(self) -> &'static str {
-        match self {
-            BackendId::Llama => "llama",
-            BackendId::Diffusion => "diffusion",
-            BackendId::Audio => "audio",
-            BackendId::Whisper => "whisper",
-            BackendId::Vision => "vision",
-            BackendId::Onnx => "onnx",
-        }
-    }
-
-    pub const fn label(self) -> &'static str {
-        match self {
-            BackendId::Llama => "llama.cpp",
-            BackendId::Diffusion => "stable-diffusion.cpp",
-            BackendId::Audio => "audio.cpp",
-            BackendId::Whisper => "whisper.cpp",
-            BackendId::Vision => "vision.cpp",
-            BackendId::Onnx => "onnxruntime",
-        }
-    }
-
-    pub const fn library(self) -> &'static str {
-        match self {
-            BackendId::Llama => "atelier_backend_llama.dll",
-            BackendId::Diffusion => "atelier_backend_stable_diffusion.dll",
-            BackendId::Audio => "atelier_backend_audio.dll",
-            BackendId::Whisper => "atelier_backend_whisper.dll",
-            BackendId::Vision => "atelier_backend_vision.dll",
-            BackendId::Onnx => "atelier_backend_onnx.dll",
-        }
-    }
-
-    pub fn parse(value: &str) -> Option<Self> {
-        match value.trim().to_ascii_lowercase().as_str() {
-            "llama" | "llama.cpp" | "llama-cpp" => Some(Self::Llama),
-            "diffusion" | "stable-diffusion" | "stable-diffusion.cpp" | "stable_diffusion" => {
-                Some(Self::Diffusion)
-            }
-            "audio" | "audio.cpp" | "audio-cpp" => Some(Self::Audio),
-            "whisper" | "whisper.cpp" | "whisper-cpp" => Some(Self::Whisper),
-            "vision" | "vision.cpp" | "vision-cpp" => Some(Self::Vision),
-            "onnx" | "onnxruntime" | "onnx-runtime" | "onnx runtime" => Some(Self::Onnx),
-            _ => None,
-        }
-    }
-}
+pub const CONTROL_INTERFACE_VERSION: u32 = 3;
+pub const BACKEND_ABI_VERSION: u32 = 2;
 
 impl Serialize for BackendId {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
@@ -319,9 +249,26 @@ pub struct BackendDescriptor {
     pub reported_name: String,
     pub reported_version: String,
     pub capabilities: BackendCapabilities,
-    pub controlled_inference: bool,
+    pub inference: InferenceCapabilities,
+    pub native_parameters: Value,
+    pub automatic_placement: bool,
     pub device_inventory: bool,
 }
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InferenceCapabilities {
+    pub progress: bool,
+    pub cooperative_stop: bool,
+    pub stream: bool,
+}
+
+#[derive(Deserialize)]
+struct NativeContract {
+    inference: InferenceCapabilities,
+    parameters: Value,
+}
+
+pub type PlacementPolicy = fn(&[DeviceMemory]) -> Result<Placement, ControlError>;
 
 /// The six-backend control trait implemented by each `src/backends/<dir>`.
 ///
@@ -330,11 +277,44 @@ pub struct BackendDescriptor {
 pub trait BackendControl: Sync {
     fn id(&self) -> BackendId;
     fn capabilities(&self) -> BackendCapabilities;
+
+    fn placement_policy(&self) -> Option<PlacementPolicy> {
+        None
+    }
+
+    fn discover_model_plan(
+        &self,
+        _controller: &BackendController,
+        _request: &ModelDiscoveryRequest,
+    ) -> Result<ModelPlan, ControlError> {
+        Err(ControlError::UnsupportedModelContract {
+            backend: self.id(),
+            message: "adapter has no native model-plan provider".into(),
+        })
+    }
     fn apply_placement(
         &self,
         placement: &Placement,
         native_config: &mut Value,
     ) -> Result<(), ControlError>;
+
+    /// Map a declared unit action onto the backend's native invocation. The
+    /// default bridge accepts a single infer operation with the request intact.
+    fn invocation<'a>(
+        &self,
+        action: &str,
+        request: &'a Value,
+    ) -> Result<std::borrow::Cow<'a, Value>, ControlError> {
+        if action == "infer" {
+            Ok(std::borrow::Cow::Borrowed(request))
+        } else {
+            Err(unsupported_control(
+                self.id(),
+                action,
+                "no native invocation mapping for this action",
+            ))
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -747,7 +727,10 @@ impl BackendController {
             reported_name: library.reported_name.clone(),
             reported_version: library.reported_version.clone(),
             capabilities: adapter(id).capabilities(),
-            controlled_inference: library.infer_controlled.is_some(),
+            inference: library.inference_capabilities(),
+            native_parameters: library.native_contract.parameters.clone(),
+            automatic_placement: Self::supports_automatic_placement(id)
+                && library.devices.is_some(),
             device_inventory: library.devices.is_some(),
         })
     }
@@ -762,8 +745,11 @@ impl BackendController {
     /// Optional native model-contract probe. The ONNX bridge exports an
     /// ABI-compatible `atelier_backend_describe_model` symbol that returns
     /// input/output names, shapes and dtypes without retaining a session.
-    pub fn describe_native_model(&self, model_path: &Path) -> Result<Value, ControlError> {
-        let backend = BackendId::Onnx;
+    pub fn describe_native_model(
+        &self,
+        backend: BackendId,
+        model_path: &Path,
+    ) -> Result<Value, ControlError> {
         let library = self.load_library(backend)?;
         let describe =
             library
@@ -781,41 +767,18 @@ impl BackendController {
         })?;
         let mut output: *mut c_char = ptr::null_mut();
         let rc = unsafe { describe(path_c.as_ptr(), &mut output) };
-        if output.is_null() {
-            let message = library.last_error();
-            return Err(ControlError::Library {
-                message: if message.is_empty() {
-                    "model metadata probe returned no JSON".to_string()
-                } else {
-                    message
-                },
-            });
-        }
-        let raw = unsafe { CStr::from_ptr(output) }
-            .to_string_lossy()
-            .into_owned();
-        unsafe { (library.free)(output) };
-        let value: Value =
-            serde_json::from_str(&raw).map_err(|error| ControlError::UnsupportedModelContract {
-                backend,
-                message: format!("model metadata probe returned invalid JSON: {error}"),
-            })?;
-        if rc != 0 || value.get("ok").and_then(Value::as_bool) == Some(false) {
-            let message = value
-                .get("error")
-                .and_then(Value::as_str)
-                .unwrap_or("unknown model metadata probe error");
-            return Err(ControlError::UnsupportedModelContract {
-                backend,
-                message: message.to_string(),
-            });
-        }
-        Ok(value)
+        library.read_output(rc, output).map_err(|message| {
+            if output.is_null() {
+                ControlError::Library { message }
+            } else {
+                ControlError::UnsupportedModelContract { backend, message }
+            }
+        })
     }
 
     pub fn catalog_json(&self) -> Value {
         let mut entries = Vec::new();
-        for id in BackendId::ALL {
+        for &id in BackendId::ALL {
             match self.descriptor(id) {
                 Ok(descriptor) => {
                     let mut entry = json!(descriptor);
@@ -877,6 +840,35 @@ impl BackendController {
         );
         libraries.insert(path, Arc::clone(&library));
         Ok(library)
+    }
+
+    pub fn inference_capabilities(
+        &self,
+        backend: BackendId,
+    ) -> Result<InferenceCapabilities, ControlError> {
+        Ok(self.load_library(backend)?.inference_capabilities())
+    }
+
+    pub fn supports_automatic_placement(backend: BackendId) -> bool {
+        adapter(backend).placement_policy().is_some()
+    }
+
+    pub fn select_placement(&self, backend: BackendId) -> Result<Placement, ControlError> {
+        let policy = adapter(backend).placement_policy().ok_or_else(|| {
+            unsupported_control(
+                backend,
+                "automatic_placement",
+                "adapter has no automatic device policy",
+            )
+        })?;
+        let devices = self.live_devices(backend)?.ok_or_else(|| {
+            unsupported_control(
+                backend,
+                "automatic_placement",
+                "bridge has no live device inventory",
+            )
+        })?;
+        policy(&devices)
     }
 
     pub fn live_devices(
@@ -1070,6 +1062,7 @@ impl ExecutionSession {
                 .ok_or_else(|| ControlError::UnitNotLoaded {
                     unit: step.unit.clone(),
                 })?;
+        let request = adapter(self.plan.backend).invocation(&step.action, &request)?;
         let data = match session.invoke(&request, control) {
             Err(RunFailure::Cancelled) => return Err(ControlError::Cancelled),
             Err(RunFailure::ObserverPanicked) => return Err(ControlError::ObserverPanicked),
@@ -1238,7 +1231,7 @@ struct FfiControl {
 
 type ControlledInferFn =
     unsafe extern "C" fn(*mut c_void, *const c_char, *mut *mut c_char, *const FfiControl) -> c_int;
-type DevicesFn = unsafe extern "C" fn(*mut *mut c_char) -> c_int;
+type JsonOutputFn = unsafe extern "C" fn(*mut *mut c_char) -> c_int;
 
 unsafe extern "C" fn stop_callback(user: *mut c_void) -> c_int {
     // Workers may poll during emit. Only touch disjoint atomic state.
@@ -1286,7 +1279,8 @@ struct BackendLibrary {
     create: CreateFn,
     infer: InferFn,
     infer_controlled: Option<ControlledInferFn>,
-    devices: Option<DevicesFn>,
+    devices: Option<JsonOutputFn>,
+    native_contract: NativeContract,
     destroy: DestroyFn,
     free: FreeFn,
     last_error: LastErrorFn,
@@ -1368,15 +1362,34 @@ impl BackendLibrary {
                     abi_version
                 ));
             }
+            let contract: JsonOutputFn = *library
+                .get(b"atelier_backend_contract\0")
+                .map_err(|error| format!("missing atelier_backend_contract: {error}"))?;
+            let mut output = ptr::null_mut();
+            let rc = contract(&mut output);
+            let value = read_backend_output(rc, output, free, last_error)?;
+            let native_contract: NativeContract = serde_json::from_value(value)
+                .map_err(|error| format!("invalid native contract: {error}"))?;
+            let inference = native_contract.inference;
+            let infer_controlled =
+                if inference.progress || inference.cooperative_stop || inference.stream {
+                    Some(
+                        *library
+                            .get::<ControlledInferFn>(b"atelier_backend_infer_controlled\0")
+                            .map_err(|error| {
+                                format!("declared inference control is unavailable: {error}")
+                            })?,
+                    )
+                } else {
+                    None
+                };
             Ok(Self {
-                infer_controlled: library
-                    .get::<ControlledInferFn>(b"atelier_backend_infer_controlled\0")
-                    .ok()
-                    .map(|symbol| *symbol),
+                infer_controlled,
                 devices: library
-                    .get::<DevicesFn>(b"atelier_backend_devices\0")
+                    .get::<JsonOutputFn>(b"atelier_backend_devices\0")
                     .ok()
                     .map(|symbol| *symbol),
+                native_contract,
                 _library: library,
                 abi_version,
                 reported_name: owned_text(name()),
@@ -1389,6 +1402,10 @@ impl BackendLibrary {
                 describe_model,
             })
         }
+    }
+
+    fn inference_capabilities(&self) -> InferenceCapabilities {
+        self.native_contract.inference
     }
 
     fn last_error(&self) -> String {
@@ -1463,45 +1480,54 @@ impl NativeSession {
 
 impl BackendLibrary {
     fn read_output(&self, rc: c_int, output: *mut c_char) -> Result<Value, String> {
-        let raw_output = if output.is_null() {
-            None
-        } else {
-            let text = unsafe { CStr::from_ptr(output) }
-                .to_string_lossy()
-                .into_owned();
-            unsafe { (self.free)(output) };
-            Some(text)
-        };
-        if rc != 0 {
-            if let Some(raw) = raw_output {
-                if let Ok(value) = serde_json::from_str::<Value>(&raw) {
-                    if let Some(message) = value.get("error").and_then(Value::as_str) {
-                        return Err(message.to_string());
-                    }
-                }
-                if !raw.is_empty() {
-                    return Err(raw);
+        read_backend_output(rc, output, self.free, self.last_error)
+    }
+}
+
+fn read_backend_output(
+    rc: c_int,
+    output: *mut c_char,
+    free: FreeFn,
+    last_error: LastErrorFn,
+) -> Result<Value, String> {
+    let raw_output = if output.is_null() {
+        None
+    } else {
+        let text = unsafe { CStr::from_ptr(output) }
+            .to_string_lossy()
+            .into_owned();
+        unsafe { free(output) };
+        Some(text)
+    };
+    if rc != 0 {
+        if let Some(raw) = raw_output {
+            if let Ok(value) = serde_json::from_str::<Value>(&raw) {
+                if let Some(message) = value.get("error").and_then(Value::as_str) {
+                    return Err(message.to_string());
                 }
             }
-            let message = self.last_error();
-            return Err(if message.is_empty() {
-                format!("backend infer failed with code {rc}")
-            } else {
-                message
-            });
+            if !raw.is_empty() {
+                return Err(raw);
+            }
         }
-        let raw = raw_output.ok_or_else(|| "backend returned a null result".to_string())?;
-        let value: Value = serde_json::from_str(&raw)
-            .map_err(|error| format!("backend returned invalid JSON: {error}"))?;
-        if value.get("ok").and_then(Value::as_bool) == Some(false) {
-            let message = value
-                .get("error")
-                .and_then(Value::as_str)
-                .unwrap_or("backend reported ok=false");
-            return Err(message.to_string());
-        }
-        Ok(value)
+        let message = unsafe { owned_text(last_error()) };
+        return Err(if message.is_empty() {
+            format!("backend infer failed with code {rc}")
+        } else {
+            message
+        });
     }
+    let raw = raw_output.ok_or_else(|| "backend returned a null result".to_string())?;
+    let value: Value = serde_json::from_str(&raw)
+        .map_err(|error| format!("backend returned invalid JSON: {error}"))?;
+    if value.get("ok").and_then(Value::as_bool) == Some(false) {
+        let message = value
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("backend reported ok=false");
+        return Err(message.to_string());
+    }
+    Ok(value)
 }
 
 impl Drop for NativeSession {
@@ -1548,7 +1574,7 @@ mod tests {
 
     #[test]
     fn backend_ids_round_trip() {
-        for id in BackendId::ALL {
+        for &id in BackendId::ALL {
             assert_eq!(BackendId::parse(id.label()), Some(id));
             assert_eq!(id.module_dir().parse::<BackendId>().unwrap(), id);
         }
@@ -1669,31 +1695,27 @@ mod tests {
 
     #[test]
     fn unit_control_capabilities_cover_all_six_backends_explicitly() {
-        for backend in BackendId::ALL {
+        for (backend, multi_unit) in [
+            (BackendId::Llama, false),
+            (BackendId::Diffusion, true),
+            (BackendId::Audio, false),
+            (BackendId::Whisper, false),
+            (BackendId::Vision, false),
+            (BackendId::Onnx, true),
+        ] {
             let caps = adapter(backend).capabilities();
-            assert_eq!(
-                caps.unit_control,
-                matches!(backend, BackendId::Onnx | BackendId::Diffusion),
-                "{backend}"
-            );
+            assert_eq!(caps.unit_control, multi_unit, "{backend}");
             assert_eq!(caps.unit_actions, vec!["infer".to_string()], "{backend}");
-        }
-        for backend in BackendId::ALL {
-            if matches!(backend, BackendId::Onnx | BackendId::Diffusion) {
-                continue;
-            }
             let plan = model(
                 backend,
                 vec![unit("first"), unit("second")],
                 vec![step("one", "first", &[]), step("two", "second", &[])],
             );
-            assert!(
-                matches!(
-                    validate_model_plan(&plan),
-                    Err(ControlError::UnsupportedControl { .. })
-                ),
-                "{backend} should reject multi-unit plan"
-            );
+            match validate_model_plan(&plan) {
+                Ok(order) if multi_unit => assert_eq!(order, ["one", "two"]),
+                Err(ControlError::UnsupportedControl { .. }) if !multi_unit => {}
+                result => panic!("{backend}: unexpected validation result {result:?}"),
+            }
         }
     }
 

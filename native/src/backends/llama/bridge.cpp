@@ -105,7 +105,40 @@ std::string token_to_piece(const llama_vocab * vocab, llama_token token) {
 
 }  // namespace
 
+namespace {
+
+const atelier_engine::Parameters load_parameters = {
+    {"model_path", "string", true},
+    {"threads", "integer"},
+    {"ctx_size", "integer"},
+    {"n_batch", "integer"},
+    {"n_ubatch", "integer"},
+    {"add_special", "boolean"},
+    {"devices", "array"},
+    {"n_gpu_layers", "integer"},
+    {"split_mode", "string|integer"},
+    {"tensor_split", "array"},
+    {"main_gpu", "integer"},
+    {"load_mode", "string"},
+    {"type_k", "string"},
+    {"type_v", "string"},
+    {"offload_kqv", "boolean"}
+};
+
+const atelier_engine::Parameters infer_parameters = {
+    {"prompt", "string", true},
+    {"max_tokens", "integer"},
+    {"add_special", "boolean"}
+};
+
+}  // namespace
+
 extern "C" {
+
+int atelier_backend_contract(char ** result_json) {
+    return atelier_engine::write_contract(result_json, {{"load", load_parameters}, {"infer", infer_parameters}}, {.progress = true, .cooperative_stop = true, .stream = true});
+}
+
 
 uint32_t atelier_backend_abi_version(void) {
     return ATELIER_BACKEND_ABI_VERSION;
@@ -158,11 +191,7 @@ atelier_backend_handle * atelier_backend_create(const char * config_json) {
             throw std::runtime_error("config_json is null");
         }
         const json config = json::parse(config_json);
-        atelier_engine::check_fields(config, {
-            "model_path", "threads", "ctx_size", "n_batch", "n_ubatch", "add_special",
-            "devices", "n_gpu_layers", "split_mode", "tensor_split", "main_gpu",
-            "load_mode", "type_k", "type_v", "offload_kqv"
-        });
+        atelier_engine::check_fields(config, load_parameters);
         const std::string model_path = atelier_engine::require_string(config, "model_path");
 
         auto handle = std::make_unique<atelier_backend_handle>();
@@ -315,7 +344,7 @@ int atelier_backend_infer_controlled(
         }
         const auto started = atelier_engine::Clock::now();
         const json request = json::parse(request_json);
-        atelier_engine::check_fields(request, {"prompt", "max_tokens", "add_special"});
+        atelier_engine::check_fields(request, infer_parameters);
         const std::string prompt = atelier_engine::require_string(request, "prompt");
         const int64_t max_tokens = std::clamp<int64_t>(
             atelier_engine::optional_int(request, "max_tokens", 32), 1, 4096);

@@ -4,9 +4,10 @@
 use serde_json::{json, Value};
 
 use super::interface::{
-    config_object, unsupported_control, BackendCapabilities, BackendControl, BackendId,
-    ControlError, Placement, ShardCapabilities,
+    config_object, unsupported_control, BackendCapabilities, BackendControl, ControlError,
+    Placement, ShardCapabilities,
 };
+use super::BackendId;
 
 pub struct AudioControl;
 pub static ADAPTER: AudioControl = AudioControl;

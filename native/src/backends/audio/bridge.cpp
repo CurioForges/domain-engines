@@ -101,7 +101,38 @@ struct options_guard {
 
 }  // namespace
 
+namespace {
+
+const atelier_engine::Parameters load_parameters = {
+    {"model_path", "string", true},
+    {"family_hint", "string"},
+    {"task", "string"},
+    {"mode", "string"},
+    {"config_id", "string"},
+    {"weight_id", "string"},
+    {"model_spec_override", "string"},
+    {"load_options", "object"},
+    {"backend", "string"},
+    {"device", "integer"},
+    {"threads", "integer"},
+    {"session_options", "object"}
+};
+
+const atelier_engine::Parameters infer_parameters = {
+    {"audio_path", "string", true},
+    {"text", "string"},
+    {"language", "string"},
+    {"options", "object"}
+};
+
+}  // namespace
+
 extern "C" {
+
+int atelier_backend_contract(char ** result_json) {
+    return atelier_engine::write_contract(result_json, {{"load", load_parameters}, {"infer", infer_parameters}});
+}
+
 
 uint32_t atelier_backend_abi_version(void) {
     return ATELIER_BACKEND_ABI_VERSION;
@@ -138,8 +169,7 @@ atelier_backend_handle * atelier_backend_create(const char * config_json) {
             throw std::runtime_error("config_json is null");
         }
         const json config = json::parse(config_json);
-        atelier_engine::check_fields(config, {"model_path", "family_hint", "task", "mode", "config_id", "weight_id",
-                                              "model_spec_override", "load_options", "backend", "device", "threads", "session_options"});
+        atelier_engine::check_fields(config, load_parameters);
         auto handle = std::make_unique<atelier_backend_handle>();
         handle->model_path = atelier_engine::require_string(config, "model_path");
         handle->family = atelier_engine::optional_string(config, "family_hint", "silero_vad");
@@ -226,7 +256,7 @@ int atelier_backend_infer(
         }
         const auto started = atelier_engine::Clock::now();
         const json request = json::parse(request_json);
-        atelier_engine::check_fields(request, {"audio_path", "text", "language", "options"});
+        atelier_engine::check_fields(request, infer_parameters);
         const std::string audio_path =
             atelier_engine::require_string(request, "audio_path");
 

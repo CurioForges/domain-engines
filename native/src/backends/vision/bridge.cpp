@@ -50,7 +50,29 @@ int read_coordinate(const json & array, size_t index) {
 
 }  // namespace
 
+namespace {
+
+const atelier_engine::Parameters load_parameters = {
+    {"model_path", "string", true},
+    {"backend", "string"},
+    {"threads", "integer"}
+};
+
+const atelier_engine::Parameters infer_parameters = {
+    {"image_path", "string", true},
+    {"output_path", "string", true},
+    {"box", "array"},
+    {"point", "array"}
+};
+
+}  // namespace
+
 extern "C" {
+
+int atelier_backend_contract(char ** result_json) {
+    return atelier_engine::write_contract(result_json, {{"load", load_parameters}, {"infer", infer_parameters}});
+}
+
 
 uint32_t atelier_backend_abi_version(void) {
     return ATELIER_BACKEND_ABI_VERSION;
@@ -83,7 +105,7 @@ atelier_backend_handle * atelier_backend_create(const char * config_json) {
             throw std::runtime_error("config_json is null");
         }
         const json config = json::parse(config_json);
-        atelier_engine::check_fields(config, {"model_path", "backend", "threads"});
+        atelier_engine::check_fields(config, load_parameters);
         auto handle = std::make_unique<atelier_backend_handle>();
         handle->model_path = atelier_engine::require_string(config, "model_path");
         handle->backend_name =
@@ -117,7 +139,7 @@ int atelier_backend_infer(
         }
         const auto started = atelier_engine::Clock::now();
         const json request = json::parse(request_json);
-        atelier_engine::check_fields(request, {"image_path", "output_path", "box", "point"});
+        atelier_engine::check_fields(request, infer_parameters);
         const std::string image_path =
             atelier_engine::require_string(request, "image_path");
         const std::string output_path =

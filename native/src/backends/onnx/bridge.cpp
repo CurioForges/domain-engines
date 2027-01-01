@@ -94,7 +94,27 @@ json describe_output(const Ort::Value & value) {
 
 }  // namespace
 
+namespace {
+
+const atelier_engine::Parameters load_parameters = {
+    {"model_path", "string", true},
+    {"threads", "integer"}
+};
+
+const atelier_engine::Parameters infer_parameters = {
+    {"input_name", "string"},
+    {"shape", "array", true},
+    {"data", "array", true}
+};
+
+}  // namespace
+
 extern "C" {
+
+int atelier_backend_contract(char ** result_json) {
+    return atelier_engine::write_contract(result_json, {{"load", load_parameters}, {"infer", infer_parameters}});
+}
+
 
 uint32_t atelier_backend_abi_version(void) {
     return ATELIER_BACKEND_ABI_VERSION;
@@ -127,7 +147,7 @@ atelier_backend_handle * atelier_backend_create(const char * config_json) {
             throw std::runtime_error("config_json is null");
         }
         const json config = json::parse(config_json);
-        atelier_engine::check_fields(config, {"model_path", "threads"});
+        atelier_engine::check_fields(config, load_parameters);
         auto handle = std::make_unique<atelier_backend_handle>();
         handle->model_path = atelier_engine::require_string(config, "model_path");
         handle->threads = static_cast<int32_t>(
@@ -226,7 +246,7 @@ int atelier_backend_infer(
         }
         const auto started = atelier_engine::Clock::now();
         const json request = json::parse(request_json);
-        atelier_engine::check_fields(request, {"input_name", "shape", "data"});
+        atelier_engine::check_fields(request, infer_parameters);
         Ort::AllocatorWithDefaultOptions allocator;
 
         std::string input_name = atelier_engine::optional_string(request, "input_name", "");

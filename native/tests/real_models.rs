@@ -55,6 +55,37 @@ fn stream() -> Invocation {
 }
 
 #[test]
+#[ignore = "requires all six rebuilt CPU bridges"]
+fn native_contracts_describe_the_loaded_bridges() {
+    let controller = controller();
+    let expected = [
+        (BackendId::Llama, "prompt", "string", true),
+        (BackendId::Whisper, "audio_path", "string", true),
+        (BackendId::Audio, "audio_path", "string", false),
+        (BackendId::Diffusion, "prompt", "string", false),
+        (BackendId::Vision, "image_path", "string", false),
+        (BackendId::Onnx, "shape", "array", false),
+    ];
+    for (backend, field, kind, controlled) in expected {
+        let descriptor = controller.descriptor(backend).unwrap();
+        assert_eq!(descriptor.inference.stream, controlled);
+        assert_eq!(descriptor.inference.progress, controlled);
+        assert_eq!(descriptor.inference.cooperative_stop, controlled);
+        assert_eq!(descriptor.automatic_placement, backend == BackendId::Llama);
+        assert_eq!(descriptor.device_inventory, backend == BackendId::Llama);
+        let parameters = descriptor.native_parameters;
+        assert_eq!(parameters["load"]["model_path"]["required"], true);
+        assert_eq!(
+            parameters["infer"][field],
+            json!({"type": kind, "required": true})
+        );
+        if backend == BackendId::Diffusion {
+            assert_eq!(parameters["infer_dgl"]["dgl_script"]["required"], true);
+        }
+    }
+}
+
+#[test]
 #[ignore = "requires rebuilt llama bridge and Gemma GGUF"]
 fn llama_delivery_stop_and_invalidation() {
     let controller = controller();
@@ -249,6 +280,29 @@ fn whisper_progress_and_ordered_segments() {
     assert!(!progress.is_empty(), "no upstream Whisper progress events");
     assert!(progress.windows(2).all(|window| window[0] <= window[1]));
     assert_eq!(stream_bytes, final_text.as_bytes());
+
+    let stop = StopToken::default();
+    let mut stopped_from_progress = false;
+    let stopped = engine.run(
+        "whisper",
+        Processor::NativeInference,
+        &stream(),
+        &stop,
+        |event| {
+            if matches!(
+                event,
+                Event::Inference {
+                    event: InferenceEvent::Percent(_),
+                    ..
+                }
+            ) {
+                stopped_from_progress = true;
+                stop.stop();
+            }
+        },
+    );
+    assert!(stopped_from_progress);
+    assert!(matches!(stopped, Err(ControlError::Cancelled)));
 }
 
 #[test]
@@ -286,7 +340,7 @@ fn onnx_staged_execution_and_error_cleanup() {
             plan,
             processors: vec![Processor::NativeInference],
             retain_units: Default::default(),
-            auto_cuda_units: Default::default(),
+            auto_device_units: Default::default(),
             model_params_schema: Default::default(),
         })
         .unwrap();
@@ -343,7 +397,7 @@ fn cuda_live_placement_and_residency() {
     let mut engine = Engine::new(controller);
     let mut automatic = llama(&bundle());
     automatic.plan.model_id = "gemma-auto".into();
-    automatic.auto_cuda_units.insert("weights".into());
+    automatic.auto_device_units.insert("weights".into());
     engine.register(automatic).unwrap();
     let run = engine
         .run(
@@ -393,4 +447,24 @@ fn cuda_live_placement_and_residency() {
         assert!(loaded[card] < before[card]);
         assert!(released[card] > loaded[card]);
     }
+
+    let stop = StopToken::default();
+    let stopped = engine.run(
+        "gemma",
+        Processor::NativeInference,
+        &stream(),
+        &stop,
+        |event| {
+            if matches!(
+                event,
+                Event::Inference {
+                    event: InferenceEvent::Bytes(_),
+                    ..
+                }
+            ) {
+                stop.stop();
+            }
+        },
+    );
+    assert!(matches!(stopped, Err(ControlError::Cancelled)));
 }

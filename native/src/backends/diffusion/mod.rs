@@ -4,8 +4,9 @@ use serde_json::{json, Value};
 
 use super::interface::{
     config_object, invalid_native_config, unsupported_control, BackendCapabilities, BackendControl,
-    BackendId, ControlError, Placement, ShardCapabilities, ShardMode,
+    ControlError, Placement, ShardCapabilities, ShardMode,
 };
+use super::BackendId;
 
 pub struct DiffusionControl;
 pub static ADAPTER: DiffusionControl = DiffusionControl;

@@ -16,7 +16,13 @@
 
 `StopToken::stop` 可由另一线程或观察回调调用。llama.cpp 提供实际生成 token 数及最大 token 上限，CPU 计算使用上游取消回调，GPU 路径在解码之间响应停止。whisper.cpp 使用上游进度、段落及停止回调。其余桥接在阶段边界响应停止，在原生调用返回前继续持有资源。模型加载目前没有中断接口。回调在调用线程同步执行，回调内可用 `StopToken`，同步调用同一租约的其他方法会等待当前调用完成。同一路径的桥接 DLL 保持载入到进程退出，权重由原生 handle 独立销毁。实测 Windows 上提前卸载 CPU 桥接 DLL 会导致进程访问异常。
 
-Windows 宿主内存由系统查询，llama.cpp 暴露其实际可见设备和可用显存。`auto_cuda_units` 在加载指定单元时选择可用显存最多的一张可见 CUDA 卡，实际装载由后端决定。显式多卡由计划中的 `placement` 指定。llama.cpp 接受原生 `load_mode`（如 `mmap`）、`n_gpu_layers`、`offload_kqv` 及 KV cache 的 `type_k` / `type_v`，模型权重精度由所选 GGUF 决定。卸载会回收对应原生权重句柄，驱动仍可保留其上下文分配。
+Windows 宿主内存由系统查询。`auto_device_units` 让调度器在单元加载时调用适配器的自动放置策略。当前 llama.cpp 策略通过本身实际可见的设备库存选择可用显存最多的一张 CUDA 卡，实际装载由后端决定。显式多卡由计划中的 `placement` 指定。llama.cpp 接受原生 `load_mode`（如 `mmap`）、`n_gpu_layers`、`offload_kqv` 及 KV cache 的 `type_k` / `type_v`，模型权重精度由所选 GGUF 决定。卸载会回收对应原生权重句柄，驱动仍可保留其上下文分配。
+
+### 后端接入契约
+
+现有六个适配器分别位于 `src/backends/<模块>/`。每个模块的 Rust 入口实现 [BackendControl](src/backends/interface.rs)，声明放置与计算单元能力，可以提供自动放置、模型计划发现等策略。C++ 桥实现 [内部 ABI v2](src/backends/atelier_backend_abi.h)，管理原生库、参数解析、计算执行和资源句柄。ABI v2 要求 `atelier_backend_contract` 导出真实的加载与执行参数，以及独立的进度、协作停止、流式增量标志。各桥的参数声明同时驱动未知字段拒绝和自描述。模型资产可补充具体模型的输入约束或示例。原生输出保持各后端的结构。
+
+扩展时添加独立模块，在 [后端注册表](src/backends/mod.rs) 增加一条登记并配置相应的 CMake 目标及上游依赖。原生调度通过 [统一入口](src/scheduler.rs) 选择适配器和管理租约。CUDA 选卡归 llama.cpp 模块，ONNX 发现和张量名字匹配归 ONNX 模块。处理器身份与后端注册表独立。
 
 ## Windows 构建与复现
 
@@ -61,11 +67,13 @@ cargo test --locked --offline --test real_models cuda_live_placement_and_residen
 
 ## 实测结果
 
+ABI v2 收敛后复跑通过 12 项单元测试、4 项 CPU 真实桥接测试、1 项 CUDA 真实桥接测试及 CLI 六后端验证。`cargo fmt -- --check` 和 Clippy 检查也已通过。
+
 | 入口与模型 | 实测结果 |
 | --- | --- |
-| CLI CPU，六个后端 | 6/6 后端，19 项真实结果检查。Gemma 3 270M Q8 生成文本，Whisper base.en 转写 JFK，Silero VAD 输出语音段，SDXS 生成 512×512 PNG，MobileSAM 生成掩膜，ONNX Runtime MNIST top-1 为 7。 |
-| Rust CPU，Gemma 和 Whisper | Gemma 的四种交付组合返回一致的有效结果，逐 token 回调拼接后等于终态文本。还验证一次加载跨会话调用复用、发出首个真实 token 后停止、独立线程触发会话失效、回收及未知原生参数拒绝。Whisper 上游实际进度与分段增量均收到，合并文本与终态一致。 |
+| CLI CPU，六个后端 | 6/6 后端，19 项真实结果检查。Gemma 3 270M Q8 生成文本，Whisper base.en 转写 JFK，Silero VAD 输出语音段，SDXS 生成 512×512 PNG，MobileSAM 生成掩膜，ONNX Runtime MNIST top-1 为 7。独立测试读取实际 DLL 返回的六份参数与能力描述，核对已支持及未支持的控制项。 |
+| Rust CPU，Gemma 和 Whisper | Gemma 的四种交付组合返回一致的有效结果，逐 token 回调拼接后等于终态文本。还验证一次加载跨会话调用复用、发出首个真实 token 后停止、独立线程触发会话失效、回收及未知原生参数拒绝。Whisper 上游实际进度与分段增量均收到，合并文本与终态一致，从进度回调发起的停止得到取消结果。 |
 | Rust CPU，完整与分段 MNIST | ONNX 发现识别真实 MNIST 两阶段。features 释放后 classifier 才加载。拆分结果的 10 个 logits 与完整模型逐项相等。停止发生在加载后、推理前时回收句柄。多阶段流式请求返回不支持。 |
-| Rust CUDA，Gemma Q8 | 自动单卡与显式双卡 layer 各完成推理，F32 KV cache 和 mmap 参数走实际加载路径。双卡日志显示层 0–9 在 CUDA0、10–18 在 CUDA1。单次显存采样，单位字节，CUDA0 为 16014901248 → 15943598080 → 16004415488，CUDA1 为 16002318336 → 15775825920 → 16002318336，依次为加载前、会话驻留、失效释放后。 |
+| Rust CUDA，Gemma Q8 | 自动单卡与显式双卡 layer 各完成推理，F32 KV cache 和 mmap 参数走实际加载路径。双卡日志显示层 0–9 在 CUDA0、10–18 在 CUDA1。单次显存采样，单位字节，CUDA0 为 16014901248 → 15943598080 → 16004415488，CUDA1 为 16002318336 → 15775825920 → 16002318336，依次为加载前、会话驻留、失效释放后。双卡流式在发出首个结果块后收到停止，返回取消结果。 |
 
 独立验证集中于 Windows。IREE 尚无桥接。GPU 上的 whisper.cpp、audio.cpp、vision.cpp、stable-diffusion.cpp 和 ONNX Execution Providers，Stable Diffusion DGL 多单元、llama.cpp 的 row 分片与其余精度组合均未在本次执行。ONNX Runtime、stable-diffusion.cpp、vision.cpp、audio.cpp 当前没有在途停止和流式交付接口。公共媒体字段和 C4 文件解析、Kernel 注册和生命周期接线、现网迁移均在本阶段之外。

@@ -2,8 +2,8 @@
 
 use crate::backends::interface::{PreparedPlan, RunControl};
 use crate::backends::{
-    BackendController, BackendId, ControlError, DeviceMemory, DeviceRef, ExecutionSession,
-    InferenceEvent, ModelPlan, Placement, StepOutput, UnitState,
+    BackendController, BackendId, ControlError, DeviceMemory, ExecutionSession, InferenceEvent,
+    ModelPlan, Placement, StepOutput, UnitState,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -44,10 +44,10 @@ pub struct ModelAsset {
     /// Units retained across invocations when the caller holds a session.
     #[serde(default)]
     pub retain_units: HashSet<String>,
-    /// Choose the visible CUDA device with most free memory at unit load.
+    /// Choose a device through the backend's live placement policy at unit load.
     /// Explicit placement, including sharding, lives in the compute unit.
     #[serde(default)]
-    pub auto_cuda_units: HashSet<String>,
+    pub auto_device_units: HashSet<String>,
     /// Asset-supplied documentation for native invocation parameters by step.
     #[serde(default)]
     pub model_params_schema: HashMap<String, Value>,
@@ -92,7 +92,7 @@ struct Asset {
     plan: PreparedPlan,
     processors: Vec<Processor>,
     retain_units: HashSet<String>,
-    auto_cuda_units: HashSet<String>,
+    auto_device_units: HashSet<String>,
     model_params_schema: HashMap<String, Value>,
 }
 
@@ -119,19 +119,19 @@ impl Engine {
                 "model {id} must declare a processor boundary"
             )));
         }
-        for unit in asset.retain_units.union(&asset.auto_cuda_units) {
+        for unit in asset.retain_units.union(&asset.auto_device_units) {
             let spec = asset
                 .plan
                 .units
                 .iter()
                 .find(|spec| spec.id == *unit)
                 .ok_or_else(|| ControlError::UnknownUnit { unit: unit.clone() })?;
-            if asset.auto_cuda_units.contains(unit)
-                && (asset.plan.backend != BackendId::Llama
+            if asset.auto_device_units.contains(unit)
+                && (!BackendController::supports_automatic_placement(asset.plan.backend)
                     || spec.placement != Placement::default())
             {
                 return Err(invalid(format!(
-                    "unit {unit}: automatic CUDA placement requires llama.cpp and empty explicit placement"
+                    "unit {unit}: automatic placement requires an adapter policy and empty explicit placement"
                 )));
             }
         }
@@ -146,7 +146,7 @@ impl Engine {
                 plan: PreparedPlan::new(asset.plan)?,
                 processors: asset.processors,
                 retain_units: asset.retain_units,
-                auto_cuda_units: asset.auto_cuda_units,
+                auto_device_units: asset.auto_device_units,
                 model_params_schema: asset.model_params_schema,
             }),
         );
@@ -161,7 +161,7 @@ impl Engine {
             "processors": asset.processors,
             "model_params_schema": asset.model_params_schema,
             "retain_units": asset.retain_units,
-            "auto_cuda_units": asset.auto_cuda_units,
+            "auto_device_units": asset.auto_device_units,
             "backend": self.controller.descriptor(plan.backend)?,
         }))
     }
@@ -255,7 +255,7 @@ impl ModelLease {
         let stream = matches!(invocation.delivery, Delivery::Stream);
         if stream
             && (execution.step_order().len() != 1
-                || !self.controller.descriptor(backend)?.controlled_inference)
+                || !self.controller.inference_capabilities(backend)?.stream)
         {
             return Err(ControlError::UnsupportedControl {
                 backend,
@@ -270,8 +270,8 @@ impl ModelLease {
                 let unit = execution.step(step)?.unit.clone();
                 self.check_stop(stop)?;
                 if execution.unit_state(&unit)? == UnitState::Unloaded {
-                    let placement = if self.asset.auto_cuda_units.contains(&unit) {
-                        Some(self.choose_cuda(backend)?)
+                    let placement = if self.asset.auto_device_units.contains(&unit) {
+                        Some(self.controller.select_placement(backend)?)
                     } else {
                         None
                     };
@@ -318,29 +318,6 @@ impl ModelLease {
         } else {
             Ok(())
         }
-    }
-
-    fn choose_cuda(&self, backend: BackendId) -> Result<Placement, ControlError> {
-        let devices = self.controller.live_devices(backend)?.unwrap_or_default();
-        let device = devices
-            .iter()
-            .filter_map(|device| {
-                let name = device.name.to_ascii_lowercase();
-                let index = name.strip_prefix("cuda")?.parse::<u32>().ok()?;
-                Some((device, index))
-            })
-            .max_by_key(|(device, _)| device.free_bytes);
-        let Some((device, index)) = device else {
-            return Err(ControlError::UnsupportedControl {
-                backend,
-                control: "auto_cuda".into(),
-                message: "no CUDA device is visible to the bridge".into(),
-            });
-        };
-        Ok(Placement {
-            devices: vec![DeviceRef::named("cuda", index, &device.name)],
-            shard: None,
-        })
     }
 }
 

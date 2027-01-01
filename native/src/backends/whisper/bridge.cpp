@@ -19,7 +19,32 @@ struct atelier_backend_handle {
     int32_t threads = 4;
 };
 
+namespace {
+
+const atelier_engine::Parameters load_parameters = {
+    {"model_path", "string", true},
+    {"language", "string"},
+    {"threads", "integer"},
+    {"use_gpu", "boolean"},
+    {"flash_attn", "boolean"},
+    {"gpu_device", "integer"}
+};
+
+const atelier_engine::Parameters infer_parameters = {
+    {"audio_path", "string", true},
+    {"language", "string"},
+    {"threads", "integer"},
+    {"translate", "boolean"}
+};
+
+}  // namespace
+
 extern "C" {
+
+int atelier_backend_contract(char ** result_json) {
+    return atelier_engine::write_contract(result_json, {{"load", load_parameters}, {"infer", infer_parameters}}, {.progress = true, .cooperative_stop = true, .stream = true});
+}
+
 
 uint32_t atelier_backend_abi_version(void) {
     return ATELIER_BACKEND_ABI_VERSION;
@@ -58,9 +83,7 @@ atelier_backend_handle * atelier_backend_create(const char * config_json) {
             throw std::runtime_error("config_json is null");
         }
         const json config = json::parse(config_json);
-        atelier_engine::check_fields(config, {
-            "model_path", "language", "threads", "use_gpu", "flash_attn", "gpu_device"
-        });
+        atelier_engine::check_fields(config, load_parameters);
         auto handle = std::make_unique<atelier_backend_handle>();
         handle->model_path = atelier_engine::require_string(config, "model_path");
         handle->language = atelier_engine::optional_string(config, "language", "en");
@@ -120,7 +143,7 @@ int atelier_backend_infer_controlled(
         }
         const auto started = atelier_engine::Clock::now();
         const json request = json::parse(request_json);
-        atelier_engine::check_fields(request, {"audio_path", "language", "threads", "translate"});
+        atelier_engine::check_fields(request, infer_parameters);
         const std::string audio_path =
             atelier_engine::require_string(request, "audio_path");
 

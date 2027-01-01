@@ -15,10 +15,10 @@ extern "C" {
 
 /*
  * One DLL per native C++ inference backend. All strings are UTF-8 JSON.
- * ABI version 1 is intentionally small: model lifetime is explicit and every
+ * ABI version 2 is intentionally small: model lifetime is explicit and every
  * output buffer is released with the exporting library's free function.
  */
-#define ATELIER_BACKEND_ABI_VERSION 1u
+#define ATELIER_BACKEND_ABI_VERSION 2u
 
 typedef struct atelier_backend_handle atelier_backend_handle;
 
@@ -43,7 +43,11 @@ ATELIER_BACKEND_EXPORT void atelier_backend_destroy(
 ATELIER_BACKEND_EXPORT void atelier_backend_free(char * value);
 ATELIER_BACKEND_EXPORT const char * atelier_backend_last_error(void);
 
-/* Optional ABI v1 extension used only by model-plan discovery.
+/* Native parameter declarations and independent progress, stop, and stream
+ * support. The caller frees the allocated JSON via atelier_backend_free. */
+ATELIER_BACKEND_EXPORT int atelier_backend_contract(char ** result_json);
+
+/* Optional ABI extension used only by model-plan discovery.
  * Return 0 and an allocated JSON metadata object with input/output names,
  * shapes and dtypes, or non-zero with an error object via result_json.
  * Callers must use atelier_backend_free on result_json. */

@@ -4,8 +4,10 @@ use serde_json::{json, Value};
 
 use super::interface::{
     config_object, invalid_native_config, unsupported_control, BackendCapabilities, BackendControl,
-    BackendId, ControlError, Placement, ShardCapabilities, ShardMode,
+    ControlError, DeviceMemory, DeviceRef, Placement, PlacementPolicy, ShardCapabilities,
+    ShardMode,
 };
+use super::BackendId;
 
 pub struct LlamaControl;
 pub static ADAPTER: LlamaControl = LlamaControl;
@@ -25,6 +27,10 @@ impl BackendControl for LlamaControl {
             unit_control: false,
             unit_actions: vec!["infer".to_string()],
         }
+    }
+
+    fn placement_policy(&self) -> Option<PlacementPolicy> {
+        Some(select_cuda)
     }
 
     fn apply_placement(
@@ -88,6 +94,28 @@ impl BackendControl for LlamaControl {
         }
         Ok(())
     }
+}
+
+fn select_cuda(devices: &[DeviceMemory]) -> Result<Placement, ControlError> {
+    let (device, index) = devices
+        .iter()
+        .filter_map(|device| {
+            let name = device.name.to_ascii_lowercase();
+            let index = name.strip_prefix("cuda")?.parse::<u32>().ok()?;
+            Some((device, index))
+        })
+        .max_by_key(|(device, _)| device.free_bytes)
+        .ok_or_else(|| {
+            unsupported_control(
+                BackendId::Llama,
+                "automatic_placement",
+                "no CUDA device is visible to the bridge",
+            )
+        })?;
+    Ok(Placement {
+        devices: vec![DeviceRef::named("cuda", index, &device.name)],
+        shard: None,
+    })
 }
 
 #[cfg(test)]
